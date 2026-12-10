@@ -1,0 +1,76 @@
+id: feature-bootstrap
+name: Feature delivery
+version: 1
+entry: intake
+max_steps: 45
+
+nodes:
+  intake: {kind: action, label: Snapshot feature spec, handler: feature_intake}
+  baseline: {kind: action, label: Check base commit, handler: feature_baseline}
+  plan: {kind: action, label: Design and plan, handler: feature_plan, max_attempts: 2}
+  implement: {kind: action, label: Implement in worktree, handler: feature_implement, max_attempts: 2}
+  checks: {kind: action, label: Run project checks, handler: feature_checks, max_visits: 4}
+  review: {kind: fork, label: Independent review, join: review_join}
+  acceptance:
+    kind: action
+    label: Acceptance review
+    handler: feature_review
+    max_attempts: 2
+    params: {focus: acceptance}
+  maintainability:
+    kind: action
+    label: Maintainability review
+    handler: feature_review
+    max_attempts: 2
+    params: {focus: maintainability}
+  review_join: {kind: join, label: Review verdicts}
+  repair: {kind: action, label: Repair candidate, handler: feature_repair, max_attempts: 2, max_visits: 3}
+  package: {kind: action, label: Package verified candidate, handler: feature_package}
+  draft: {kind: action, label: Prepare review handoff, handler: feature_draft, max_attempts: 2}
+  outcome_review:
+    kind: approval
+    label: Review outcome
+    params: {timeout_seconds: 604800}
+  accept:
+    kind: action
+    label: Record accepted outcome
+    handler: feature_accept
+    params: {requires_approval: outcome_review}
+  done: {kind: terminal, label: Feature accepted, params: {status: succeeded}}
+  declined: {kind: terminal, label: Outcome declined or expired, params: {status: failed}}
+  base_failed: {kind: terminal, label: Base checks failed, params: {status: failed}}
+
+edges:
+  - {source: intake, target: baseline}
+  - source: baseline
+    target: plan
+    condition: {path: output.passed, op: eq, value: true}
+  - {source: baseline, target: base_failed}
+  - {source: plan, target: implement}
+  - {source: implement, target: checks}
+  - source: checks
+    target: review
+    label: Checks pass
+    condition: {path: output.passed, op: eq, value: true}
+  - {source: checks, target: repair, label: Checks fail}
+  - {source: review, target: acceptance}
+  - {source: review, target: maintainability}
+  - {source: acceptance, target: review_join}
+  - {source: maintainability, target: review_join}
+  - source: review_join
+    target: package
+    label: Both reviewers pass
+    condition:
+      op: all
+      conditions:
+        - {path: nodes.acceptance.passed, op: eq, value: true}
+        - {path: nodes.maintainability.passed, op: eq, value: true}
+  - {source: review_join, target: repair, label: Address review findings}
+  - {source: repair, target: checks, label: Recheck repair}
+  - {source: package, target: draft}
+  - {source: draft, target: outcome_review}
+  - source: outcome_review
+    target: accept
+    condition: {path: output.approved, op: eq, value: true}
+  - {source: outcome_review, target: declined}
+  - {source: accept, target: done}

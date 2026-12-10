@@ -23,8 +23,6 @@ jobs:
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U graphlab -d graphlab"
           --health-interval 2s --health-timeout 3s --health-retries 30
-    env:
-      SDLC_TEST_DATABASE_URL: postgresql://graphlab@127.0.0.1:5432/graphlab
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,7 +30,12 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv sync --locked
       - run: uv run --locked ruff check backend tests scripts
-      - run: uv run --locked pytest -ra
+      - name: Test SQLite
+        run: uv run --locked pytest -ra
+      - name: Test PostgreSQL integration
+        run: uv run --locked pytest -ra -m integration
+        env:
+          SDLC_TEST_DATABASE_URL: postgresql://graphlab@127.0.0.1:5432/graphlab
 
   dashboard:
     runs-on: ubuntu-24.04

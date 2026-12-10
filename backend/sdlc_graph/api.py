@@ -1,25 +1,42 @@
 """HTTP surface for workflow discovery, execution, evidence and release approvals."""
 
 import asyncio
+import hashlib
 import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import runtime
+from .feature import (
+    FEATURE_INPUT,
+    FeatureConfigurationError,
+    FeatureSpec,
+    ProjectId,
+    add_workspace,
+    intake,
+    projects,
+    workspace_settings,
+)
+from .feature_flows import FEATURE_GRAPH, FLOW_PREFIX, validate_feature_flow
+from .graph import Identifier, WorkflowGraph
+from .harness import HarnessError
+from .openspec import change_archive
 from .planner import PLANNER_INPUT, OmlxSettings, PlannerConfigurationError, PlannerName
+from .runners import DEFAULT_RUNNER, RunnerName, available, catalog, runner_for
 from .telemetry import configure_tracing, tracer
 
-DEFAULT_DATABASE = "postgresql://graphlab@127.0.0.1:5432/graphlab"
+_SPEC_DRAFT_SLOTS = BoundedSemaphore(2)
 
 
 class Payload(BaseModel):
@@ -39,6 +56,8 @@ class RunRequest(Payload):
             raise ValueError("feedback is supplied by the telemetry store")
         if PLANNER_INPUT in inputs:
             raise ValueError("Select a planner using the planner field")
+        if FEATURE_INPUT in inputs:
+            raise ValueError("Submit a feature spec through the features endpoint")
         try:
             encoded = json.dumps(inputs, allow_nan=False)
         except ValueError as exc:
@@ -60,13 +79,47 @@ class FeedbackRequest(Payload):
     detail: str = Field(default="", max_length=2000)
 
 
+class FeatureRequest(Payload):
+    project: ProjectId
+    spec: FeatureSpec
+    runner: RunnerName = DEFAULT_RUNNER
+    flow_id: Identifier = FEATURE_GRAPH
+    flow_version: int | None = Field(default=None, ge=1)
+
+
+class WorkspaceRequest(Payload):
+    name: str = Field(min_length=1, max_length=100)
+    path: str = Field(min_length=1, max_length=1024)
+
+
+class SpecMessage(Payload):
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class SpecDraftRequest(Payload):
+    runner: RunnerName = DEFAULT_RUNNER
+    messages: list[SpecMessage] = Field(min_length=1, max_length=12)
+    current_spec: FeatureSpec | None = None
+
+
+class SpecDraft(Payload):
+    reply: str = Field(min_length=1, max_length=2000)
+    spec: FeatureSpec | None
+
+
+class FlowRequest(Payload):
+    graph: WorkflowGraph
+    expected_version: int = Field(ge=0)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     tracing = configure_tracing()
     try:
         await asyncio.to_thread(
             runtime.configure,
-            database_url=os.getenv("SDLC_DATABASE_URL", DEFAULT_DATABASE),
+            database_url=os.getenv("SDLC_DATABASE_URL"),
             graph_dir=Path(os.getenv("SDLC_GRAPH_DIR", "workflows")).resolve(),
             work_root=Path(os.getenv("SDLC_WORK_ROOT", ".sdlc")).resolve(),
         )
@@ -154,6 +207,10 @@ def runs(limit: Annotated[int, Query(ge=1, le=100)] = 50):
 
 @app.post("/api/runs", status_code=202)
 def start(payload: RunRequest) -> dict[str, str]:
+    if payload.graph_id == FEATURE_GRAPH or payload.graph_id.startswith(FLOW_PREFIX):
+        raise HTTPException(
+            status_code=422, detail="Submit a feature spec through /api/features"
+        )
     if payload.mode not in config()["modes"]:
         raise HTTPException(status_code=409, detail="Codex mode is disabled")
     inputs = dict(payload.inputs)
@@ -186,6 +243,223 @@ def start(payload: RunRequest) -> dict[str, str]:
         span.set_attribute("workflow.run.id", run_id)
         span.set_attribute("session.id", run_id)
     return {"id": run_id}
+
+
+@app.get("/api/feature-runners")
+def feature_runners():
+    return {"default": DEFAULT_RUNNER, "runners": catalog()}
+
+
+@app.get("/api/feature-workspaces/config")
+def feature_workspace_config():
+    try:
+        settings = workspace_settings()
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    return {"roots": [str(root) for root in settings[0]] if settings else []}
+
+
+@app.post("/api/feature-workspaces", status_code=201)
+def register_feature_workspace(payload: WorkspaceRequest):
+    try:
+        row = add_workspace(payload.name, payload.path)
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return {"id": row["id"], "name": row["name"], "draft_pr": False}
+
+
+def _require_runner(name: RunnerName) -> None:
+    if not available(name):
+        raise HTTPException(
+            status_code=409, detail=f"The {name} runner is unavailable on the host"
+        )
+
+
+@app.post("/api/feature-spec/draft", response_model=SpecDraft)
+def draft_feature_spec(payload: SpecDraftRequest) -> SpecDraft:
+    _require_runner(payload.runner)
+    roles = [message.role for message in payload.messages]
+    if (
+        roles
+        != ["user" if index % 2 == 0 else "assistant" for index in range(len(roles))]
+        or roles[-1] != "user"
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Send alternating chat messages ending with a user prompt",
+        )
+    prompt = (
+        "Help the user author a proposed OpenSpec change. Carry forward their stated requirements. "
+        "Ask a focused question when a material decision is missing. Use null for spec until "
+        "there is enough information to draft a title, brief, and verifiable acceptance criteria. "
+        "Keep implementation decisions out of the requirements unless the user requests them. "
+        "The user will edit or submit any draft. You have no repository or other external context.\n\n"
+        + payload.model_dump_json(exclude={"runner"})
+    )
+    if not _SPEC_DRAFT_SLOTS.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429, detail="Spec drafting is busy. Try again shortly."
+        )
+    try:
+        with tracer.start_as_current_span(
+            "feature.spec.draft", attributes={"workflow.runner": payload.runner}
+        ):
+            return runner_for(payload.runner, Path.cwd(), Path.cwd()).draft(
+                prompt, SpecDraft
+            )
+    except HarnessError:
+        raise HTTPException(
+            status_code=502,
+            detail="The runner could not draft the spec. Try again or edit it directly.",
+        ) from None
+    finally:
+        _SPEC_DRAFT_SLOTS.release()
+
+
+def _checked_flow(workflow: WorkflowGraph) -> dict:
+    try:
+        validate_feature_flow(workflow, graph(FEATURE_GRAPH))
+        data = workflow.model_dump(mode="json")
+        if len(json.dumps(data, allow_nan=False)) > 131_072:
+            raise ValueError("A feature flow must fit in 128 KiB")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return data
+
+
+@app.post("/api/feature-flows/validate", response_model=WorkflowGraph)
+def preview_feature_flow(workflow: WorkflowGraph):
+    return _checked_flow(workflow)
+
+
+@app.post("/api/feature-flows", status_code=201, response_model=WorkflowGraph)
+def save_feature_flow(payload: FlowRequest):
+    workflow = payload.graph
+    _checked_flow(workflow)
+    existing = runtime.get_store().get_feature_flow(workflow.id)
+    if (existing["version"] if existing else 0) != payload.expected_version:
+        raise HTTPException(
+            status_code=409, detail="This flow changed. Reload it or save a new copy."
+        )
+    revised = workflow.model_copy(update={"version": payload.expected_version + 1})
+    if not runtime.get_store().save_feature_flow(revised.model_dump(mode="json")):
+        raise HTTPException(
+            status_code=409, detail="This flow changed. Reload it or save a new copy."
+        )
+    return revised
+
+
+@app.get("/api/feature-projects")
+def feature_projects():
+    try:
+        return [
+            {
+                "id": key,
+                "name": project.name,
+                "draft_pr": project.github_repo is not None,
+            }
+            for key, project in projects().items()
+        ]
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.post("/api/features", status_code=202)
+def start_feature(payload: FeatureRequest) -> dict[str, str]:
+    if payload.flow_id != FEATURE_GRAPH and not payload.flow_id.startswith(FLOW_PREFIX):
+        raise HTTPException(status_code=422, detail="Select a feature delivery flow")
+    workflow = graph(payload.flow_id)
+    if payload.flow_version is not None and payload.flow_version != workflow.version:
+        raise HTTPException(
+            status_code=409, detail="This flow changed. Reload it before starting."
+        )
+    _require_runner(payload.runner)
+    try:
+        request = intake(payload.project, payload.spec, payload.runner)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=404, detail="Unknown or disabled feature project"
+        ) from exc
+    except (FeatureConfigurationError, HarnessError):
+        raise HTTPException(
+            status_code=503,
+            detail="The feature project or its base branch is unavailable",
+        ) from None
+    with tracer.start_as_current_span(
+        "workflow.enqueue",
+        attributes={
+            "workflow.graph.id": workflow.id,
+            "workflow.mode": "feature",
+            "workflow.runner": payload.runner,
+        },
+    ) as span:
+        run_id = runtime.start_run(
+            workflow, mode="feature", inputs={FEATURE_INPUT: request}
+        )
+        span.set_attribute("workflow.run.id", run_id)
+        span.set_attribute("session.id", run_id)
+    return {"id": run_id}
+
+
+@app.get("/api/runs/{run_id}/openspec")
+def openspec_change(run_id: UUID) -> Response:
+    require_run(run_id)
+    artifacts = {
+        item["kind"]: item["data"]
+        for item in runtime.get_store().get_artifacts(str(run_id))
+        if item["kind"] in {"feature-spec", "feature-plan"}
+        and "openspec" in item["data"]
+    }
+    if artifacts.keys() != {"feature-spec", "feature-plan"}:
+        raise HTTPException(status_code=404, detail="The OpenSpec change is not ready")
+    spec = artifacts["feature-spec"]
+    slug, content = change_archive(
+        str(run_id),
+        spec["title"],
+        spec["openspec"],
+        artifacts["feature-plan"]["openspec"],
+    )
+    return Response(
+        content,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{slug}.zip"'},
+    )
+
+
+@app.get("/api/runs/{run_id}/feature-patch")
+def feature_patch(run_id: UUID) -> Response:
+    require_run(run_id)
+    candidates = [
+        item
+        for item in runtime.get_store().get_artifacts(str(run_id))
+        if item["kind"] == "feature-candidate"
+    ]
+    if not candidates:
+        raise HTTPException(status_code=404, detail="No verified feature patch")
+    digest = candidates[-1]["data"]["patch_sha256"]
+    file = (
+        Path(os.getenv("SDLC_WORK_ROOT", ".sdlc"))
+        / "features"
+        / str(run_id)
+        / f"{digest}.patch"
+    )
+    try:
+        patch = file.read_bytes()
+    except OSError:
+        raise HTTPException(
+            status_code=404, detail="The verified feature patch is unavailable"
+        ) from None
+    if hashlib.sha256(patch).hexdigest() != digest:
+        raise HTTPException(
+            status_code=409, detail="The feature patch failed its integrity check"
+        )
+    return Response(
+        patch,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="feature-{run_id}.patch"',
+        },
+    )
 
 
 @app.get("/api/runs/{run_id}")

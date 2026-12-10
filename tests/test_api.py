@@ -1,6 +1,5 @@
 """Exercise the real demo through the HTTP boundary and durable projections."""
 
-import os
 import time
 from contextlib import closing
 from pathlib import Path
@@ -176,17 +175,16 @@ def _decision(client, run_path, approval, approved, reason):
 
 
 @pytest.mark.integration
-def test_demo_converges_and_releases_only_when_approved(monkeypatch, tmp_path):
-    database = os.getenv("SDLC_TEST_DATABASE_URL")
-    if not database:
-        pytest.skip("SDLC_TEST_DATABASE_URL is required for HTTP integration tests")
+def test_demo_converges_and_releases_only_when_approved(
+    monkeypatch, tmp_path, database_url
+):
     graph_id = f"qa-{uuid4().hex}"
     graph_dir = tmp_path / "graphs"
     graph_dir.mkdir()
     (graph_dir / "demo.yaml").write_text(
         _DEMO_GRAPH.read_text().replace("id: sdlc-demo", f"id: {graph_id}", 1)
     )
-    monkeypatch.setenv("SDLC_DATABASE_URL", database)
+    monkeypatch.setenv("SDLC_DATABASE_URL", database_url)
     monkeypatch.setenv("SDLC_GRAPH_DIR", str(graph_dir))
     monkeypatch.setenv("SDLC_WORK_ROOT", str(tmp_path / "work"))
     for name in (

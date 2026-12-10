@@ -1,6 +1,5 @@
-"""Exercises the durable scheduler against a real PostgreSQL and DBOS instance."""
+"""Exercises the durable scheduler against DBOS and a real database."""
 
-import os
 import sys
 import threading
 import time
@@ -16,10 +15,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def factory(monkeypatch, tmp_path):
-    url = os.getenv("SDLC_TEST_DATABASE_URL")
-    if not url:
-        pytest.skip("SDLC_TEST_DATABASE_URL is required for DBOS integration tests")
+def factory(monkeypatch, tmp_path, database_url):
     graphs = tmp_path / "graphs"
     graphs.mkdir()
     (graphs / "minimal.yaml").write_text(
@@ -27,7 +23,9 @@ def factory(monkeypatch, tmp_path):
     )
     actions = ModuleType("sdlc_graph.actions")
     monkeypatch.setitem(sys.modules, "sdlc_graph.actions", actions)
-    runtime.configure(database_url=url, work_root=tmp_path / "work", graph_dir=graphs)
+    runtime.configure(
+        database_url=database_url, work_root=tmp_path / "work", graph_dir=graphs
+    )
     try:
         runtime.launch()
         yield actions

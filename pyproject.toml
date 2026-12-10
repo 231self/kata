@@ -33,7 +33,7 @@ packages = ["backend/sdlc_graph"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["integration: requires a disposable PostgreSQL instance"]
+markers = ["integration: runs DBOS with a disposable database"]
 
 [tool.ruff]
 target-version = "py312"

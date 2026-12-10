@@ -1,22 +1,8 @@
 services:
-  db:
-    image: postgres:17-alpine
-    environment:
-      POSTGRES_USER: graphlab
-      POSTGRES_DB: graphlab
-      POSTGRES_HOST_AUTH_METHOD: trust
-    volumes:
-      - postgres:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U graphlab -d graphlab"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-
   api:
     build: .
     environment:
-      SDLC_DATABASE_URL: postgresql://graphlab@db:5432/graphlab
+      SDLC_DATABASE_URL: ${SDLC_DATABASE_URL:-}
       SDLC_TRACE_CONSOLE: ${SDLC_TRACE_CONSOLE:-0}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-}
@@ -27,9 +13,6 @@ services:
       SDLC_OMLX_API_KEY: ${SDLC_OMLX_API_KEY:-}
     volumes:
       - workspaces:/var/lib/graphlab
-    depends_on:
-      db:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
       interval: 2s
@@ -45,5 +28,4 @@ services:
         condition: service_healthy
 
 volumes:
-  postgres:
   workspaces:

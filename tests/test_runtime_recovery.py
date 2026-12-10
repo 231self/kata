@@ -1,6 +1,5 @@
 """Kill a DBOS worker at the human gate, then resume its persisted work."""
 
-import os
 import subprocess
 import sys
 import time
@@ -8,7 +7,6 @@ import time
 import pytest
 from dbos import DBOSClient
 from sdlc_graph.store import RunStore
-from sqlalchemy import text
 
 pytestmark = pytest.mark.integration
 
@@ -52,10 +50,7 @@ def wait_until(predicate, timeout=20):
 
 
 @pytest.mark.parametrize("interruption", ["before-receive", "waiting-for-approval"])
-def test_recovers_after_worker_kill(tmp_path, interruption):
-    url = os.getenv("SDLC_TEST_DATABASE_URL")
-    if not url:
-        pytest.skip("SDLC_TEST_DATABASE_URL is required for DBOS integration tests")
+def test_recovers_after_worker_kill(tmp_path, interruption, database_url):
     gate_timeout = 6 if interruption == "before-receive" else 30
     (tmp_path / "recovery.yaml").write_text(
         f"""
@@ -71,13 +66,13 @@ edges:
   - {{source: approve, target: declined}}
 """
     )
-    store = RunStore(url)
-    client = DBOSClient(system_database_url=url, lazy=True)
+    store = RunStore(database_url)
+    client = DBOSClient(system_database_url=database_url, lazy=True)
     workers = []
 
     def worker(mode):
         process = subprocess.Popen(
-            [sys.executable, "-c", _WORKER, url, str(tmp_path), mode]
+            [sys.executable, "-c", _WORKER, database_url, str(tmp_path), mode]
         )
         workers.append(process)
         return process
@@ -94,13 +89,10 @@ edges:
         else:
 
             def receive_checkpoint():
-                with store.engine.connect() as conn:
-                    return conn.execute(
-                        text(
-                            "SELECT 1 FROM dbos.operation_outputs WHERE workflow_uuid = :id AND function_name = 'DBOS.sleep'"
-                        ),
-                        {"id": run_id},
-                    ).first()
+                return any(
+                    step["function_name"] == "DBOS.sleep"
+                    for step in client.list_workflow_steps(run_id, load_output=False)
+                )
 
             wait_until(receive_checkpoint)
         first.kill()

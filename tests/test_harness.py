@@ -47,6 +47,22 @@ def harness(tmp_path: Path) -> WorktreeHarness:
     return WorktreeHarness(repo, tmp_path / "worktrees")
 
 
+def test_candidate_rejects_filenames_that_cannot_round_trip(harness, monkeypatch):
+    git_original = harness._git
+
+    def git_with_invalid_path(repo, *args, **kwargs):
+        if args[0] == "diff-tree":
+            return b"invalid-\xff.txt\0"
+        return git_original(repo, *args, **kwargs)
+
+    monkeypatch.setattr(harness, "_git", git_with_invalid_path)
+    with pytest.raises(HarnessError, match="filenames must be valid UTF-8"):
+        harness.apply(
+            CodingRequest(operation_id="invalid-path", prompt="Test"), lambda _: None
+        )
+    assert not git(harness.repo_dir, "for-each-ref", "refs/sdlc-graph/coding")
+
+
 def test_parallel_candidates_merge_without_moving_source(
     harness: WorktreeHarness,
 ) -> None:

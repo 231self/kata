@@ -18,7 +18,7 @@ export const statusLabels: Record<NodeStatus, string> = {
 
 export type EdgeRole = "correction" | "learning" | "forward";
 
-const correctionNodes = new Set(["revise_implementation", "revise_design", "revise_security"]);
+const correctionNodes = new Set(["repair", "revise_implementation", "revise_design", "revise_security"]);
 
 export function edgeRole(from: string, to: string): EdgeRole {
   if (from === "telemetry" && to === "requirements") return "learning";

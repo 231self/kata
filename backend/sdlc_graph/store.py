@@ -1,11 +1,13 @@
-"""PostgreSQL projections and atomic boundaries shared with the DBOS system database."""
+"""Durable projections and atomic boundaries shared with the DBOS system database."""
 
-from collections.abc import Callable, Iterable
-from datetime import timedelta
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Column,
     DateTime,
@@ -19,6 +21,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    event,
     func,
     insert,
     select,
@@ -27,8 +30,41 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.engine import Connection, make_url
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import URL, Connection, make_url
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy.types import TypeDecorator
 
+
+class UtcDateTime(TypeDecorator):
+    """SQLite stores UTC as a datetime without offset metadata."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_result_value(self, value, dialect):
+        if value is not None and dialect.name == "sqlite":
+            return value.replace(tzinfo=UTC)
+        return value
+
+
+class DatabaseTimestamp(FunctionElement):
+    type = UtcDateTime()
+    inherit_cache = True
+
+
+@compiles(DatabaseTimestamp)
+def _timestamp_default(_element, _compiler, **_kwargs):
+    return "CURRENT_TIMESTAMP"
+
+
+@compiles(DatabaseTimestamp, "sqlite")
+def _timestamp_sqlite(_element, _compiler, **_kwargs):
+    return "STRFTIME('%Y-%m-%d %H:%M:%f', 'now')"
+
+
+json_column = JSON().with_variant(JSONB(), "postgresql")
 metadata = MetaData()
 runs = Table(
     "sdlc_runs",
@@ -37,32 +73,32 @@ runs = Table(
     Column("graph_id", String, nullable=False),
     Column("graph_name", String, nullable=False),
     Column("graph_version", Integer, nullable=False),
-    Column("graph", JSONB, nullable=False),
+    Column("graph", json_column, nullable=False),
     Column("mode", String, nullable=False),
     Column("status", String, nullable=False),
-    Column("inputs", JSONB, nullable=False),
-    Column("result", JSONB),
+    Column("inputs", json_column, nullable=False),
+    Column("result", json_column),
     Column("error", Text),
     Column("step_count", Integer, nullable=False, server_default="0"),
     Column(
-        "created_at", DateTime(timezone=True), nullable=False, server_default=func.now()
+        "created_at", UtcDateTime(), nullable=False, server_default=DatabaseTimestamp()
     ),
     Column(
-        "updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()
+        "updated_at", UtcDateTime(), nullable=False, server_default=DatabaseTimestamp()
     ),
 )
 events = Table(
     "sdlc_events",
     metadata,
-    Column("id", BigInteger, primary_key=True),
+    Column("id", BigInteger().with_variant(Integer(), "sqlite"), primary_key=True),
     Column("run_id", ForeignKey(runs.c.id), nullable=False),
     Column("event_key", String, nullable=False),
     Column("kind", String, nullable=False),
     Column("node_id", String),
     Column("step_id", String),
-    Column("data", JSONB, nullable=False),
+    Column("data", json_column, nullable=False),
     Column(
-        "created_at", DateTime(timezone=True), nullable=False, server_default=func.now()
+        "created_at", UtcDateTime(), nullable=False, server_default=DatabaseTimestamp()
     ),
     UniqueConstraint("run_id", "event_key"),
 )
@@ -75,11 +111,11 @@ artifacts = Table(
     Column("step_id", String, nullable=False),
     Column("kind", String, nullable=False),
     Column("name", String, nullable=False),
-    Column("data", JSONB, nullable=False),
+    Column("data", json_column, nullable=False),
     Column("uri", Text),
-    Column("parent_ids", JSONB, nullable=False),
+    Column("parent_ids", json_column, nullable=False),
     Column(
-        "created_at", DateTime(timezone=True), nullable=False, server_default=func.now()
+        "created_at", UtcDateTime(), nullable=False, server_default=DatabaseTimestamp()
     ),
 )
 approvals = Table(
@@ -91,14 +127,14 @@ approvals = Table(
     Column("step_id", String, nullable=False),
     Column("workflow_id", String, nullable=False),
     Column("status", String, nullable=False),
-    Column("artifact_ids", JSONB, nullable=False),
+    Column("artifact_ids", json_column, nullable=False),
     Column("actor", String),
     Column("reason", Text),
     Column(
-        "created_at", DateTime(timezone=True), nullable=False, server_default=func.now()
+        "created_at", UtcDateTime(), nullable=False, server_default=DatabaseTimestamp()
     ),
-    Column("expires_at", DateTime(timezone=True), nullable=False),
-    Column("decided_at", DateTime(timezone=True)),
+    Column("expires_at", UtcDateTime(), nullable=False),
+    Column("decided_at", UtcDateTime()),
     UniqueConstraint("run_id", "step_id"),
 )
 approval_claims = Table(
@@ -117,8 +153,22 @@ feedback = Table(
     Column("value", Float, nullable=False),
     Column("detail", Text, nullable=False),
     Column(
-        "created_at", DateTime(timezone=True), nullable=False, server_default=func.now()
+        "created_at", UtcDateTime(), nullable=False, server_default=DatabaseTimestamp()
     ),
+)
+feature_flows = Table(
+    "sdlc_feature_flows",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("version", Integer, primary_key=True),
+    Column("graph", json_column, nullable=False),
+)
+feature_workspaces = Table(
+    "sdlc_feature_workspaces",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("name", String, nullable=False),
+    Column("checkout", Text, nullable=False, unique=True),
 )
 Index("sdlc_run_recent", runs.c.created_at.desc(), runs.c.id)
 Index("sdlc_event_run_order", events.c.run_id, events.c.id)
@@ -142,6 +192,24 @@ class ApprovalConflict(Exception):
     """The approval is already closed or the submitted decision differs from the stored one."""
 
 
+def _upsert(conn: Connection, table: Table):
+    insert_for_dialect = sqlite_insert if conn.dialect.name == "sqlite" else pg_insert
+    return insert_for_dialect(table)
+
+
+def _clock(conn: Connection) -> datetime:
+    if conn.dialect.name == "sqlite":
+        return datetime.now(UTC)
+    return conn.execute(select(func.clock_timestamp())).scalar_one()
+
+
+def _configure_sqlite_connection(dbapi_conn, _record) -> None:
+    # Match DBOS's transaction mode and allow concurrent readers through WAL.
+    dbapi_conn.isolation_level = "IMMEDIATE"
+    dbapi_conn.execute("PRAGMA busy_timeout=30000")
+    dbapi_conn.execute("PRAGMA foreign_keys=ON")
+
+
 def _event(
     conn: Connection,
     run_id: str,
@@ -153,7 +221,7 @@ def _event(
     data: dict | None = None,
 ) -> None:
     conn.execute(
-        pg_insert(events)
+        _upsert(conn, events)
         .values(
             run_id=run_id,
             event_key=event_key,
@@ -168,7 +236,9 @@ def _event(
 
 def _touch(conn: Connection, run_id: str, **values: Any) -> None:
     conn.execute(
-        update(runs).where(runs.c.id == run_id).values(updated_at=func.now(), **values)
+        update(runs)
+        .where(runs.c.id == run_id)
+        .values(updated_at=DatabaseTimestamp(), **values)
     )
 
 
@@ -185,17 +255,44 @@ def _public_table_columns(table: Table, private: str) -> Iterable[Any]:
 
 
 class RunStore:
-    def __init__(self, database_url: str):
+    def __init__(self, database_url: str | URL):
         url = make_url(database_url)
-        if url.get_backend_name() != "postgresql":
-            raise ValueError("The graph runtime requires a PostgreSQL database URL.")
-        self.engine = create_engine(
-            url.set(drivername="postgresql+psycopg"), pool_pre_ping=True
-        )
+        self.is_sqlite = url.get_backend_name() == "sqlite"
+        if self.is_sqlite:
+            if (
+                not url.database
+                or url.database == ":memory:"
+                or url.query.get("mode") == "memory"
+            ):
+                raise ValueError(
+                    "The durable runtime requires a file-backed SQLite database."
+                )
+            self.engine = create_engine(url)
+            event.listen(self.engine, "connect", _configure_sqlite_connection)
+        elif url.get_backend_name() == "postgresql":
+            self.engine = create_engine(
+                url.set(drivername="postgresql+psycopg"), pool_pre_ping=True
+            )
+        else:
+            raise ValueError(
+                "The graph runtime requires a SQLite or PostgreSQL database URL."
+            )
+
+    @contextmanager
+    def _write(self) -> Iterator[Connection]:
+        with self.engine.begin() as conn:
+            if self.is_sqlite:
+                # BEGIN before any reads. SQLite does not implement SELECT FOR UPDATE.
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            yield conn
 
     def initialize(self) -> None:
-        with self.engine.begin() as conn:
-            conn.execute(text("SELECT pg_advisory_xact_lock(612009834672997908)"))
+        if self.is_sqlite:
+            with self.engine.connect() as conn:
+                conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one()
+        with self._write() as conn:
+            if not self.is_sqlite:
+                conn.execute(text("SELECT pg_advisory_xact_lock(612009834672997908)"))
             metadata.create_all(conn)
 
     def close(self) -> None:
@@ -205,6 +302,82 @@ class RunStore:
         with self.engine.connect() as conn:
             return conn.execute(text("SELECT 1")).scalar_one() == 1
 
+    def list_feature_flows(self) -> list[dict]:
+        latest = (
+            select(
+                feature_flows.c.id, func.max(feature_flows.c.version).label("version")
+            )
+            .group_by(feature_flows.c.id)
+            .subquery()
+        )
+        with self.engine.connect() as conn:
+            return list(
+                conn.execute(
+                    select(feature_flows.c.graph)
+                    .join(
+                        latest,
+                        (latest.c.id == feature_flows.c.id)
+                        & (latest.c.version == feature_flows.c.version),
+                    )
+                    .order_by(feature_flows.c.id)
+                ).scalars()
+            )
+
+    def get_feature_flow(self, flow_id: str) -> dict | None:
+        with self.engine.connect() as conn:
+            return conn.execute(
+                select(feature_flows.c.graph)
+                .where(feature_flows.c.id == flow_id)
+                .order_by(feature_flows.c.version.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+
+    def save_feature_flow(self, graph: dict) -> bool:
+        with self._write() as conn:
+            inserted = conn.execute(
+                _upsert(conn, feature_flows)
+                .values(id=graph["id"], version=graph["version"], graph=graph)
+                .on_conflict_do_nothing()
+                .returning(feature_flows.c.id)
+            ).scalar_one_or_none()
+            return inserted is not None
+
+    def list_feature_workspaces(self) -> list[dict]:
+        with self.engine.connect() as conn:
+            return [
+                dict(row)
+                for row in conn.execute(
+                    select(feature_workspaces).order_by(feature_workspaces.c.name)
+                ).mappings()
+            ]
+
+    def create_feature_workspace(self, *, name: str, checkout: str) -> dict:
+        with self._write() as conn:
+            created = (
+                conn.execute(
+                    _upsert(conn, feature_workspaces)
+                    .values(id=f"workspace-{uuid4().hex}", name=name, checkout=checkout)
+                    .on_conflict_do_nothing(
+                        index_elements=[feature_workspaces.c.checkout]
+                    )
+                    .returning(feature_workspaces)
+                )
+                .mappings()
+                .one_or_none()
+            )
+            existing = (
+                created
+                if created is not None
+                else conn.execute(
+                    select(feature_workspaces).where(
+                        feature_workspaces.c.checkout == checkout
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            return dict(existing)
+
     def create_run(
         self,
         run_id: str,
@@ -213,7 +386,7 @@ class RunStore:
         inputs: dict,
         enqueue: Callable[[Connection, dict], None],
     ) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             recent = conn.execute(
                 select(feedback)
                 .where(feedback.c.graph_id == graph["id"])
@@ -280,7 +453,7 @@ class RunStore:
     def add_feedback(
         self, run_id: str, *, metric: str, value: float, detail: str = ""
     ) -> dict:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             graph_id = conn.execute(
                 select(runs.c.graph_id).where(runs.c.id == run_id)
             ).scalar_one_or_none()
@@ -311,11 +484,11 @@ class RunStore:
         )
 
     def started(self, run_id: str) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(
                 update(runs)
                 .where(runs.c.id == run_id, runs.c.status == "queued")
-                .values(status="running", updated_at=func.now())
+                .values(status="running", updated_at=DatabaseTimestamp())
             )
             _event(conn, run_id, "run.started", "run.started")
 
@@ -328,7 +501,7 @@ class RunStore:
         scope: str,
         max_visits: int | None,
     ) -> str | None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             run = _lock_run(conn, run_id)
             key = f"{step_id}:started"
             already_recorded = conn.execute(
@@ -366,11 +539,11 @@ class RunStore:
     def node_result(
         self, run_id: str, node_id: str, step_id: str, output: dict, drafts: list[dict]
     ) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             _touch(conn, run_id)
             if drafts:
                 conn.execute(
-                    pg_insert(artifacts).on_conflict_do_nothing(
+                    _upsert(conn, artifacts).on_conflict_do_nothing(
                         index_elements=[artifacts.c.id]
                     ),
                     drafts,
@@ -394,7 +567,7 @@ class RunStore:
         step_id: str,
         data: dict,
     ) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             _touch(conn, run_id)
             _event(
                 conn,
@@ -416,13 +589,11 @@ class RunStore:
         artifact_ids: list[str],
         timeout_seconds: float,
     ) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             _lock_run(conn, run_id)
-            expires_at = conn.execute(
-                select(func.clock_timestamp())
-            ).scalar_one() + timedelta(seconds=timeout_seconds)
+            expires_at = _clock(conn) + timedelta(seconds=timeout_seconds)
             created = conn.execute(
-                pg_insert(approvals)
+                _upsert(conn, approvals)
                 .values(
                     id=approval_id,
                     run_id=run_id,
@@ -456,7 +627,7 @@ class RunStore:
         step_id: str,
         frontier: list[str],
     ) -> bool:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             approved_frontier = conn.execute(
                 select(approvals.c.artifact_ids).where(
                     approvals.c.id == approval_id,
@@ -468,7 +639,7 @@ class RunStore:
             if not frontier or approved_frontier != frontier:
                 return False
             conn.execute(
-                pg_insert(approval_claims)
+                _upsert(conn, approval_claims)
                 .values(approval_id=approval_id, step_id=step_id)
                 .on_conflict_do_nothing(index_elements=[approval_claims.c.approval_id])
             )
@@ -481,16 +652,10 @@ class RunStore:
 
     def approval_seconds_remaining(self, approval_id: str) -> float:
         with self.engine.connect() as conn:
-            seconds = func.extract(
-                "epoch", approvals.c.expires_at - func.clock_timestamp()
-            )
-            return float(
-                conn.execute(
-                    select(func.greatest(0, seconds)).where(
-                        approvals.c.id == approval_id
-                    )
-                ).scalar_one()
-            )
+            expires_at = conn.execute(
+                select(approvals.c.expires_at).where(approvals.c.id == approval_id)
+            ).scalar_one()
+            return max(0.0, (expires_at - _clock(conn)).total_seconds())
 
     def decide_approval(
         self,
@@ -499,7 +664,7 @@ class RunStore:
         message: dict,
         notify: Callable[[Connection, str, dict], None],
     ) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             run_status = conn.execute(
                 select(runs.c.status).where(runs.c.id == run_id).with_for_update()
             ).scalar_one_or_none()
@@ -523,7 +688,7 @@ class RunStore:
                 and approval["reason"] == message["reason"]
             ):
                 return
-            now = conn.execute(select(func.clock_timestamp())).scalar_one()
+            now = _clock(conn)
             if (
                 approval["status"] != "pending"
                 or run_status not in {"running", "waiting_approval"}
@@ -543,7 +708,7 @@ class RunStore:
             notify(conn, approval["workflow_id"], message)
 
     def close_approval(self, run_id: str, approval_id: str) -> dict:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             _lock_run(conn, run_id)
             approval = (
                 conn.execute(select(approvals).where(approvals.c.id == approval_id))
@@ -556,7 +721,7 @@ class RunStore:
                 conn.execute(
                     update(approvals)
                     .where(approvals.c.id == approval_id)
-                    .values(status=status, decided_at=func.now())
+                    .values(status=status, decided_at=DatabaseTimestamp())
                 )
             pending = conn.execute(
                 select(approvals.c.id)
@@ -585,14 +750,14 @@ class RunStore:
             return output
 
     def finish(self, run_id: str, status: str, result: dict, error: str | None) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             _touch(conn, run_id, status=status, result=result, error=error)
             pending = conn.execute(
                 update(approvals)
                 .where(approvals.c.run_id == run_id, approvals.c.status == "pending")
                 .values(
                     status="expired",
-                    decided_at=func.now(),
+                    decided_at=DatabaseTimestamp(),
                     reason="Run finished before decision.",
                 )
                 .returning(approvals.c.id, approvals.c.node_id, approvals.c.step_id)

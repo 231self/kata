@@ -1,0 +1,86 @@
+# Deliver a feature from the browser
+
+The author defines the feature and the reviewer decides whether to accept the result. The workflow handles design, implementation, checks, independent review, repairs, and preparation of the verified handoff.
+
+```mermaid
+flowchart LR
+    Spec[Author OpenSpec change] --> Base[Snapshot Git and check baseline]
+    Base --> Plan[Generate design and tasks]
+    Plan --> Code[Edit isolated worktree]
+    Code --> Checks[Run project checks]
+    Checks -->|Pass| Reviews[Run two independent reviews in parallel]
+    Checks -->|Fail| Repair[Repair candidate]
+    Reviews -->|Findings| Repair
+    Repair --> Checks
+    Reviews -->|Pass| Handoff[Package verified patch or draft PR]
+    Handoff --> Outcome[Human outcome review]
+    Outcome -->|Accept| Accepted[Record acceptance]
+    Outcome -->|Decline or expire| Failed[End run]
+```
+
+## Configure the host once
+
+Run the feature API on the machine with Git, Docker, and the coding CLIs. Use a trusted local operator account and bind the API to loopback. The deterministic demo still runs entirely in Compose without any coding CLI or model credentials.
+
+Install the lab dependencies. The API creates its SQLite database under `.sdlc` on first launch.
+
+```sh
+uv sync --locked
+npm ci --prefix frontend
+mkdir -p .sdlc
+```
+
+### Runner setup
+
+| Runner | Host setup |
+| --- | --- |
+| **Pi** | Default. Install Pi and configure provider access. Set `SDLC_PI_MODEL` to override its configured model. The adapter uses headless mode with built-in file tools and no discovered project extensions. [Pi CLI flags](https://docs.pi.dev/latest/cli) |
+| **OpenCode** | Install OpenCode V2 and configure provider access. Set `SDLC_OPENCODE_MODEL` to a `provider/model` string. For a custom provider such as oMLX, point `SDLC_OPENCODE_CONFIG` at a separate JSON file containing its `providers` and optional `model` settings. The runner applies its own file-tool permissions in a standalone session. [OpenCode configuration](https://opencode.ai/docs/config) |
+| **Codex** | Optional. Install and authenticate the CLI, then set `SDLC_ENABLE_CODEX=1` to offer it in the runner selector. |
+
+Each runner supports `SDLC_<RUNNER>_EXECUTABLE` and `SDLC_<RUNNER>_TIMEOUT_SECONDS`. Only the host configures binaries, models, and credentials. The browser selects a configured runner for the run. Pi and OpenCode review an attached diff and are intended for feature changes with a text diff of at most 37 KB.
+
+### Browser workspace registration
+
+Choose one or more parent directories that contain trusted Git checkouts. Set `SDLC_FEATURE_WORKSPACE_ROOTS` to those absolute paths, separated by your platform's path-list separator. Provide an operator-owned policy in `.sdlc/workspace-policy.json`. Every workspace added through the browser uses this policy and hands off a verified patch.
+
+```json
+{
+  "base_branch": "main",
+  "allowed_paths": ["src", "tests"],
+  "check_image": "python:3.12-alpine",
+  "checks": [
+    {
+      "name": "Unit suite",
+      "argv": ["python", "-m", "unittest", "discover", "-s", "tests"],
+      "timeout": 90
+    }
+  ]
+}
+```
+
+Adjust the paths and checks to match your repositories. The image must already be on the host. For the example, run `docker pull python:3.12-alpine`. The check container receives a Git archive of the exact commit and runs unprivileged with no network or host mounts. Choose commands that exercise the project and fail if its required behavior regresses.
+
+```sh
+SDLC_FEATURE_WORKSPACE_ROOTS=/absolute/path/to/projects \
+SDLC_FEATURE_WORKSPACE_POLICY="$PWD/.sdlc/workspace-policy.json" \
+uv run uvicorn sdlc_graph.api:app --host 127.0.0.1 --port 8000
+```
+
+In a second terminal run `npm run dev --prefix frontend` and open the URL printed by Vite. Set `SDLC_DATABASE_URL` if you use PostgreSQL or want to specify a different SQLite file.
+
+### Individual project policies and draft PRs
+
+For project-specific checks or draft PR publication, set `SDLC_FEATURE_PROJECTS` to an operator-owned JSON file. Each entry uses the same check-policy fields plus `name` and an absolute `checkout` path. A project with `"github_repo": "owner/project"` also opts into pushing a feature branch and opening a verified draft PR. Authenticate `gh` with the required access. At publication, the GitHub base branch must still match the run's pinned base.
+
+The registered checkout supplies the committed source. The lab leaves local edits and project branches alone. It keeps run worktrees and candidate commits in private run storage. An accepted outcome records the human decision. The repository's release process handles merge and deployment.
+
+## Author and launch
+
+1. In **Workflow**, select **Feature delivery**. Click **Add workspace** and enter the root directory of your local Git checkout. A saved workspace can be selected on later runs.
+2. Use **Create flow** to fork the built-in workflow. Set step and repair budgets, choose whether to repair or stop after checks or review, and preview the graph. The JSON editor also exposes node settings, conditional failure routes, and the approval timeout. Save a version and select it when launching. Required verification stages and outcome approval stay on the path to acceptance. Existing runs keep the exact graph revision they started with.
+3. Select **Pi**, **OpenCode**, or **Codex**. Describe the change in chat, answer follow-up questions, and edit the resulting requirements. You can also fill in the brief and acceptance criteria directly. **Start feature** submits the specification and begins durable execution.
+4. Follow the graph and execution evidence. Open **Implementation design and plan** in the artifact inspector to download the OpenSpec change with the proposal, requirements delta, design, and tasks. Extract it at a project root to use the files with OpenSpec. [OpenSpec project](https://github.com/Fission-AI/OpenSpec)
+5. When the run reaches **Feature outcome review**, inspect the patch or draft PR, checks, and reviewer findings, then accept or decline the outcome.
+
+The HTTP API supports the same workflow. Use `GET /api/feature-runners` to discover runners, `POST /api/feature-workspaces` to register a workspace, and `POST /api/features` to start a run with `project`, `spec`, `runner`, `flow_id`, and `flow_version`. Download evidence from `/api/runs/{id}/openspec` and `/api/runs/{id}/feature-patch`. The API schema is at [localhost:8000/docs](http://127.0.0.1:8000/docs).

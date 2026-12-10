@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
+from math import isfinite
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
@@ -163,9 +164,10 @@ class WorktreeHarness:
                     .strip()
                     .decode("ascii")
                 )
+                result = self._result(request, commit, fingerprint)
                 self._git(self.repo_dir, "update-ref", ref, commit, "0" * len(commit))
 
-            return self._result(request, commit, fingerprint)
+            return result
 
     def _result(
         self, request: CodingRequest, commit: str, fingerprint: str
@@ -183,20 +185,23 @@ class WorktreeHarness:
             "diff-tree",
             "--no-commit-id",
             "--name-only",
+            "--no-renames",
             "-r",
             "-z",
             base,
             commit,
         )
+        try:
+            changed_paths = tuple(
+                path.decode("utf-8") for path in files.split(b"\0") if path
+            )
+        except UnicodeDecodeError:
+            raise HarnessError("Candidate filenames must be valid UTF-8") from None
         return CodingResult(
             operation_id=request.operation_id,
             base_sha=base,
             commit_sha=commit,
-            changed_paths=tuple(
-                path.decode("utf-8", errors="replace")
-                for path in files.split(b"\0")
-                if path
-            ),
+            changed_paths=changed_paths,
         )
 
     def _resolve(self, ref: str) -> str:
@@ -251,7 +256,11 @@ class WorktreeHarness:
 
     @staticmethod
     def _git(
-        repo: Path, *args: str, stdin: bytes | None = None, allow_missing: bool = False
+        repo: Path,
+        *args: str,
+        stdin: bytes | None = None,
+        allow_missing: bool = False,
+        github_auth: bool = False,
     ) -> bytes:
         command = [
             "git",
@@ -277,6 +286,21 @@ class WorktreeHarness:
             GIT_COMMITTER_NAME=_GIT_IDENTITY,
             GIT_COMMITTER_EMAIL=_GIT_EMAIL,
         )
+        if github_auth:
+            env.update(
+                {
+                    key: os.environ[key]
+                    for key in (
+                        "HOME",
+                        "XDG_CONFIG_HOME",
+                        "GH_CONFIG_DIR",
+                        "GH_TOKEN",
+                        "GITHUB_TOKEN",
+                    )
+                    if key in os.environ
+                }
+            )
+            env["GH_PROMPT_DISABLED"] = "1"
         try:
             result = subprocess.run(
                 command,
@@ -307,7 +331,7 @@ class CodexHarness:
         executable: str = "codex",
         timeout_seconds: float = 600,
     ) -> None:
-        if timeout_seconds <= 0:
+        if not isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("Codex timeout must be positive")
         self.worktrees = WorktreeHarness(repo_dir, workspace_dir)
         self.enabled = enabled
@@ -322,6 +346,70 @@ class CodexHarness:
         )
 
     def _edit(self, checkout: Path, request: CodingRequest) -> None:
+        self._execute(
+            checkout,
+            "Work in this checkout. Apply the requested local software change. "
+            "Leave edits in the working tree and do not commit, push, or deploy.\n\n"
+            f"{request.prompt}",
+            sandbox="workspace-write",
+        )
+
+    def inspect[Result: BaseModel](
+        self, request: CodingRequest, schema: type[Result]
+    ) -> Result:
+        """Run an independent read-only session and validate its structured result."""
+        if not self.enabled:
+            raise HarnessError("The Codex harness requires explicit enablement")
+        base = self.worktrees._resolve(request.base_ref or "HEAD")
+        key = hashlib.sha256(request.operation_id.encode()).hexdigest()
+        with self.worktrees._checkout(base, key) as checkout:
+            return self._structured(checkout, request.prompt, schema)
+
+    def draft[Result: BaseModel](self, prompt: str, schema: type[Result]) -> Result:
+        if not self.enabled:
+            raise HarnessError("The Codex harness requires explicit enablement")
+        with tempfile.TemporaryDirectory(prefix="sdlc-spec-") as directory:
+            return self._structured(Path(directory), prompt, schema)
+
+    def _structured[Result: BaseModel](
+        self, checkout: Path, prompt: str, schema: type[Result]
+    ) -> Result:
+        with tempfile.TemporaryDirectory() as temp:
+            schema_file = Path(temp) / "schema.json"
+            output_file = Path(temp) / "result.json"
+            schema_file.write_text(
+                json.dumps(schema.model_json_schema()), encoding="utf-8"
+            )
+            self._execute(
+                checkout,
+                prompt,
+                sandbox="read-only",
+                options=(
+                    "--output-schema",
+                    str(schema_file),
+                    "--output-last-message",
+                    str(output_file),
+                ),
+            )
+            try:
+                with output_file.open("rb") as stream:
+                    raw = stream.read(65_537)
+                if len(raw) > 65_536:
+                    raise ValueError("The structured response exceeded 64 KiB")
+                return schema.model_validate_json(raw)
+            except (OSError, ValueError):
+                raise HarnessError(
+                    "Codex did not produce the required structured result"
+                ) from None
+
+    def _execute(
+        self,
+        checkout: Path,
+        prompt: str,
+        *,
+        sandbox: str,
+        options: tuple[str, ...] = (),
+    ) -> None:
         command = [
             self.executable,
             "--no-daemon",
@@ -329,7 +417,7 @@ class CodexHarness:
             "never",
             "exec",
             "--sandbox",
-            "workspace-write",
+            sandbox,
             "--ignore-user-config",
             "--ignore-rules",
             "--ephemeral",
@@ -339,6 +427,7 @@ class CodexHarness:
             "sandbox_workspace_write.network_access=false",
             "-c",
             "shell_environment_policy.ignore_default_excludes=false",
+            *options,
             "-",
         ]
         env = {
@@ -346,11 +435,6 @@ class CodexHarness:
             for key in (*_CODEX_ENV, *_CODEX_AUTH)
             if key in os.environ
         }
-        prompt = (
-            "Work in this checkout. Apply the requested local software change. "
-            "Leave edits in the working tree and do not commit, push, or deploy.\n\n"
-            f"{request.prompt}"
-        )
         try:
             with subprocess.Popen(
                 command,

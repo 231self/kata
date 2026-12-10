@@ -3,6 +3,12 @@ export type Planner = "deterministic" | "magenticbrain";
 export type RunStatus = "queued" | "running" | "waiting_approval" | "succeeded" | "failed" | "rejected";
 export type NodeKind = "action" | "fork" | "join" | "approval" | "terminal";
 
+export interface FeatureProject { id: string; name: string; draft_pr: boolean }
+export type Runner = "pi" | "opencode" | "codex";
+export interface RunnerOption { id: Runner; name: string; available: boolean }
+export interface SpecMessage { role: "user" | "assistant"; text: string }
+export interface FeatureSpec { title: string; brief: string; acceptance: string[] }
+
 export interface NodeSpec {
   kind: NodeKind;
   label: string;
@@ -25,6 +31,8 @@ export interface WorkflowGraph {
   name: string;
   version: number;
   entry: string;
+  max_steps: number;
+  max_parallel_depth: number;
   nodes: Record<string, NodeSpec>;
   edges: EdgeSpec[];
 }
@@ -33,7 +41,7 @@ export interface RunSummary {
   id: string;
   graph_id: string;
   graph_version: number;
-  mode: Mode;
+  mode: Mode | "feature";
   status: RunStatus;
   step_count: number;
   created_at: string;
@@ -42,7 +50,7 @@ export interface RunSummary {
 
 export interface Run extends RunSummary {
   graph: WorkflowGraph;
-  inputs?: { _sdlc_planner?: { model: string } };
+  inputs?: { _sdlc_planner?: { model: string }; _sdlc_feature?: { runner?: Runner } };
   error: string | null;
 }
 
@@ -90,7 +98,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch("/api" + path, init);
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    const detail = typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`;
+    const detail = typeof body?.detail === "string" ? body.detail :
+      Array.isArray(body?.detail) ? body.detail.map((error: { loc: string[]; msg: string }) =>
+        `${error.loc.slice(1).join(".")} ${error.msg}`.trim()).join(" · ") : `HTTP ${response.status}`;
     throw new Error(detail);
   }
   return response.json() as Promise<T>;
@@ -109,6 +119,17 @@ export const api = {
   runs: (signal?: AbortSignal) => request<RunSummary[]>("/runs", { signal }),
   config: (signal: AbortSignal) => request<{ modes: Mode[]; planners?: Planner[] }>("/config", { signal }),
   start: (graph_id: string, mode: Mode, planner: Planner) => post<{ id: string }>("/runs", { graph_id, mode, planner }),
+  featureProjects: (signal: AbortSignal) => request<FeatureProject[]>("/feature-projects", { signal }),
+  featureRunners: (signal: AbortSignal) => request<{ default: Runner; runners: RunnerOption[] }>("/feature-runners", { signal }),
+  workspaceConfig: (signal: AbortSignal) => request<{ roots: string[] }>("/feature-workspaces/config", { signal }),
+  addWorkspace: (name: string, path: string) => post<FeatureProject>("/feature-workspaces", { name, path }),
+  draftSpec: (runner: Runner, messages: SpecMessage[], current_spec: FeatureSpec | null) =>
+    post<{ reply: string; spec: FeatureSpec | null }>("/feature-spec/draft", { runner, messages, current_spec }),
+  startFeature: (project: string, spec: FeatureSpec, runner: Runner, flow: WorkflowGraph) =>
+    post<{ id: string }>("/features", { project, spec, runner, flow_id: flow.id, flow_version: flow.version }),
+  previewFlow: (graph: unknown) => post<WorkflowGraph>("/feature-flows/validate", graph),
+  saveFlow: (graph: unknown, expected_version: number) =>
+    post<WorkflowGraph>("/feature-flows", { graph, expected_version }),
   decide: (run: string, approval: string, approved: boolean, actor: string, reason: string) =>
     post(`/runs/${run}/approvals/${encodeURIComponent(approval)}`, { approved, actor, reason }),
   snapshot: async (id: string, signal: AbortSignal): Promise<Snapshot> => {
@@ -122,6 +143,11 @@ export const api = {
     return { run, events, artifacts, approvals };
   },
 };
+
+export const isFeatureFlow = (graph: WorkflowGraph | undefined) =>
+  graph?.id === "feature-bootstrap" || !!graph?.id.startsWith("feature-flow-");
+
+export const runnerLabels: Record<Runner, string> = { pi: "Pi", opencode: "OpenCode", codex: "Codex" };
 
 export const runLabels: Record<RunStatus, string> = {
   queued: "Queued",

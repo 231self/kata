@@ -3,7 +3,9 @@ import {
   ArrowUpRight, Box, CircleHelp, GitBranch, Layers2, LockKeyhole, Play, RotateCcw, Workflow,
 } from "lucide-react";
 
-import { api, runLabels, type Mode, type Planner, type RunSummary, type Snapshot, type WorkflowGraph } from "./api";
+import { api, isFeatureFlow, runnerLabels, runLabels, type FeatureProject, type Mode, type Planner, type RunnerOption, type RunSummary, type Snapshot, type WorkflowGraph } from "./api";
+import { FeatureIntake } from "./FeatureIntake";
+import { FlowEditor } from "./FlowEditor";
 import { summarizeGraph } from "./graph-state";
 import { RunInspector } from "./RunInspector";
 import { WorkflowCanvas } from "./WorkflowCanvas";
@@ -21,6 +23,12 @@ export function App() {
   const [mode, setMode] = useState<Mode>("demo");
   const [planners, setPlanners] = useState<Planner[]>(["deterministic"]);
   const [planner, setPlanner] = useState<Planner>("deterministic");
+  const [featureProjects, setFeatureProjects] = useState<FeatureProject[]>([]);
+  const [runners, setRunners] = useState<RunnerOption[]>([]);
+  const [workspaceRoots, setWorkspaceRoots] = useState<string[]>([]);
+  const [editingFlow, setEditingFlow] = useState(false);
+  const [flowPreview, setFlowPreview] = useState<WorkflowGraph>();
+  const [featureError, setFeatureError] = useState<string | null>(null);
   const [graphId, setGraphId] = useState("");
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [runId, setRunId] = useState<string | null>(initialRun);
@@ -45,6 +53,16 @@ export function App() {
         setPlanners(configuration.planners ?? ["deterministic"]);
         setRunId((id) => id ?? (reload === 0 ? recentRuns[0]?.id : null) ?? null);
         setNetworkError(null);
+        if (knownGraphs.some(isFeatureFlow)) {
+          void Promise.allSettled([api.featureProjects(signal), api.featureRunners(signal), api.workspaceConfig(signal)]).then(([projects, options, workspace]) => {
+            if (signal.aborted) return;
+            if (projects.status === "fulfilled") setFeatureProjects(projects.value);
+            if (options.status === "fulfilled") setRunners(options.value.runners);
+            if (workspace.status === "fulfilled") setWorkspaceRoots(workspace.value.roots);
+            const failure = [projects, options, workspace].find((item) => item.status === "rejected");
+            setFeatureError(failure?.reason instanceof Error ? failure.reason.message : null);
+          });
+        }
       })
       .catch((error: Error) => { if (!signal.aborted) setNetworkError(error.message); })
       .finally(() => { if (!signal.aborted) setLoaded(true); });
@@ -87,15 +105,25 @@ export function App() {
 
   const current = snapshot?.run.id === runId ? snapshot : undefined;
   const launchGraph = graphs.find(({ id }) => id === graphId);
-  const graph = current?.run.graph ?? launchGraph;
+  const graph = current?.run.graph ?? flowPreview ?? launchGraph;
+  const featureWorkflow = isFeatureFlow(launchGraph);
+  const displayedFeature = isFeatureFlow(graph);
+  const runRunner = current?.run.inputs?._sdlc_feature?.runner ?? (displayedFeature && current?.run.mode === "codex" ? "codex" : undefined);
   const plannerAvailable = planners.includes("magenticbrain") &&
     Object.values(launchGraph?.nodes ?? {}).some(({ handler }) => handler === "plan");
   const runModel = current?.run.inputs?._sdlc_planner?.model;
   const state = useMemo(() => graph ? summarizeGraph(graph, current?.events ?? []) : null, [graph, current?.events]);
   const waiting = current?.approvals.filter(({ status }) => status === "pending").length ?? 0;
   const completedApprovals = current?.approvals.filter(({ status }) => status === "approved").length ?? 0;
+  const viewedGraph = current?.run.graph.id;
+
+  useEffect(() => {
+    if (viewedGraph) setGraphId(viewedGraph);
+  }, [viewedGraph]);
 
   function selectRun(id: string | null) {
+    setEditingFlow(false);
+    setFlowPreview(undefined);
     setSelected(null);
     setActionError(null);
     setRunId(id);
@@ -135,6 +163,8 @@ export function App() {
           <div className="overview-copy">
             <div className="workflow-meta"><GitBranch size={14} />{graph ? `${graph.id} / v${graph.version}` : "Workflows"}
               {runModel && <span title={runModel}>· MagenticBrain planner</span>}
+              {runRunner && <span>· {runnerLabels[runRunner]} runner</span>}
+              {flowPreview && <span>· Unsaved preview</span>}
             </div>
             <div className="overview-title">
               <h1>{graph?.name ?? "Workflow dashboard"}</h1>
@@ -157,7 +187,7 @@ export function App() {
                 {runs.map((run) => <option key={run.id} value={run.id}>{formatRun(run)}</option>)}
               </select>
             </label>}
-            {modes.length > 1 && <label><span>Harness</span><select value={mode}
+            {!featureWorkflow && modes.length > 1 && <label><span>Harness</span><select value={mode}
               onChange={(event) => setMode(event.target.value as Mode)}>
               {modes.map((option) => <option key={option}>{option}</option>)}
             </select></label>}
@@ -166,8 +196,12 @@ export function App() {
               <option value="deterministic">Deterministic</option>
               <option value="magenticbrain">MagenticBrain</option>
             </select></label>}
-            <button className="button primary" type="button" onClick={() => void launch()}
-              disabled={starting || !graphId}><Play size={15} fill="currentColor" />{starting ? "Starting…" : mode === "demo" ? "Run demo" : "Run Codex"}</button>
+            {featureWorkflow ? (runId ?
+              <button className="button primary" type="button" onClick={() => selectRun(null)}>New feature</button> :
+              <button className="button quiet-button" type="button" disabled={editingFlow}
+                onClick={() => setEditingFlow(true)}><GitBranch size={15} />{launchGraph?.id === "feature-bootstrap" ? "Create flow" : "Edit flow"}</button>) :
+              <button className="button primary" type="button" onClick={() => void launch()}
+                disabled={starting || !graphId}><Play size={15} fill="currentColor" />{starting ? "Starting…" : mode === "demo" ? "Run demo" : "Run Codex"}</button>}
           </div>
         </section>
         {(networkError || actionError || current?.run.error) && (
@@ -175,13 +209,27 @@ export function App() {
             {networkError && <button type="button" onClick={() => setReload((value) => value + 1)}>Retry connection</button>}
           </div>
         )}
+        {featureWorkflow && launchGraph && !runId && editingFlow && <FlowEditor key={launchGraph.id}
+          source={launchGraph} onPreview={(preview) => { setFlowPreview(preview); setSelected(null); }}
+          onClose={() => { setEditingFlow(false); setFlowPreview(undefined); }}
+          onSave={(saved) => {
+            setGraphs((items) => [...items.filter(({ id }) => id !== saved.id), saved]);
+            setGraphId(saved.id);
+            selectRun(null);
+          }} />}
+        {featureWorkflow && launchGraph && !runId && <div hidden={editingFlow}>
+          <FeatureIntake projects={featureProjects} runners={runners} roots={workspaceRoots}
+            flow={launchGraph} error={featureError} onProject={(project) => {
+              setFeatureProjects((items) => [...items.filter(({ id }) => id !== project.id), project]);
+            }} onRun={selectRun} />
+        </div>}
         {graph && state ? <>
           <section className="metrics" aria-label="Run metrics">
             <Metric icon={Layers2} label="Nodes completed" value={`${state.completed} / ${Object.keys(graph.nodes).length}`}
               hint={status === "succeeded" ? "Run complete" : "Completed across all iterations"} />
             <Metric icon={RotateCcw} label="Feedback loops" value={state.feedback} hint="Corrections and follow-ups" />
             <Metric icon={Box} label="Artifacts" value={current?.artifacts.length ?? 0} hint="Traceable workflow evidence" />
-            <Metric icon={LockKeyhole} label="Approvals" value={completedApprovals} hint={waiting ? `${waiting} decision pending` : "Release gates approved"} />
+            <Metric icon={LockKeyhole} label="Approvals" value={completedApprovals} hint={waiting ? `${waiting} decision pending` : displayedFeature ? "Outcomes accepted" : "Release gates approved"} />
           </section>
           <div className="workspace">
             <section className="graph-panel" aria-label="Workflow graph">

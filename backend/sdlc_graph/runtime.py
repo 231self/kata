@@ -15,8 +15,9 @@ from dbos import (
     SetWorkflowID,
     WorkflowSerializationFormat,
 )
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import URL, Connection
 
+from .feature_flows import FEATURE_GRAPH, FLOW_PREFIX
 from .graph import Edge, Node, WorkflowGraph, load_graph
 from .models import ActionResult
 from .store import ApprovalConflict, RunStore
@@ -43,32 +44,44 @@ _work_root: Path | None = None
 _graphs: dict[str, WorkflowGraph] = {}
 
 
-def configure(*, database_url: str, work_root: Path, graph_dir: Path) -> None:
+def configure(
+    *, work_root: Path, graph_dir: Path, database_url: str | None = None
+) -> None:
     global _store, _client, _work_root, _graphs
     if _store is not None:
         raise RuntimeError("The graph runtime is already configured.")
     graphs = {}
     for path in sorted(graph_dir.glob("*.y*ml")):
         graph = load_graph(path)
+        if graph.id.startswith(FLOW_PREFIX):
+            raise ValueError(
+                f"Graph ID {graph.id} uses the prefix reserved for saved feature flows"
+            )
         if graph.id in graphs:
             raise ValueError(f"Duplicate graph ID: {graph.id}")
         graphs[graph.id] = graph
     if not graphs:
         raise ValueError(f"No workflow graphs found in {graph_dir}")
     work_root.mkdir(parents=True, exist_ok=True)
-    store = RunStore(database_url)
+    store = RunStore(
+        database_url
+        or URL.create("sqlite", database=str(work_root.resolve() / "graphlab.sqlite3"))
+    )
+    dbos_settings = (
+        {"system_database_engine": store.engine}
+        if store.is_sqlite
+        else {"system_database_url": database_url}
+    )
     try:
         store.initialize()
         DBOS(
             config={
                 "name": "sdlc-graph-lab",
-                "system_database_url": database_url,
                 "enable_otlp": False,
+                **dbos_settings,
             }
         )
-        client = DBOSClient(
-            system_database_url=database_url, lazy=True, retry_connection_errors=False
-        )
+        client = DBOSClient(**dbos_settings, lazy=True, retry_connection_errors=False)
     except BaseException:
         store.close()
         raise
@@ -99,11 +112,25 @@ def get_store() -> RunStore:
 
 
 def list_graphs() -> list[WorkflowGraph]:
-    return [graph.model_copy(deep=True) for graph in _graphs.values()]
+    templates = [graph.model_copy(deep=True) for graph in _graphs.values()]
+    if FEATURE_GRAPH in _graphs:
+        templates.extend(
+            WorkflowGraph.model_validate(value)
+            for value in get_store().list_feature_flows()
+        )
+    return templates
 
 
 def get_graph(graph_id: str) -> WorkflowGraph:
-    return _graphs[graph_id].model_copy(deep=True)
+    if graph_id in _graphs:
+        return _graphs[graph_id].model_copy(deep=True)
+    if (
+        FEATURE_GRAPH in _graphs
+        and graph_id.startswith(FLOW_PREFIX)
+        and (saved := get_store().get_feature_flow(graph_id))
+    ):
+        return WorkflowGraph.model_validate(saved)
+    raise KeyError(graph_id)
 
 
 def start_run(graph: WorkflowGraph, *, mode: str, inputs: dict | None = None) -> str:

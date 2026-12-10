@@ -1,5 +1,5 @@
 import { Position, type XYPosition } from "@xyflow/react";
-import type { WorkflowGraph } from "./api";
+import { isFeatureFlow, type WorkflowGraph } from "./api";
 
 export const nodeWidth = 144;
 export const nodeHeight = 46;
@@ -30,6 +30,27 @@ const demoPositions: Record<string, XYPosition> = {
   done: { x: 709, y: 510 },
 };
 
+const featurePositions: Record<string, XYPosition> = {
+  intake: { x: 26, y: 34 },
+  baseline: { x: 198, y: 34 },
+  plan: { x: 370, y: 34 },
+  implement: { x: 542, y: 34 },
+  checks: { x: 714, y: 34 },
+  repair: { x: 714, y: 130 },
+  review: { x: 542, y: 130 },
+  acceptance: { x: 370, y: 105 },
+  maintainability: { x: 370, y: 174 },
+  review_join: { x: 198, y: 130 },
+  package: { x: 26, y: 130 },
+  draft: { x: 26, y: 284 },
+  outcome_review: { x: 198, y: 284 },
+  accept: { x: 370, y: 284 },
+  done: { x: 542, y: 284 },
+  declined: { x: 198, y: 365 },
+  base_failed: { x: 198, y: -48 },
+  verification_failed: { x: 714, y: 229 },
+};
+
 export function isDemoLayout(graph: WorkflowGraph) {
   // Respect snapshots and custom topologies rather than relying on a graph ID.
   return Object.keys(graph.nodes).length === Object.keys(demoPositions).length &&
@@ -38,6 +59,12 @@ export function isDemoLayout(graph: WorkflowGraph) {
 
 export function positions(graph: WorkflowGraph): Record<string, XYPosition> {
   if (isDemoLayout(graph)) return demoPositions;
+
+  if (isFeatureFlow(graph)) {
+    let extra = 0;
+    return Object.fromEntries(Object.keys(graph.nodes).map((id) =>
+      [id, featurePositions[id] ?? { x: 26 + (extra++ % 5) * 172, y: 457 + Math.floor((extra - 1) / 5) * 72 }]));
+  }
 
   const layers = new Map([[graph.entry, 0]]);
   const queue = [graph.entry];
@@ -80,7 +107,17 @@ const routes: Record<string, Route> = {
   "telemetry:requirements": { from: Right, to: Top, via: [{ x: 897, y: 441 }, { x: 897, y: 15 }, { x: 109, y: 15 }] },
 };
 
-export function routeFor(id: string, source: XYPosition, target: XYPosition, demo: boolean): Route {
+const featureRoutes: Record<string, Route> = {
+  "checks:review": { from: Left, to: Top, via: [{ x: 700, y: 57 }, { x: 700, y: 90 }, { x: 614, y: 90 }] },
+  "checks:repair": { from: Bottom, to: Top },
+  "repair:checks": { from: Right, to: Right, via: [{ x: 878, y: 153 }, { x: 878, y: 57 }] },
+  "review_join:repair": { from: Bottom, to: Bottom, via: [{ x: 270, y: 244 }, { x: 786, y: 244 }] },
+  "review_join:verification_failed": { from: Bottom, to: Left, via: [{ x: 270, y: 252 }] },
+  "checks:verification_failed": { from: Right, to: Right, via: [{ x: 894, y: 57 }, { x: 894, y: 252 }] },
+};
+
+export function routeFor(id: string, source: XYPosition, target: XYPosition, demo: boolean, feature: boolean): Route {
+  if (feature && featureRoutes[id]) return featureRoutes[id];
   if (demo && routes[id]) return routes[id];
   const dx = target.x - source.x;
   const dy = target.y - source.y;

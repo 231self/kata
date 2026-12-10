@@ -291,3 +291,35 @@ select {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; }
 }
+
+.feature-intake { background: var(--white); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+.feature-intake h2 { font-size: 16px; margin: 0; }
+.feature-intake h3 { font-size: 13px; margin: 0; }
+.feature-heading, .feature-intake-actions, .flow-actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.feature-intake label { display: grid; align-content: start; gap: 5px; font-weight: 700; font-size: 12px; }
+.feature-intake label span, .feature-intake-actions span { color: var(--muted); font-weight: 500; }
+.feature-intake input, .feature-intake select, .feature-intake textarea { width: 100%; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font: inherit; font-weight: 500; color: inherit; background: #fff; }
+.feature-intake textarea { resize: vertical; }
+.feature-intake fieldset { display: grid; gap: 12px; margin: 0; border: 0; padding: 0; min-width: 0; }
+.feature-intake .quiet-button { color: inherit; background: var(--white); border: 1px solid var(--border); }
+.feature-intake .quiet-button:hover:not(:disabled) { background: #f4f7fa; }
+.feature-config, .spec-workspace, .workspace-registration { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; margin-top: 14px; }
+.feature-config { max-width: 640px; }
+.spec-workspace > form { display: flex; flex-direction: column; align-items: stretch; gap: 10px; min-width: 0; }
+.spec-workspace .spec-chat { background: #f6f8fb; border-radius: 8px; padding: 14px; align-self: start; }
+.spec-chat .button, .workspace-registration .button { justify-self: start; align-self: start; }
+.spec-messages { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; max-height: 240px; overflow: auto; font-size: 12px; }
+.spec-messages li { padding: 8px 10px; background: var(--white); border: 1px solid var(--border); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.spec-messages li.user { background: #edf1fa; }
+.spec-messages p { margin: 3px 0 0; }
+.workspace-registration { background: #f6f8fb; padding: 14px; border-radius: 8px; }
+.workspace-registration p { grid-column: 1 / -1; margin: 0; overflow-wrap: anywhere; }
+.flow-editor .flow-fields { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); margin: 14px 0; }
+.flow-editor details { margin: 14px 0; }
+.flow-editor summary { cursor: pointer; font-size: 13px; font-weight: 700; }
+.flow-editor .flow-source { margin-top: 10px; }
+.flow-source textarea { font: 12px/1.5 "JetBrains Mono", monospace; }
+.flow-actions { justify-content: flex-end; }
+@media (max-width: 680px) {
+  .feature-config, .spec-workspace, .workspace-registration { grid-template-columns: minmax(0, 1fr); }
+}

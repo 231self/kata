@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from .feature import FEATURE_ACTIONS, FEATURE_INPUT, FeatureActions
 from .harness import (
     CodexHarness,
     CodingRequest,
@@ -729,6 +730,17 @@ def execute_action(
     artifact_ids: list[str],
 ) -> ActionResult:
     del artifact_ids
+    if handler in FEATURE_ACTIONS or handler == "feature_review":
+        if mode not in {"feature", "codex"} or FEATURE_INPUT not in inputs:
+            raise FixtureError(
+                "Feature actions require a submitted spec and a selected runner"
+            )
+        feature = FeatureActions(
+            run_id, step_id, attempt, work_root, inputs[FEATURE_INPUT], outputs
+        )
+        if handler == "feature_review":
+            return feature.review(params["focus"])
+        return FEATURE_ACTIONS[handler](feature)
     action = _ACTIONS.get(handler)
     if action is None:
         raise FixtureError(f"Unknown action handler {handler!r}")

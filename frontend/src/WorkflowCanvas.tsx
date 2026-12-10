@@ -9,7 +9,7 @@ import {
   Minus, Plus, Radio, ShieldCheck, Workflow, Wrench,
 } from "lucide-react";
 
-import type { NodeSpec, WorkflowGraph } from "./api";
+import { isFeatureFlow, type NodeSpec, type WorkflowGraph } from "./api";
 import { edgeRole, statusLabels, type NodeState } from "./graph-state";
 import { isDemoLayout, nodeHeight, nodeWidth, positions, roundedPath, routeFor } from "./graph-layout";
 
@@ -142,7 +142,7 @@ export function WorkflowCanvas({ graph, states, visitedEdges, selected, onSelect
     const key = `${edge.source}:${edge.target}`;
     const traversed = visitedEdges.has(key);
     const role = edgeRole(edge.source, edge.target);
-    const route = routeFor(key, layout[edge.source], layout[edge.target], demo);
+    const route = routeFor(key, layout[edge.source], layout[edge.target], demo, isFeatureFlow(graph));
     const alternate = Boolean(edge.condition) || role !== "forward" || edge.label === "Declined or expired";
     const stroke = role === "learning" ? (traversed ? "#6978cb" : "#a0a9d3") :
       role === "correction" ? (traversed ? "#b97a2a" : "#cbad7c") : traversed ? "#337c68" : "#96a6a1";

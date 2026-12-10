@@ -3,11 +3,80 @@
 [![CI](https://github.com/231self/sdlc-graph-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/231self/sdlc-graph-lab/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-SDLC Graph Lab is a runnable reference architecture for graph-based software development. A typed YAML graph coordinates planning, isolated coding, integration, independent verification, human approval, and production feedback. DBOS and PostgreSQL keep the execution recoverable while the React Flow dashboard explains which route the run took and what evidence it produced.
+SDLC Graph Lab is a browser app for taking a feature from a human-written spec to a verified candidate in an existing Git repository. Pi is the default runner, and OpenCode or Codex can be selected per run. DBOS checkpoints each run in SQLite by default, while the React Flow dashboard shows the graph, verification evidence, and human decisions.
 
-## Run the demo
+[Deliver a feature](#deliver-a-feature) · [Run the deterministic demo](#run-the-deterministic-demo) · [Agent setup prompt](#agent-setup-prompt) · [Architecture](#architecture)
 
-Requirements are Docker with Compose and an available local port 8080. The default demo uses no credentials.
+## Deliver a feature
+
+A person authors the OpenSpec change and reviews the outcome. The workflow pins the Git base, checks the baseline, generates a design and task list, implements in an isolated worktree, and runs the project's Docker checks and two independent reviews. If verification finds a problem, the flow can repair the candidate and run the checks again within its configured budget.
+
+```mermaid
+flowchart LR
+    Spec[Human OpenSpec authoring] --> Base[Snapshot source and check baseline]
+    Base --> Plan[Design and tasks]
+    Plan --> Code[Implement in a Git worktree]
+    Code --> Checks[Project checks]
+    Checks -->|Pass| Review[Parallel independent reviews]
+    Checks -->|Fail| Repair[Repair candidate]
+    Review -->|Findings| Repair
+    Repair --> Checks
+    Review -->|Pass| Handoff[Verified patch or draft PR]
+    Handoff --> Outcome{Human outcome review}
+    Outcome -->|Accept| Accepted[Accepted outcome]
+    Outcome -->|Decline or expire| Closed[Closed run]
+```
+
+### Start the host app
+
+Clone this repository and work from its root. Install Git, Docker, uv, Node 24, and a supported runner with access to a model. Start the API directly on the machine that holds the Git checkouts and runner credentials. Pi uses its configured model unless you set `SDLC_PI_MODEL`. For OpenCode V2, set `SDLC_OPENCODE_MODEL` or supply a provider config. Set `SDLC_ENABLE_CODEX=1` to enable Codex. [Runner setup](docs/features.md#runner-setup)
+
+```sh
+uv sync --locked
+npm ci --prefix frontend
+mkdir -p .sdlc
+```
+
+Save a project check policy as `.sdlc/workspace-policy.json`. This example fits a Python project with `src` and `tests` directories. Set `allowed_paths` to the files or directories the runner may change. Use a Docker image that contains the project's test dependencies.
+
+```json
+{
+  "base_branch": "main",
+  "allowed_paths": ["src", "tests"],
+  "check_image": "python:3.12-alpine",
+  "checks": [
+    {
+      "name": "Unit tests",
+      "argv": ["python", "-m", "unittest", "discover", "-s", "tests"]
+    }
+  ]
+}
+```
+
+Point the API to an approved parent directory that contains your Git checkouts. The example uses `$HOME/projects` and the Python check image from the policy above.
+
+```sh
+docker pull python:3.12-alpine
+SDLC_FEATURE_WORKSPACE_ROOTS="$HOME/projects" \
+SDLC_FEATURE_WORKSPACE_POLICY="$PWD/.sdlc/workspace-policy.json" \
+uv run uvicorn sdlc_graph.api:app --host 127.0.0.1 --port 8000
+```
+
+In a second terminal, run `npm run dev --prefix frontend` and open the URL printed by Vite. The API creates `.sdlc/graphlab.sqlite3` on first launch.
+
+### Use the browser
+
+1. Select **Feature delivery** in **Workflow**, click **Add workspace**, and enter the root directory of your local Git checkout. The app uses the committed base branch and preserves any local edits.
+2. Use the built-in flow or click **Create flow** to change failure routes and budgets. Preview the graph and save a revision. Each run keeps the flow version it started with, including its required verification and approval stages.
+3. Select **Pi**, **OpenCode**, or **Codex**. Describe the feature in chat or enter the requirements directly. Edit the acceptance criteria and click **Start feature**.
+4. Follow the run in the graph. Download the OpenSpec proposal, requirements delta, design, and tasks from the **Implementation design and plan** artifact.
+5. At **Feature outcome review**, inspect the checks, reviewer findings, and verified patch or opt-in draft pull request. Accept or decline the outcome in the browser. Merge and deployment follow the repository's release process.
+
+For model configuration, project-specific checks, and optional draft pull requests, see the [feature delivery guide](docs/features.md).
+
+## Run the deterministic demo
+
+Requirements are Docker with Compose and an available local port 8080. The default demo uses an embedded SQLite database and needs no credentials.
 
 ```sh
 git clone https://github.com/231self/sdlc-graph-lab.git
@@ -25,17 +94,61 @@ The same scenario can run from a terminal. This script explicitly approves both 
 python3 scripts/demo.py
 ```
 
-`docker compose down` stops the stack and keeps its history. Set `SDLC_PORT` in a local `.env` to change the dashboard port.
+`docker compose down` stops the stack and keeps its history in the Compose data volume. Set `SDLC_PORT` in a local `.env` to change the dashboard port.
 
-## What the demo does
+### What the demo exercises
 
 The fixture builds a Python batch-capacity estimator. Its first candidate rounds a partial batch down, puts the calculator in the entry module, and declares excessive audit detail in its policy. The quality gate checks actual estimator behavior using a bounded arithmetic interpreter. The architecture and security reviewers independently inspect the integrated commit, identify the module-boundary and metadata-policy findings, and send the workflow through different correction paths. The final candidate must pass the quality gate and both reviewers before approval.
 
-A simulated queue-depth observation raises the supported batch ceiling from 20 to 40. The graph returns to requirements and produces a second candidate. Each release writes a local manifest with the approved commit and file hashes. The demo does not deploy a network service.
+A simulated queue-depth observation raises the supported batch ceiling from 20 to 40. The graph returns to requirements and produces a second candidate. Each demo release records the approved commit and file hashes in a local manifest.
 
 ![Release approval and candidate artifact lineage in the dashboard](docs/approval.png)
 
+## Agent setup prompt
+
+Copy this prompt to a coding agent running on the machine where you want to use the app.
+
+```text
+Set up and run SDLC Graph Lab from this checkout. Read README.md and
+docs/features.md first. Check which of Docker with Compose, uv, Node,
+Pi, OpenCode, Codex, and oMLX are available and whether an instance is
+already running. Then ask me the questions relevant to my setup in one
+short message. Skip any choice I have already made.
+
+1. Usage: Do I want the credential-free deterministic demo or feature
+   delivery for a local Git project?
+2. Storage: Use SQLite (recommended for local setup), connect to an
+   existing PostgreSQL database, or start the PostgreSQL Compose service?
+   If I need existing PostgreSQL history, reuse its database.
+3. Demo planner, if running the demo: Keep deterministic planning or use
+   MagenticBrain through oMLX? If I choose MagenticBrain, ask for the
+   reachable /v1 endpoint and model ID, or verify the ones already set.
+4. Feature runner, if delivering features: Pi (default), OpenCode, or
+   Codex? Ask which configured provider/model to use when it is unclear.
+   For a custom OpenCode provider such as oMLX, use a host-side provider
+   config. Ask me to configure any missing credentials locally.
+5. Project, if delivering features: Confirm the absolute checkout path,
+   parent workspace directory, base branch, allowed edit paths, Docker
+   check image, and test commands. If I already have a project policy,
+   use it. Otherwise, write the agreed policy under .sdlc/.
+
+After I answer, start the selected setup. For the demo, use Compose
+and verify the dashboard. If I ask you to complete the demo, use
+scripts/demo.py to exercise its simulated approvals and repair loops.
+For feature delivery, start the API on the host and open the browser
+dashboard so I can register the workspace, choose or edit the flow,
+author an OpenSpec change, and start it. Leave real feature outcome
+review to me.
+
+Verify that /api/health is ready and the selected workflow is available.
+Give me the browser URL, the active database and runner or planner,
+and the commands to start and stop the app. Keep credentials in the
+local environment or runner configuration.
+```
+
 ## Architecture
+
+### Deterministic demo graph
 
 ```mermaid
 flowchart TD
@@ -67,14 +180,16 @@ flowchart TD
     Telemetry -->|Objectives met| Done[Complete]
 ```
 
+### Runtime and dashboard
+
 ```mermaid
 flowchart LR
     UI[React and React Flow] --> API[FastAPI and Pydantic]
     API --> Runtime[DBOS graph runner]
-    DSL[Versioned YAML graph] --> Runtime
-    Runtime --> DB[(PostgreSQL)]
+    DSL[Built-in YAML and saved feature flows] --> Runtime
+    Runtime --> DB[(SQLite or PostgreSQL)]
     Runtime --> Actions[Action and reviewer registry]
-    Actions --> Harness[Deterministic and Codex harnesses]
+    Actions --> Harness[Deterministic, Pi, OpenCode, and Codex harnesses]
     Harness --> Git[(Git commits and worktrees)]
     Runtime --> OTLP[OpenTelemetry exporter]
     OTLP -.-> Langfuse[Optional Langfuse project]
@@ -85,16 +200,28 @@ flowchart LR
 | Principle | Implementation |
 | --- | --- |
 | The graph controls the route | Pydantic validates the graph. Ordered, typed conditions select a route. Forks join at explicit barriers, and cycle and retry budgets bound progress. |
-| Handlers have replaceable execution mechanisms | Actions receive graph state and emit typed outputs and evidence. The harness handles worktree creation, Codex invocation, and immutable Git results. |
+| Handlers have replaceable execution mechanisms | Actions receive graph state and emit typed outputs and evidence. The harness handles worktree creation, runner invocation, and immutable Git results. |
 | Evidence drives release | Deterministic checks and separate reviewers inspect the same candidate. The approval record binds the lineage visible at the gate. |
-| Side effects can be replayed | DBOS persists workflow execution and step results in PostgreSQL. Git operations use stable IDs and refs, and the event stream and artifact records are durable. |
+| Side effects can be replayed | DBOS persists workflow execution and step results in the configured database. Git operations use stable IDs and refs, and the event stream and artifact records are durable. |
 | Observations inform the next requirement | The demo exercises an in-run learning loop. Later runs also snapshot recent observations submitted through the feedback API for the same graph. |
 
-The [executable demo graph](workflows/demo.yaml) is the canonical topology. The dashboard uses the immutable graph snapshot attached to each run. A graph may declare serial actions, forks and joins, approval nodes, and terminal nodes. A failed quality check returns structured evidence and can route to a repair. An operational exception is eligible for the action's bounded retry budget.
+The [feature delivery graph](workflows/feature.yaml) and the [deterministic demo graph](workflows/demo.yaml) ship as executable YAML. The dashboard uses the immutable graph snapshot attached to each run. A graph may declare serial actions, forks and joins, approval nodes, and terminal nodes. A failed quality check returns structured evidence and can route to a repair. An operational exception is eligible for the action's bounded retry budget.
 
 The graph starts at `entry`. Action outputs are available to edge conditions as `output` for the current node, `nodes.<id>` for previous nodes, and `input` for run inputs. Ordinary nodes use the first matching edge in declaration order, with a final unconditional edge. Forks start all outgoing branches from the same state. The join merges their results in declaration order. `max_steps` caps the whole run, `max_visits` caps repeated node visits, and `max_attempts` caps operational retries for each visit.
 
 To extend the lab, register an action in [`actions.py`](backend/sdlc_graph/actions.py) that returns an `ActionResult`, then add a graph to `workflows/` or point `SDLC_GRAPH_DIR` at your graph directory. Keep completed action data JSON-serializable and make external effects replayable under the same run, step, and attempt identifiers.
+
+### Storage
+
+The host app uses a single SQLite file for DBOS checkpoints, workspace registrations, flow revisions, and run history. Keep the `.sdlc` directory for the database and worktree artifacts. Compose stores the same data in its named volume. Run one API process per local SQLite database.
+
+To use PostgreSQL, set `SDLC_DATABASE_URL` or start the optional PostgreSQL Compose service.
+
+```sh
+docker compose -f compose.yaml -f compose.postgres.yaml up --build --wait
+```
+
+If you already have PostgreSQL run history, keep using its database URL or run the override with your existing Compose project name and volume.
 
 ### Local development and verification
 
@@ -108,7 +235,7 @@ npm ci --prefix frontend
 npm run build --prefix frontend
 ```
 
-PostgreSQL integration tests use `SDLC_TEST_DATABASE_URL`. Use a disposable database for them. To run the browser suite against the Compose stack:
+The test suite uses temporary SQLite files by default. Set `SDLC_TEST_DATABASE_URL` to exercise the integration tests against a disposable PostgreSQL database. To run the browser suite against the Compose stack:
 
 ```sh
 cd frontend
@@ -116,7 +243,7 @@ npx playwright install chromium
 SDLC_E2E_URL=http://127.0.0.1:8080 npm run test:e2e
 ```
 
-### Optional MagenticBrain planner
+### Optional MagenticBrain demo planner
 
 MagenticBrain can plan the same fixture through an oMLX OpenAI-compatible endpoint. Load [MagenticBrain-4bit in oMLX](https://huggingface.co/mlx-community/MagenticBrain-4bit) and use the `/v1` URL for your server. This example uses oMLX on port 1234 with Docker's host address.
 
@@ -128,9 +255,9 @@ Select **MagenticBrain** in the dashboard's **Planner** menu, then select **Run 
 
 The API accepts `{"graph_id":"sdlc-demo","planner":"magenticbrain"}`. For a fresh fixture, the scripted smoke run is `python3 scripts/demo.py --planner magenticbrain --timeout 300`. MagenticBrain proposes two worktree assignments and must submit them within six model requests per planning step. The lab validates the file scope and capacity, then records the accepted assignments and model ID as a plan artifact. The selected coding harness, independent reviews, and human approval gates still control execution and release. If oMLX is unavailable or the model cannot submit a valid plan, the run stops at planning.
 
-### Codex harness
+### Optional Codex demo runner
 
-Codex is an opt-in local API mode. Run the API on a host with a current Codex CLI and an authenticated CLI session or a supported API key. Set `SDLC_ENABLE_CODEX=1` and `SDLC_DATABASE_URL` before launching the API. The shipped graph delegates its fixture coding and repair steps to Codex, while the same deterministic checks and reviewers still decide release eligibility. Harnesses can be extended independently of the graph runner.
+Codex is an opt-in local API mode. Run the API on a host with a current Codex CLI and an authenticated CLI session or a supported API key. Set `SDLC_ENABLE_CODEX=1` before launching the API. The shipped graph delegates its fixture coding and repair steps to Codex, while the same deterministic checks and reviewers still decide release eligibility. Harnesses can be extended independently of the graph runner.
 
 ```sh
 SDLC_ENABLE_CODEX=1 uv run uvicorn sdlc_graph.api:app --host 127.0.0.1 --port 8000

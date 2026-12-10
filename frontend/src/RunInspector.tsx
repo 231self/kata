@@ -46,9 +46,9 @@ function describeEvent(event: RuntimeEvent, graph: WorkflowGraph) {
       return { title: textValue(event.data.label) ?? `${nodeLabel(graph, from)} → ${nodeLabel(graph, to)}`,
         detail: textValue(event.data.label) ? `To ${nodeLabel(graph, to)}` : undefined, icon: ArrowDownRight };
     }
-    case "approval.requested": return { title: "Release approval requested", detail: "Waiting for a human decision", icon: LockKeyhole, tone: "warn" };
-    case "approval.approved": return { title: "Release approved", detail: textValue(event.data.actor), icon: Check, tone: "success" };
-    case "approval.rejected": return { title: "Release declined", detail: textValue(event.data.actor), icon: X, tone: "failed" };
+    case "approval.requested": return { title: event.node_id === "outcome_review" ? "Outcome review requested" : "Release approval requested", detail: "Waiting for a human decision", icon: LockKeyhole, tone: "warn" };
+    case "approval.approved": return { title: event.node_id === "outcome_review" ? "Outcome accepted" : "Release approved", detail: textValue(event.data.actor), icon: Check, tone: "success" };
+    case "approval.rejected": return { title: event.node_id === "outcome_review" ? "Outcome declined" : "Release declined", detail: textValue(event.data.actor), icon: X, tone: "failed" };
     case "approval.expired": return { title: "Approval expired", icon: Clock3, tone: "failed" };
     default: return { title: event.kind.replaceAll(".", " "), detail, icon: Circle };
   }
@@ -85,6 +85,7 @@ interface ApprovalFormProps {
 }
 
 function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: ApprovalFormProps) {
+  const outcome = approval.node_id === "outcome_review";
   const [actor, setActor] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -107,7 +108,7 @@ function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: App
 
   return (
     <form className="approval-card" onSubmit={submit} data-testid="approval-panel" data-approval-id={approval.id}>
-      <div className="approval-title"><LockKeyhole size={16} /><h3>Release approval</h3></div>
+      <div className="approval-title"><LockKeyhole size={16} /><h3>{outcome ? "Feature outcome review" : "Release approval"}</h3></div>
       <div className="approval-evidence">
         {approval.artifact_ids.map((id) => (
           <button key={id} type="button" onClick={() => onArtifact(id)}>
@@ -122,8 +123,8 @@ function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: App
         onChange={(event) => setReason(event.target.value)} placeholder="Add context" maxLength={1000} /></label>
       {error && <p className="submit-error" role="alert">{error}</p>}
       <div className="approval-actions">
-        <button className="button approve-button" type="submit" value="approve" disabled={busy}>Approve release</button>
-        <button className="button decline-button" type="submit" value="decline" disabled={busy}>Decline release</button>
+        <button className="button approve-button" type="submit" value="approve" disabled={busy}>{outcome ? "Accept outcome" : "Approve release"}</button>
+        <button className="button decline-button" type="submit" value="decline" disabled={busy}>{outcome ? "Decline outcome" : "Decline release"}</button>
       </div>
     </form>
   );
@@ -134,10 +135,16 @@ function ArtifactDetails({ artifact, artifacts, onArtifact }: {
   artifacts: Artifact[];
   onArtifact: (id: string) => void;
 }) {
+  const patch = artifact.uri && /^\/api\/runs\/[a-f0-9-]{36}\/feature-patch$/.test(artifact.uri);
+  const openspec = artifact.uri && /^\/api\/runs\/[a-f0-9-]{36}\/openspec$/.test(artifact.uri);
+  const pullRequest = artifact.uri && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(artifact.uri);
   return (
     <div className="artifact-details">
       <div className="evidence-id"><span>Artifact ID</span><code>{artifact.id}</code></div>
-      {artifact.uri && <div className="evidence-id"><span>Source</span><code>{artifact.uri}</code></div>}
+      {artifact.uri && <div className="evidence-id"><span>Source</span>{patch || openspec || pullRequest ?
+        <a href={artifact.uri} target={pullRequest ? "_blank" : undefined} rel="noreferrer">
+          {patch ? "Download verified patch" : openspec ? "Download OpenSpec change" : "Open draft pull request"} <ArrowUpRight size={12} />
+        </a> : <code>{artifact.uri}</code>}</div>}
       <h4>Lineage</h4>
       {artifact.parent_ids.length ? (
         <ul className="lineage">
