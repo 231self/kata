@@ -116,6 +116,18 @@ npx playwright install chromium
 SDLC_E2E_URL=http://127.0.0.1:8080 npm run test:e2e
 ```
 
+### Optional MagenticBrain planner
+
+MagenticBrain can plan the same fixture through an oMLX OpenAI-compatible endpoint. Load [MagenticBrain-4bit in oMLX](https://huggingface.co/mlx-community/MagenticBrain-4bit) and use the `/v1` URL for your server. This example uses oMLX on port 1234 with Docker's host address.
+
+```sh
+SDLC_OMLX_BASE_URL=http://host.docker.internal:1234/v1 docker compose up --build --wait
+```
+
+Select **MagenticBrain** in the dashboard's **Planner** menu, then select **Run demo**. The menu appears when the endpoint is configured and the workflow has a planning step. **Deterministic** is selected by default. For an API process running directly on the oMLX host, use `http://127.0.0.1:1234/v1` instead. If your installation uses a different model ID or requires authentication, set `SDLC_OMLX_MODEL` or `SDLC_OMLX_API_KEY` on the API process. Keep the key in your local environment or `.env`.
+
+The API accepts `{"graph_id":"sdlc-demo","planner":"magenticbrain"}`. For a fresh fixture, the scripted smoke run is `python3 scripts/demo.py --planner magenticbrain --timeout 300`. MagenticBrain proposes two worktree assignments and must submit them within six model requests per planning step. The lab validates the file scope and capacity, then records the accepted assignments and model ID as a plan artifact. The selected coding harness, independent reviews, and human approval gates still control execution and release. If oMLX is unavailable or the model cannot submit a valid plan, the run stops at planning.
+
 ### Codex harness
 
 Codex is an opt-in local API mode. Run the API on a host with a current Codex CLI and an authenticated CLI session or a supported API key. Set `SDLC_ENABLE_CODEX=1` and `SDLC_DATABASE_URL` before launching the API. The shipped graph delegates its fixture coding and repair steps to Codex, while the same deterministic checks and reviewers still decide release eligibility. Harnesses can be extended independently of the graph runner.

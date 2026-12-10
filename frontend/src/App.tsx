@@ -3,7 +3,7 @@ import {
   ArrowUpRight, Box, CircleHelp, GitBranch, Layers2, LockKeyhole, Play, RotateCcw, Workflow,
 } from "lucide-react";
 
-import { api, runLabels, type Mode, type RunSummary, type Snapshot, type WorkflowGraph } from "./api";
+import { api, runLabels, type Mode, type Planner, type RunSummary, type Snapshot, type WorkflowGraph } from "./api";
 import { summarizeGraph } from "./graph-state";
 import { RunInspector } from "./RunInspector";
 import { WorkflowCanvas } from "./WorkflowCanvas";
@@ -19,6 +19,8 @@ export function App() {
   const [graphs, setGraphs] = useState<WorkflowGraph[]>([]);
   const [modes, setModes] = useState<Mode[]>(["demo"]);
   const [mode, setMode] = useState<Mode>("demo");
+  const [planners, setPlanners] = useState<Planner[]>(["deterministic"]);
+  const [planner, setPlanner] = useState<Planner>("deterministic");
   const [graphId, setGraphId] = useState("");
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [runId, setRunId] = useState<string | null>(initialRun);
@@ -40,6 +42,7 @@ export function App() {
         setGraphId((id) => id || knownGraphs.find(({ id }) => id === "sdlc-demo")?.id || knownGraphs[0]?.id || "");
         setRuns(recentRuns);
         setModes(configuration.modes);
+        setPlanners(configuration.planners ?? ["deterministic"]);
         setRunId((id) => id ?? (reload === 0 ? recentRuns[0]?.id : null) ?? null);
         setNetworkError(null);
       })
@@ -83,7 +86,11 @@ export function App() {
   }, [runId, refresh]);
 
   const current = snapshot?.run.id === runId ? snapshot : undefined;
-  const graph = current?.run.graph ?? graphs.find(({ id }) => id === graphId);
+  const launchGraph = graphs.find(({ id }) => id === graphId);
+  const graph = current?.run.graph ?? launchGraph;
+  const plannerAvailable = planners.includes("magenticbrain") &&
+    Object.values(launchGraph?.nodes ?? {}).some(({ handler }) => handler === "plan");
+  const runModel = current?.run.inputs?._sdlc_planner?.model;
   const state = useMemo(() => graph ? summarizeGraph(graph, current?.events ?? []) : null, [graph, current?.events]);
   const waiting = current?.approvals.filter(({ status }) => status === "pending").length ?? 0;
   const completedApprovals = current?.approvals.filter(({ status }) => status === "approved").length ?? 0;
@@ -99,7 +106,7 @@ export function App() {
     setStarting(true);
     setActionError(null);
     try {
-      const next = await api.start(graphId, mode);
+      const next = await api.start(graphId, mode, plannerAvailable ? planner : "deterministic");
       selectRun(next.id);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not start the workflow.");
@@ -126,7 +133,9 @@ export function App() {
       <main>
         <section className="overview" aria-label="Run controls">
           <div className="overview-copy">
-            <div className="workflow-meta"><GitBranch size={14} />{graph ? `${graph.id} / v${graph.version}` : "Workflows"}</div>
+            <div className="workflow-meta"><GitBranch size={14} />{graph ? `${graph.id} / v${graph.version}` : "Workflows"}
+              {runModel && <span title={runModel}>· MagenticBrain planner</span>}
+            </div>
             <div className="overview-title">
               <h1>{graph?.name ?? "Workflow dashboard"}</h1>
               <span className={`run-status status-${status ?? "ready"}`} data-testid="run-status" aria-live="polite">
@@ -151,6 +160,11 @@ export function App() {
             {modes.length > 1 && <label><span>Harness</span><select value={mode}
               onChange={(event) => setMode(event.target.value as Mode)}>
               {modes.map((option) => <option key={option}>{option}</option>)}
+            </select></label>}
+            {plannerAvailable && <label><span>Planner</span><select value={planner}
+              onChange={(event) => setPlanner(event.target.value as Planner)}>
+              <option value="deterministic">Deterministic</option>
+              <option value="magenticbrain">MagenticBrain</option>
             </select></label>}
             <button className="button primary" type="button" onClick={() => void launch()}
               disabled={starting || !graphId}><Play size={15} fill="currentColor" />{starting ? "Starting…" : mode === "demo" ? "Run demo" : "Run Codex"}</button>

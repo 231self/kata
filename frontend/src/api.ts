@@ -1,4 +1,5 @@
 export type Mode = "demo" | "codex";
+export type Planner = "deterministic" | "magenticbrain";
 export type RunStatus = "queued" | "running" | "waiting_approval" | "succeeded" | "failed" | "rejected";
 export type NodeKind = "action" | "fork" | "join" | "approval" | "terminal";
 
@@ -41,6 +42,7 @@ export interface RunSummary {
 
 export interface Run extends RunSummary {
   graph: WorkflowGraph;
+  inputs?: { _sdlc_planner?: { model: string } };
   error: string | null;
 }
 
@@ -105,8 +107,8 @@ function post<T>(path: string, payload: unknown) {
 export const api = {
   graphs: (signal: AbortSignal) => request<WorkflowGraph[]>("/graphs", { signal }),
   runs: (signal?: AbortSignal) => request<RunSummary[]>("/runs", { signal }),
-  config: (signal: AbortSignal) => request<{ modes: Mode[] }>("/config", { signal }),
-  start: (graph_id: string, mode: Mode) => post<{ id: string }>("/runs", { graph_id, mode }),
+  config: (signal: AbortSignal) => request<{ modes: Mode[]; planners?: Planner[] }>("/config", { signal }),
+  start: (graph_id: string, mode: Mode, planner: Planner) => post<{ id: string }>("/runs", { graph_id, mode, planner }),
   decide: (run: string, approval: string, approved: boolean, actor: string, reason: string) =>
     post(`/runs/${run}/approvals/${encodeURIComponent(approval)}`, { approved, actor, reason }),
   snapshot: async (id: string, signal: AbortSignal): Promise<Snapshot> => {

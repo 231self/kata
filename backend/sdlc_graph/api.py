@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import runtime
+from .planner import PLANNER_INPUT, OmlxSettings, PlannerConfigurationError, PlannerName
 from .telemetry import configure_tracing, tracer
 
 DEFAULT_DATABASE = "postgresql://graphlab@127.0.0.1:5432/graphlab"
@@ -28,6 +29,7 @@ class Payload(BaseModel):
 class RunRequest(Payload):
     graph_id: str = Field(min_length=1, max_length=80)
     mode: Literal["demo", "codex"] = "demo"
+    planner: PlannerName = "deterministic"
     inputs: dict[str, JsonValue] = Field(default_factory=dict)
 
     @field_validator("inputs")
@@ -35,6 +37,8 @@ class RunRequest(Payload):
     def validate_inputs(cls, inputs: dict[str, JsonValue]) -> dict[str, JsonValue]:
         if "feedback" in inputs:
             raise ValueError("feedback is supplied by the telemetry store")
+        if PLANNER_INPUT in inputs:
+            raise ValueError("Select a planner using the planner field")
         try:
             encoded = json.dumps(inputs, allow_nan=False)
         except ValueError as exc:
@@ -123,7 +127,10 @@ def config() -> dict[str, list[str]]:
     return {
         "modes": ["demo", "codex"]
         if os.getenv("SDLC_ENABLE_CODEX") == "1"
-        else ["demo"]
+        else ["demo"],
+        "planners": ["deterministic", "magenticbrain"]
+        if os.getenv("SDLC_OMLX_BASE_URL", "").strip()
+        else ["deterministic"],
     }
 
 
@@ -149,15 +156,33 @@ def runs(limit: Annotated[int, Query(ge=1, le=100)] = 50):
 def start(payload: RunRequest) -> dict[str, str]:
     if payload.mode not in config()["modes"]:
         raise HTTPException(status_code=409, detail="Codex mode is disabled")
+    inputs = dict(payload.inputs)
+    settings = None
+    if payload.planner == "magenticbrain":
+        try:
+            settings = OmlxSettings.from_env()
+        except PlannerConfigurationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        if settings is None:
+            raise HTTPException(
+                status_code=409, detail="MagenticBrain planner is disabled"
+            )
     workflow = graph(payload.graph_id)
+    if settings is not None:
+        if not any(node.handler == "plan" for node in workflow.nodes.values()):
+            raise HTTPException(
+                status_code=409, detail="This workflow has no compatible planning step"
+            )
+        inputs[PLANNER_INPUT] = {"model": settings.model}
     with tracer.start_as_current_span(
         "workflow.enqueue",
         attributes={
             "workflow.graph.id": payload.graph_id,
             "workflow.mode": payload.mode,
+            "workflow.planner": payload.planner,
         },
     ) as span:
-        run_id = runtime.start_run(workflow, mode=payload.mode, inputs=payload.inputs)
+        run_id = runtime.start_run(workflow, mode=payload.mode, inputs=inputs)
         span.set_attribute("workflow.run.id", run_id)
         span.set_attribute("session.id", run_id)
     return {"id": run_id}

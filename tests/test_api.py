@@ -2,25 +2,37 @@
 
 import os
 import time
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from sdlc_graph.api import app
+from sdlc_graph.planner import PLANNER_INPUT
 
 _DEMO_GRAPH = Path(__file__).resolve().parents[1] / "workflows" / "demo.yaml"
 
 
 def test_request_validation(monkeypatch):
     monkeypatch.delenv("SDLC_ENABLE_CODEX", raising=False)
+    monkeypatch.delenv("SDLC_OMLX_BASE_URL", raising=False)
     client = TestClient(app, base_url="http://127.0.0.1")
     try:
         assert (
             client.get("/api/config", headers={"Host": "foreign.example"}).status_code
             == 400
         )
-        assert client.get("/api/config").json() == {"modes": ["demo"]}
+        assert client.get("/api/config").json() == {
+            "modes": ["demo"],
+            "planners": ["deterministic"],
+        }
+        assert (
+            client.post(
+                "/api/runs", json={"graph_id": "fixture", "planner": "magenticbrain"}
+            ).status_code
+            == 409
+        )
         assert (
             client.post(
                 "/api/runs", json={"graph_id": "fixture", "mode": "codex"}
@@ -31,6 +43,8 @@ def test_request_validation(monkeypatch):
             {"graph_id": "", "mode": "demo"},
             {"graph_id": "fixture", "mode": "unsupported"},
             {"graph_id": "fixture", "inputs": {"feedback": []}},
+            {"graph_id": "fixture", "inputs": {PLANNER_INPUT: {"model": "foreign"}}},
+            {"graph_id": "fixture", "planner": "unknown"},
             {"graph_id": "fixture", "inputs": {"large": "a" * 16_384}},
         ):
             assert client.post("/api/runs", json=payload).status_code == 422
@@ -68,6 +82,47 @@ def test_request_validation(monkeypatch):
             assert set(error) == {"loc", "type", "msg"}
     finally:
         client.close()
+
+
+def test_planner_selection_uses_operator_model_only(monkeypatch):
+    from sdlc_graph import runtime
+    from sdlc_graph.graph import load_graph
+
+    graph = load_graph(_DEMO_GRAPH)
+    captured = []
+
+    def start_run(_graph, *, mode, inputs):
+        captured.append((mode, inputs))
+        return "fake-run"
+
+    monkeypatch.setattr(runtime, "get_graph", lambda _id: graph)
+    monkeypatch.setattr(runtime, "start_run", start_run)
+    monkeypatch.setenv("SDLC_OMLX_BASE_URL", "http://127.0.0.1:1234/v1")
+    monkeypatch.setenv("SDLC_OMLX_MODEL", "MagenticBrain-test")
+    monkeypatch.setenv("SDLC_OMLX_API_KEY", "example-local-auth")
+    with closing(TestClient(app, base_url="http://127.0.0.1")) as client:
+        assert client.get("/api/config").json()["planners"] == [
+            "deterministic",
+            "magenticbrain",
+        ]
+        assert client.post("/api/runs", json={"graph_id": graph.id}).status_code == 202
+        assert (
+            client.post(
+                "/api/runs", json={"graph_id": graph.id, "planner": "magenticbrain"}
+            ).status_code
+            == 202
+        )
+        monkeypatch.setenv("SDLC_OMLX_BASE_URL", "file:///example/v1")
+        assert (
+            client.post(
+                "/api/runs", json={"graph_id": graph.id, "planner": "magenticbrain"}
+            ).status_code
+            == 503
+        )
+    assert captured == [
+        ("demo", {}),
+        ("demo", {PLANNER_INPUT: {"model": "MagenticBrain-test"}}),
+    ]
 
 
 def _get(client, path):

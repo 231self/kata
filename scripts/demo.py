@@ -18,8 +18,10 @@ def api(base_url, path, payload=None):
         return json.load(response)
 
 
-def run_demo(base_url, timeout):
-    run_id = api(base_url, "/runs", {"graph_id": "sdlc-demo", "mode": "demo"})["id"]
+def run_demo(base_url, timeout, planner="deterministic"):
+    run_id = api(
+        base_url, "/runs", {"graph_id": "sdlc-demo", "mode": "demo", "planner": planner}
+    )["id"]
     path = f"/runs/{run_id}"
     print(f"Run {run_id}", flush=True)
     deadline = time.monotonic() + timeout
@@ -53,21 +55,30 @@ def run_demo(base_url, timeout):
         if run["status"] in {"failed", "rejected"}:
             raise RuntimeError(f"Demo ended in {run['status']}: {run['error']}")
         if run["status"] == "succeeded":
-            expected = {
-                ("test", "revise_implementation"),
-                ("review_join", "revise_design"),
-                ("review_join", "revise_security"),
-                ("telemetry", "requirements"),
-                ("telemetry", "done"),
-            }
+            expected = {("telemetry", "requirements"), ("telemetry", "done")}
+            if planner == "deterministic":
+                expected.update(
+                    {
+                        ("test", "revise_implementation"),
+                        ("review_join", "revise_design"),
+                        ("review_join", "revise_security"),
+                    }
+                )
             artifacts = api(base_url, f"{path}/artifacts")
+            plans = [
+                artifact["data"] for artifact in artifacts if artifact["kind"] == "plan"
+            ]
             if (
                 not expected <= route
                 or len(decisions) != 2
                 or not any(a["parent_ids"] for a in artifacts)
+                or not plans
+                or any(
+                    plan.get("planner", "deterministic") != planner for plan in plans
+                )
             ):
                 raise RuntimeError(
-                    "Demo did not produce all correction routes, approvals and lineage"
+                    "Demo did not produce the expected routes, approvals, planner evidence and lineage"
                 )
             print(
                 f"Converged after {len(decisions)} approvals with {len(artifacts)} artifacts."
@@ -82,5 +93,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080")
     parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument(
+        "--planner", choices=("deterministic", "magenticbrain"), default="deterministic"
+    )
     args = parser.parse_args()
-    run_demo(args.url, args.timeout)
+    run_demo(args.url, args.timeout, args.planner)

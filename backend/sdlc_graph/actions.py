@@ -11,7 +11,7 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,12 @@ from .harness import (
     WorktreeHarness,
 )
 from .models import ActionResult, ArtifactDraft
+from .planner import (
+    PLANNER_INPUT,
+    OmlxSettings,
+    PlannerConfigurationError,
+    plan_with_magenticbrain,
+)
 
 _APP = "quota.py"
 _DOMAIN = "quota_domain.py"
@@ -293,6 +299,38 @@ class FixtureActions:
 
     def plan(self) -> ActionResult:
         design = self.read_output("design")
+        if selection := self.inputs.get(PLANNER_INPUT):
+            settings = OmlxSettings.from_env()
+            if settings is None:
+                raise PlannerConfigurationError(
+                    "MagenticBrain requires an oMLX endpoint"
+                )
+            proposal = plan_with_magenticbrain(
+                replace(settings, model=selection["model"]),
+                module=design["module"],
+                paths=sorted(_TRACKS["application"])
+                if design["module"] == _DOMAIN
+                else [_APP],
+                policy_path=_POLICY,
+                ceiling=design["max_items"],
+            )
+            application = proposal["assignments"]["application"]
+            configuration = proposal["assignments"]["configuration"]
+            return _result(
+                "plan",
+                "MagenticBrain worktree assignments",
+                {
+                    **design,
+                    **proposal,
+                    "planner": "magenticbrain",
+                    "tracks": {
+                        "application": application["paths"],
+                        "configuration": [configuration["path"]],
+                    },
+                    "round_up": application["round_up"],
+                    "metadata_only": configuration["audit_payload"] == "metadata-only",
+                },
+            )
         return _result(
             "plan",
             "Independent development tracks",
@@ -389,9 +427,12 @@ class FixtureActions:
 
         else:
             raise FixtureError("Unknown development track")
-        result = self.edit(
-            base=plan["base_sha"], prompt=prompt, edit=edit, paths=_TRACKS[track]
+        paths = (
+            set(plan["tracks"][track])
+            if plan.get("planner") == "magenticbrain"
+            else _TRACKS[track]
         )
+        result = self.edit(base=plan["base_sha"], prompt=prompt, edit=edit, paths=paths)
         return _result(
             "git-commit",
             f"{track.capitalize()} worktree contribution",

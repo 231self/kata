@@ -10,6 +10,7 @@ async function startDemo(page: Page): Promise<string> {
   await page.getByRole("button", { name: "Run demo", exact: true }).click();
   const response = await started;
   expect(response.status()).toBe(202);
+  expect(response.request().postDataJSON()).toMatchObject({ mode: "demo", planner: "deterministic" });
   const id = (await response.json()).id as string;
   await expect.poll(() => new URL(page.url()).searchParams.get("run")).toBe(id);
   return id;
@@ -111,4 +112,21 @@ test("declining the first candidate stops release", async ({ page }) => {
     .toEqual(["rejected"]);
   expect((await results<Artifact[]>(page, run, "artifacts")).some((item) => item.kind === "release"))
     .toBe(false);
+});
+
+test("offers MagenticBrain as an explicit planner choice", async ({ page }) => {
+  await page.route("**/api/config", (route) => route.fulfill({
+    json: { modes: ["demo"], planners: ["deterministic", "magenticbrain"] },
+  }));
+  await page.route("**/api/runs", (route) => route.request().method() === "POST"
+    ? route.fulfill({ status: 409, json: { detail: "Test planner endpoint" } })
+    : route.continue());
+  await page.goto("/");
+  const picker = page.getByRole("combobox", { name: "Planner", exact: true });
+  await expect(picker).toHaveValue("deterministic");
+  await picker.selectOption("magenticbrain");
+  const started = page.waitForRequest((request) =>
+    new URL(request.url()).pathname === "/api/runs" && request.method() === "POST");
+  await page.getByRole("button", { name: "Run demo", exact: true }).click();
+  expect((await started).postDataJSON()).toEqual({ graph_id: "sdlc-demo", mode: "demo", planner: "magenticbrain" });
 });
