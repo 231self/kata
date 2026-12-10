@@ -1,0 +1,254 @@
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  ArrowDownRight, ArrowRight, ArrowUpRight, Box, Check, Circle, Clock3, FileSearch,
+  GitCommitHorizontal, History, LockKeyhole, Play, RotateCcw, X,
+} from "lucide-react";
+
+import {
+  api, eventRoute, textValue, type Approval, type Artifact, type RuntimeEvent, type Snapshot,
+  type WorkflowGraph,
+} from "./api";
+import { statusLabels, type NodeState } from "./graph-state";
+
+function timeLabel(value: string) {
+  return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
+    .format(new Date(value));
+}
+
+function nodeLabel(graph: WorkflowGraph, id: string | null | undefined) {
+  return id ? graph.nodes[id]?.label || id : "Workflow";
+}
+
+function fieldText(event: RuntimeEvent) {
+  const detail = event.data.detail ?? event.data.error ?? event.data.finding ?? event.data.message ?? event.data.summary;
+  if (typeof detail === "string") return detail;
+  const findings = event.data.findings;
+  return Array.isArray(findings) && typeof findings[0] === "string" ? findings[0] : undefined;
+}
+
+function describeEvent(event: RuntimeEvent, graph: WorkflowGraph) {
+  const label = nodeLabel(graph, event.node_id);
+  const detail = fieldText(event);
+  const visit = typeof event.data.visit === "number" && event.data.visit > 1 ? ` · visit ${event.data.visit}` : "";
+  switch (event.kind) {
+    case "run.queued": return { title: "Run queued", icon: Circle };
+    case "run.started": return { title: "Run started", icon: Play };
+    case "run.finished": return { title: "Run finished", detail: textValue(event.data.status) ?? detail, icon: Check };
+    case "node.started": return { title: label, detail: `Started${visit}`, icon: Play };
+    case "node.completed":
+      if (event.data.approved === false) return { title: label, detail: "Gate closed", icon: LockKeyhole, tone: "warn" };
+      if (event.data.passed === false) return { title: label, detail: detail ?? "Changes requested", icon: RotateCcw, tone: "warn" };
+      return { title: label, detail: detail ?? "Completed", icon: Check, tone: "success" };
+    case "node.retry": return { title: `${label} will retry`, detail, icon: RotateCcw, tone: "warn" };
+    case "node.failed": return { title: `${label} failed`, detail, icon: X, tone: "failed" };
+    case "edge.selected": {
+      const { from, to } = eventRoute(event);
+      return { title: textValue(event.data.label) ?? `${nodeLabel(graph, from)} → ${nodeLabel(graph, to)}`,
+        detail: textValue(event.data.label) ? `To ${nodeLabel(graph, to)}` : undefined, icon: ArrowDownRight };
+    }
+    case "approval.requested": return { title: "Release approval requested", detail: "Waiting for a human decision", icon: LockKeyhole, tone: "warn" };
+    case "approval.approved": return { title: "Release approved", detail: textValue(event.data.actor), icon: Check, tone: "success" };
+    case "approval.rejected": return { title: "Release declined", detail: textValue(event.data.actor), icon: X, tone: "failed" };
+    case "approval.expired": return { title: "Approval expired", icon: Clock3, tone: "failed" };
+    default: return { title: event.kind.replaceAll(".", " "), detail, icon: Circle };
+  }
+}
+
+function TraceFeed({ graph, events }: { graph: WorkflowGraph; events: RuntimeEvent[] }) {
+  if (!events.length) return <Empty icon={History} title="No events yet" detail="Execution events appear here as nodes run." />;
+  return (
+    <ol className="trace-feed">
+      {[...events].reverse().map((event) => {
+        const { title, detail, icon: Icon, tone } = describeEvent(event, graph);
+        return (
+          <li key={event.id}>
+            <div className={`trace-icon tone-${tone ?? "default"}`}><Icon size={13} /></div>
+            <div className="trace-text"><strong>{title}</strong>{detail && <small>{detail}</small>}</div>
+            <time dateTime={event.created_at} title={new Date(event.created_at).toLocaleString()}>{timeLabel(event.created_at)}</time>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function Empty({ icon: Icon, title, detail }: { icon: typeof Box; title: string; detail?: string }) {
+  return <div className="empty-state"><Icon size={22} /><strong>{title}</strong>{detail && <p>{detail}</p>}</div>;
+}
+
+interface ApprovalFormProps {
+  approval: Approval;
+  runId: string;
+  artifacts: Artifact[];
+  onDecided: () => void;
+  onArtifact: (id: string) => void;
+}
+
+function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: ApprovalFormProps) {
+  const [actor, setActor] = useState("");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const button = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
+    if (!button || !actor.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.decide(runId, approval.id, button.value === "approve", actor.trim(), reason.trim());
+      onDecided();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not record the decision.");
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="approval-card" onSubmit={submit} data-testid="approval-panel" data-approval-id={approval.id}>
+      <div className="approval-title"><LockKeyhole size={16} /><h3>Release approval</h3></div>
+      <div className="approval-evidence">
+        {approval.artifact_ids.map((id) => (
+          <button key={id} type="button" onClick={() => onArtifact(id)}>
+            <GitCommitHorizontal size={13} /> {artifacts.find((artifact) => artifact.id === id)?.name ?? id.slice(0, 8)}
+            <ArrowUpRight size={12} />
+          </button>
+        ))}
+      </div>
+      <label>Reviewer name<input name="reviewer" value={actor} onChange={(event) => setActor(event.target.value)}
+        placeholder="Your name" maxLength={100} required /></label>
+      <label>Decision note <span>(optional)</span><input name="reason" value={reason}
+        onChange={(event) => setReason(event.target.value)} placeholder="Add context" maxLength={1000} /></label>
+      {error && <p className="submit-error" role="alert">{error}</p>}
+      <div className="approval-actions">
+        <button className="button approve-button" type="submit" value="approve" disabled={busy}>Approve release</button>
+        <button className="button decline-button" type="submit" value="decline" disabled={busy}>Decline release</button>
+      </div>
+    </form>
+  );
+}
+
+function ArtifactDetails({ artifact, artifacts, onArtifact }: {
+  artifact: Artifact;
+  artifacts: Artifact[];
+  onArtifact: (id: string) => void;
+}) {
+  return (
+    <div className="artifact-details">
+      <div className="evidence-id"><span>Artifact ID</span><code>{artifact.id}</code></div>
+      {artifact.uri && <div className="evidence-id"><span>Source</span><code>{artifact.uri}</code></div>}
+      <h4>Lineage</h4>
+      {artifact.parent_ids.length ? (
+        <ul className="lineage">
+          {artifact.parent_ids.map((id) => (
+            <li key={id}>
+              <button type="button" onClick={() => onArtifact(id)}>
+                <GitCommitHorizontal size={14} />{artifacts.find((parent) => parent.id === id)?.name ?? id}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="quiet">Root artifact</p>}
+      <h4>Evidence</h4>
+      <pre>{JSON.stringify(artifact.data, null, 2)}</pre>
+    </div>
+  );
+}
+
+type Tab = "Trace" | "Artifacts" | "Approvals";
+
+export function RunInspector({ graph, snapshot, selected, nodeState, onClear, onRefresh }: {
+  graph: WorkflowGraph;
+  snapshot?: Snapshot;
+  selected: string | null;
+  nodeState?: NodeState;
+  onClear: () => void;
+  onRefresh: () => void;
+}) {
+  const [tab, setTab] = useState<Tab>("Trace");
+  const [activeArtifact, setActiveArtifact] = useState<string | null>(null);
+  const [submitted, setSubmitted] = useState<string[]>([]);
+  const artifacts = snapshot?.artifacts ?? [];
+  const approvals = snapshot?.approvals ?? [];
+  const pending = approvals.filter(({ status, id }) => status === "pending" && !submitted.includes(id));
+  const history = approvals.filter(({ status }) => status !== "pending");
+  const events = (snapshot?.events ?? []).filter((event) => !selected || event.node_id === selected);
+  const active = artifacts.find(({ id }) => id === activeArtifact);
+  const listedArtifacts = [...artifacts].reverse().filter((artifact) =>
+    !selected || artifact.node_id === selected || artifact.id === activeArtifact);
+
+  useEffect(() => {
+    if (selected) setTab("Trace");
+  }, [selected]);
+
+  function openArtifact(id: string) {
+    setActiveArtifact(id);
+    setTab("Artifacts");
+    onClear();
+  }
+
+  return (
+    <aside className="inspector" aria-label="Execution inspector">
+      <div className="panel-heading">
+        <div className="panel-title"><FileSearch size={17} /><h2>Execution inspector</h2></div>
+        {snapshot && <code className="run-short" title={snapshot.run.id}>{snapshot.run.id.slice(0, 8)}</code>}
+      </div>
+      <div className="tabs" aria-label="Inspector views">
+        {(["Trace", "Artifacts", "Approvals"] as const).map((label) => (
+          <button key={label} type="button" aria-pressed={label === tab} onClick={() => setTab(label)}>
+            {label}
+            {label === "Artifacts" && <span aria-hidden="true">{artifacts.length}</span>}
+            {label === "Approvals" && pending.length > 0 && <span aria-hidden="true" className="approval-count">{pending.length}</span>}
+          </button>
+        ))}
+      </div>
+      {selected && <div className="node-filter">
+        <div><strong>{nodeLabel(graph, selected)}</strong><small>{nodeState ? statusLabels[nodeState.status] : ""}</small></div>
+        <button type="button" title="Clear node selection" aria-label="Clear node selection" onClick={onClear}><X size={15} /></button>
+      </div>}
+      <div className="inspector-body" key={tab + (selected ?? "")}>
+        {!!snapshot && tab !== "Artifacts" && pending.map((approval) => (
+          <ApprovalForm key={approval.id} approval={approval} runId={snapshot.run.id} artifacts={artifacts}
+            onArtifact={openArtifact} onDecided={() => {
+              setSubmitted((ids) => [...ids, approval.id]);
+              onRefresh();
+            }} />
+        ))}
+        {tab === "Trace" && <TraceFeed graph={graph} events={events} />}
+        {tab === "Artifacts" && <div data-testid="artifact-panel">
+          {active && <div className="active-artifact">
+            <div className="artifact-heading">
+              <h3>{active.name}</h3>
+              <button type="button" aria-label="Close artifact details" onClick={() => setActiveArtifact(null)}><X size={15} /></button>
+            </div>
+            <ArtifactDetails artifact={active} artifacts={artifacts} onArtifact={openArtifact} />
+          </div>}
+          {listedArtifacts.length ? <ul className="artifact-list">
+            {listedArtifacts.map((artifact) => (
+              <li key={artifact.id}>
+                <button type="button" aria-label={artifact.name} aria-pressed={activeArtifact === artifact.id}
+                  onClick={() => setActiveArtifact(artifact.id)}>
+                  <Box size={15} /><span><strong>{artifact.name}</strong><small>{artifact.kind.replaceAll("_", " ")}</small></span>
+                  <ArrowRight size={14} />
+                </button>
+              </li>
+            ))}
+          </ul> : <Empty icon={Box} title="No artifacts yet" detail="Completed steps publish their evidence here." />}
+        </div>}
+        {tab === "Approvals" && (!pending.length && !history.length ?
+          <Empty icon={LockKeyhole} title="No approvals yet" detail="A verified candidate prompts a release decision." /> :
+          <ul className="approval-history">
+            {[...history].reverse().map((decision) => <li key={decision.id}>
+              <div className={`trace-icon tone-${decision.status === "approved" ? "success" : "warn"}`}><LockKeyhole size={12} /></div>
+              <div><strong>{decision.status === "rejected" ? "Declined" : decision.status}</strong>
+                {decision.actor && <small>{decision.actor}{decision.reason ? ` · ${decision.reason}` : ""}</small>}
+              </div>
+              {decision.decided_at && <time dateTime={decision.decided_at}>{timeLabel(decision.decided_at)}</time>}
+            </li>)}
+          </ul>
+        )}
+      </div>
+    </aside>
+  );
+}

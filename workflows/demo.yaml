@@ -1,0 +1,93 @@
+id: sdlc-demo
+name: Software delivery with feedback
+version: 1
+entry: requirements
+max_steps: 80
+max_parallel_depth: 4
+
+nodes:
+  requirements: {kind: action, label: Requirements, handler: requirements, max_visits: 3}
+  design: {kind: action, label: Design, handler: design, max_visits: 5}
+  plan: {kind: action, label: Plan tasks, handler: plan, max_visits: 5}
+  develop: {kind: fork, label: Parallel development, join: develop_join}
+  implement_application:
+    kind: action
+    label: Implement application
+    handler: implement
+    max_attempts: 2
+    params: {track: application}
+  implement_configuration:
+    kind: action
+    label: Implement configuration
+    handler: implement
+    max_attempts: 2
+    params: {track: configuration}
+  develop_join: {kind: join, label: Development results}
+  integrate: {kind: action, label: Integrate worktrees, handler: integrate, max_attempts: 2, max_visits: 5}
+  test: {kind: action, label: Quality gate, handler: test, max_visits: 8}
+  revise_implementation: {kind: action, label: Repair implementation, handler: revise_implementation, max_attempts: 2, max_visits: 3}
+  review: {kind: fork, label: Independent review, join: review_join}
+  architecture_review: {kind: action, label: Architecture review, handler: architecture_review, max_attempts: 2}
+  security_review: {kind: action, label: Security review, handler: security_review, max_attempts: 2}
+  review_join: {kind: join, label: Review results}
+  revise_design: {kind: action, label: Revise design, handler: revise_design, max_visits: 3}
+  revise_security: {kind: action, label: Apply security policy, handler: revise_security, max_attempts: 2, max_visits: 3}
+  package: {kind: action, label: Package candidate, handler: package}
+  approve: {kind: approval, label: Human approval, params: {timeout_seconds: 86400}}
+  release: {kind: action, label: Release candidate, handler: release, max_attempts: 2}
+  telemetry: {kind: action, label: Production telemetry, handler: telemetry, max_attempts: 2}
+  done: {kind: terminal, label: Complete, params: {status: succeeded}}
+  rejected: {kind: terminal, label: Release declined, params: {status: failed}}
+  review_failed: {kind: terminal, label: Review incomplete, params: {status: failed}}
+
+edges:
+  - {source: requirements, target: design}
+  - {source: design, target: plan}
+  - {source: plan, target: develop}
+  - {source: develop, target: implement_application}
+  - {source: develop, target: implement_configuration}
+  - {source: implement_application, target: develop_join}
+  - {source: implement_configuration, target: develop_join}
+  - {source: develop_join, target: integrate}
+  - {source: integrate, target: test}
+  - source: test
+    target: review
+    label: Checks pass
+    condition: {path: output.passed, op: eq, value: true}
+  - {source: test, target: revise_implementation, label: Checks fail}
+  - {source: revise_implementation, target: test, label: Check repair}
+  - {source: review, target: architecture_review}
+  - {source: review, target: security_review}
+  - {source: architecture_review, target: review_join}
+  - {source: security_review, target: review_join}
+  - source: review_join
+    target: revise_design
+    label: Architecture finding
+    condition: {path: nodes.architecture_review.passed, op: eq, value: false}
+  - source: review_join
+    target: revise_security
+    label: Security finding
+    condition: {path: nodes.security_review.passed, op: eq, value: false}
+  - source: review_join
+    target: package
+    label: Both reviews pass
+    condition:
+      op: all
+      conditions:
+        - {path: nodes.architecture_review.passed, op: eq, value: true}
+        - {path: nodes.security_review.passed, op: eq, value: true}
+  - {source: review_join, target: review_failed, label: Verdicts incomplete}
+  - {source: revise_design, target: design, label: Redesign}
+  - {source: revise_security, target: test, label: Check policy change}
+  - {source: package, target: approve}
+  - source: approve
+    target: release
+    label: Approved
+    condition: {path: output.approved, op: eq, value: true}
+  - {source: approve, target: rejected, label: Declined or expired}
+  - {source: release, target: telemetry}
+  - source: telemetry
+    target: requirements
+    label: Follow-up requirement
+    condition: {path: output.follow_up, op: eq, value: true}
+  - {source: telemetry, target: done, label: Objectives met}
