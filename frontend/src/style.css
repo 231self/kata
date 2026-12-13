@@ -64,7 +64,7 @@ main { padding-bottom: 30px; }
 }
 .status-running { color: #246451; background: #e9f5ed; border-color: #bedaca; }
 .status-succeeded { color: #216548; background: #e5f5e9; border-color: #bedaca; }
-.status-waiting_approval { color: #775019; background: #fff4da; border-color: #f0dcae; }
+.status-needs_decision, .status-waiting_approval { color: #775019; background: #fff4da; border-color: #f0dcae; }
 .status-failed, .status-rejected { color: #9a423b; background: #fff0ec; border-color: #ecc9c1; }
 
 .run-controls { display: flex; align-items: flex-end; gap: 9px; flex: none; flex-wrap: wrap; }
@@ -323,3 +323,7 @@ select {
 @media (max-width: 680px) {
   .feature-config, .spec-workspace, .workspace-registration { grid-template-columns: minmax(0, 1fr); }
 }
+
+.review-positions { display: grid; gap: .55rem; margin: .45rem 0; }
+.review-positions p { margin: .15rem 0; }
+.review-positions code { overflow-wrap: anywhere; }

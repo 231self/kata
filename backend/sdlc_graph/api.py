@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -20,15 +20,24 @@ from sqlalchemy.exc import SQLAlchemyError
 from . import runtime
 from .feature import (
     FEATURE_INPUT,
+    FeatureCandidateError,
     FeatureConfigurationError,
     FeatureSpec,
     ProjectId,
     add_workspace,
     intake,
+    prepare_resume,
     projects,
     workspace_settings,
 )
-from .feature_flows import FEATURE_GRAPH, FLOW_PREFIX, validate_feature_flow
+from .feature_flows import (
+    FEATURE_GRAPH,
+    FLOW_PREFIX,
+    resume_flow,
+    validate_feature_flow,
+)
+from .feature_io import FeatureInfrastructureError
+from .feature_review import REVIEW_POLICY, checklist
 from .graph import Identifier, WorkflowGraph
 from .harness import HarnessError
 from .openspec import change_archive
@@ -85,6 +94,11 @@ class FeatureRequest(Payload):
     runner: RunnerName = DEFAULT_RUNNER
     flow_id: Identifier = FEATURE_GRAPH
     flow_version: int | None = Field(default=None, ge=1)
+
+
+class FeatureResumeRequest(Payload):
+    candidate: str = Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    checklist_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class WorkspaceRequest(Payload):
@@ -373,9 +387,17 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
         raise HTTPException(
             status_code=409, detail="This flow changed. Reload it before starting."
         )
+    if "review_route" not in workflow.nodes:
+        raise HTTPException(
+            status_code=409,
+            detail="Use the revised Feature delivery flow for new runs.",
+        )
     _require_runner(payload.runner)
     try:
-        request = intake(payload.project, payload.spec, payload.runner)
+        request = {
+            **intake(payload.project, payload.spec, payload.runner),
+            "review_policy": REVIEW_POLICY,
+        }
     except KeyError as exc:
         raise HTTPException(
             status_code=404, detail="Unknown or disabled feature project"
@@ -399,6 +421,65 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
         span.set_attribute("workflow.run.id", run_id)
         span.set_attribute("session.id", run_id)
     return {"id": run_id}
+
+
+@app.post("/api/runs/{run_id}/resume-integration", status_code=202)
+def resume_integration(run_id: UUID, payload: FeatureResumeRequest) -> dict[str, str]:
+    source = require_run(run_id)
+    if source["mode"] != "feature" or source["status"] != "failed":
+        raise HTTPException(
+            status_code=409,
+            detail="Only a failed feature run can restore its integration checkpoint.",
+        )
+    snapshot = source["inputs"].get(FEATURE_INPUT)
+    if not snapshot:
+        raise HTTPException(
+            status_code=409, detail="The feature input snapshot is unavailable."
+        )
+    spec = FeatureSpec.model_validate(snapshot["spec"])
+    if checklist(spec.acceptance)["digest"] != payload.checklist_digest:
+        raise HTTPException(
+            status_code=409,
+            detail="Confirm the original acceptance checklist before resuming.",
+        )
+    _require_runner(snapshot.get("runner", "codex"))
+    workflow = resume_flow(graph(FEATURE_GRAPH))
+    restored_id = str(
+        uuid5(
+            NAMESPACE_URL,
+            f"sdlc/{run_id}/integration/{payload.candidate}/{payload.checklist_digest}/{workflow.version}",
+        )
+    )
+    if runtime.get_store().get_run(restored_id) is not None:
+        return {"id": restored_id}
+    try:
+        request = prepare_resume(
+            snapshot,
+            str(run_id),
+            payload.candidate,
+            runtime.get_store().get_artifacts(str(run_id)),
+        )
+    except (
+        KeyError,
+        FeatureCandidateError,
+        FeatureConfigurationError,
+        FeatureInfrastructureError,
+        HarnessError,
+    ) as exc:
+        detail = (
+            str(exc)
+            if isinstance(exc, FeatureCandidateError)
+            else "The source project or its checkpoint resources are unavailable."
+        )
+        raise HTTPException(status_code=409, detail=detail) from None
+    return {
+        "id": runtime.start_run(
+            workflow,
+            mode="feature",
+            inputs={FEATURE_INPUT: request},
+            run_id=restored_id,
+        )
+    }
 
 
 @app.get("/api/runs/{run_id}/openspec")

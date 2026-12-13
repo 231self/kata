@@ -2,7 +2,7 @@
 
 from itertools import groupby
 
-from .graph import Edge, WorkflowGraph
+from .graph import Edge, Node, WorkflowGraph
 
 FEATURE_GRAPH = "feature-bootstrap"
 FLOW_PREFIX = "feature-flow-"
@@ -14,15 +14,12 @@ _FORWARD = {
     "acceptance": "review_join",
     "maintainability": "review_join",
     "repair": "checks",
+    "review_join": "review_route",
+    "resolve_review": "checks",
     "package": "draft",
     "draft": "outcome_review",
 }
-_GATES = {
-    "baseline": "plan",
-    "checks": "review",
-    "review_join": "package",
-    "outcome_review": "accept",
-}
+_GATES = {"baseline", "checks", "review_route", "needs_decision", "outcome_review"}
 
 
 def validate_feature_flow(candidate: WorkflowGraph, template: WorkflowGraph) -> None:
@@ -51,7 +48,9 @@ def validate_feature_flow(candidate: WorkflowGraph, template: WorkflowGraph) -> 
                 original.join,
             ):
                 raise ValueError(f"The {key} stage uses a fixed handler and kind")
-            if key == "outcome_review":
+            if node.kind == "action" and node.max_attempts != 1:
+                raise ValueError("Feature actions use explicit, budgeted repair routes")
+            if key in {"outcome_review", "needs_decision"}:
                 if (
                     node.params.keys() - {"timeout_seconds"}
                     or not 1 <= node.params.get("timeout_seconds", 86400) <= 2_592_000
@@ -84,28 +83,42 @@ def validate_feature_flow(candidate: WorkflowGraph, template: WorkflowGraph) -> 
     if len(succeeded) != 1:
         raise ValueError("The flow needs a single accepted terminal")
     _require_targets("accept", outgoing["accept"], succeeded)
-    for source, target in _GATES.items():
-        original = next(
-            edge
-            for edge in template.edges
-            if edge.source == source and edge.target == target
-        )
-        first, *fallback = outgoing[source]
-        if (
-            first.target != target
-            or first.condition != original.condition
-            or not fallback
-        ):
-            raise ValueError(
-                f"The {source} gate must keep its required success condition"
-            )
-        allowed = failed | (
-            {"repair"} if source in {"checks", "review_join"} else set()
-        )
-        if any(edge.target not in allowed for edge in fallback):
-            raise ValueError(
-                f"The {source} failure route must go to an allowed repair or failed outcome"
-            )
+    for source in sorted(_GATES):
+        expected = [edge for edge in template.edges if edge.source == source]
+        routes = outgoing[source]
+        if len(routes) != len(expected):
+            raise ValueError(f"The {source} gate must keep all required routes")
+        for edge, original in zip(routes, expected, strict=True):
+            if original.target == "repair":
+                allowed = failed | {"repair"}
+            elif template.nodes[original.target].params.get("status") == "failed":
+                allowed = failed
+            else:
+                allowed = {original.target}
+            if edge.condition != original.condition or edge.target not in allowed:
+                raise ValueError(
+                    f"The {source} gate must keep its required conditions and safe routes"
+                )
+
+
+def resume_flow(template: WorkflowGraph) -> WorkflowGraph:
+    """A failed immutable run cannot change graph versions. Fork just its gate."""
+    omitted = {"intake", "baseline", "plan", "implement", "base_failed"}
+    graph = template.model_dump()
+    graph.update(entry="resume", name="Feature integration checkpoint")
+    graph["nodes"] = {
+        key: node for key, node in graph["nodes"].items() if key not in omitted
+    }
+    graph["nodes"]["resume"] = Node(
+        kind="action", label="Restore integration checkpoint", handler="feature_resume"
+    ).model_dump()
+    graph["edges"] = [
+        edge
+        for edge in graph["edges"]
+        if edge["source"] not in omitted and edge["target"] not in omitted
+    ]
+    graph["edges"].append(Edge(source="resume", target="checks").model_dump())
+    return WorkflowGraph.model_validate(graph)
 
 
 def _require_targets(source: str, edges: list[Edge], targets: set[str]) -> None:

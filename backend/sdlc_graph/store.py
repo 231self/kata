@@ -398,8 +398,9 @@ class RunStore:
                 for item in recent
             ]
             run_inputs = {**inputs, "feedback": snapshot}
-            conn.execute(
-                insert(runs).values(
+            created = conn.execute(
+                _upsert(conn, runs)
+                .values(
                     id=run_id,
                     graph_id=graph["id"],
                     graph_name=graph["name"],
@@ -409,7 +410,11 @@ class RunStore:
                     status="queued",
                     inputs=run_inputs,
                 )
-            )
+                .on_conflict_do_nothing(index_elements=[runs.c.id])
+                .returning(runs.c.id)
+            ).scalar_one_or_none()
+            if created is None:
+                return
             _event(conn, run_id, "run.queued", "run.queued")
             enqueue(conn, run_inputs)
 
@@ -608,7 +613,13 @@ class RunStore:
                 .returning(approvals.c.id)
             ).scalar_one_or_none()
             if created is not None:
-                _touch(conn, run_id, status="waiting_approval")
+                _touch(
+                    conn,
+                    run_id,
+                    status="needs_decision"
+                    if node_id == "needs_decision"
+                    else "waiting_approval",
+                )
                 _event(
                     conn,
                     run_id,
@@ -633,7 +644,11 @@ class RunStore:
                     approvals.c.id == approval_id,
                     approvals.c.run_id == run_id,
                     approvals.c.node_id == node_id,
-                    approvals.c.status == "approved",
+                    approvals.c.status.in_(
+                        ("approved", "rejected")
+                        if node_id == "needs_decision"
+                        else ("approved",)
+                    ),
                 )
             ).scalar_one_or_none()
             if not frontier or approved_frontier != frontier:
@@ -691,7 +706,7 @@ class RunStore:
             now = _clock(conn)
             if (
                 approval["status"] != "pending"
-                or run_status not in {"running", "waiting_approval"}
+                or run_status not in {"running", "needs_decision", "waiting_approval"}
                 or now >= approval["expires_at"]
             ):
                 raise ApprovalConflict("The approval is no longer pending.")
@@ -723,12 +738,23 @@ class RunStore:
                     .where(approvals.c.id == approval_id)
                     .values(status=status, decided_at=DatabaseTimestamp())
                 )
-            pending = conn.execute(
-                select(approvals.c.id)
-                .where(approvals.c.run_id == run_id, approvals.c.status == "pending")
-                .limit(1)
-            ).first()
-            _touch(conn, run_id, status="waiting_approval" if pending else "running")
+            pending = (
+                conn.execute(
+                    select(approvals.c.node_id).where(
+                        approvals.c.run_id == run_id, approvals.c.status == "pending"
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            next_status = (
+                "needs_decision"
+                if "needs_decision" in pending
+                else "waiting_approval"
+                if pending
+                else "running"
+            )
+            _touch(conn, run_id, status=next_status)
             output = {
                 "approval_id": approval_id,
                 "approved": status == "approved",

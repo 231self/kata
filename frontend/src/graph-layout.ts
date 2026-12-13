@@ -61,9 +61,18 @@ export function positions(graph: WorkflowGraph): Record<string, XYPosition> {
   if (isDemoLayout(graph)) return demoPositions;
 
   if (isFeatureFlow(graph)) {
+    const decisionPositions: Record<string, XYPosition> = graph.nodes.review_route ? {
+      review_route: { x: 26, y: 130 },
+      package: { x: 26, y: 212 },
+      needs_decision: { x: 198, y: 212 },
+      resolve_review: { x: 542, y: 212 },
+      evidence_failed: { x: 714, y: 310 },
+      decision_expired: { x: 370, y: 365 },
+      resume: { x: 542, y: 34 },
+    } : {};
     let extra = 0;
     return Object.fromEntries(Object.keys(graph.nodes).map((id) =>
-      [id, featurePositions[id] ?? { x: 26 + (extra++ % 5) * 172, y: 457 + Math.floor((extra - 1) / 5) * 72 }]));
+      [id, decisionPositions[id] ?? featurePositions[id] ?? { x: 26 + (extra++ % 5) * 172, y: 457 + Math.floor((extra - 1) / 5) * 72 }]));
   }
 
   const layers = new Map([[graph.entry, 0]]);

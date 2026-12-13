@@ -1,6 +1,6 @@
 export type Mode = "demo" | "codex";
 export type Planner = "deterministic" | "magenticbrain";
-export type RunStatus = "queued" | "running" | "waiting_approval" | "succeeded" | "failed" | "rejected";
+export type RunStatus = "queued" | "running" | "needs_decision" | "waiting_approval" | "succeeded" | "failed" | "rejected";
 export type NodeKind = "action" | "fork" | "join" | "approval" | "terminal";
 
 export interface FeatureProject { id: string; name: string; draft_pr: boolean }
@@ -153,6 +153,7 @@ export const runLabels: Record<RunStatus, string> = {
   queued: "Queued",
   running: "Running",
   waiting_approval: "Awaiting approval",
+  needs_decision: "Needs decision",
   succeeded: "Converged",
   failed: "Failed",
   rejected: "Declined",
