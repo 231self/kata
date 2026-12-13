@@ -17,9 +17,9 @@ from sdlc_graph import feature, feature_io
 from sdlc_graph.api import app
 from sdlc_graph.feature import (
     Plan,
-    Review,
 )
 from sdlc_graph.feature_flows import FEATURE_GRAPH
+from sdlc_graph.feature_review import CandidateReview, checklist
 from sdlc_graph.harness import WorktreeHarness
 from sdlc_graph.runners import NativeHarness
 
@@ -52,9 +52,11 @@ def _wait_for(client, run_id, status):
 
 
 @pytest.mark.integration
-def test_feature_repairs_and_waits_for_exactly_one_outcome_review(
-    monkeypatch, tmp_path, database_url
-):
+@pytest.mark.parametrize(
+    "scenario",
+    ["repair", "disagreement", "evidence", "check_infrastructure", "source_changed"],
+)
+def test_feature_review_routing(monkeypatch, tmp_path, database_url, scenario):
     source = tmp_path / "source"
     source.mkdir()
     git = WorktreeHarness._git
@@ -89,6 +91,8 @@ def test_feature_repairs_and_waits_for_exactly_one_outcome_review(
     monkeypatch.setenv("SDLC_PI_EXECUTABLE", "true")
     monkeypatch.delenv("SDLC_ENABLE_CODEX", raising=False)
 
+    restoring = False
+
     def fake_inspect(self, request, schema):
         assert self.name == "pi"
         if schema is Plan:
@@ -101,21 +105,42 @@ def test_feature_repairs_and_waits_for_exactly_one_outcome_review(
                 tasks=["Update VALUE"],
                 verification=["Verify VALUE"],
             )
-        assert schema is Review
-        assert "Verified git diff" in request.prompt
+        assert schema is CandidateReview
+        assert "Candidate diff" in request.prompt
         code = self.worktrees.read_file(request.base_ref, "modules/example.py")
-        if "acceptance criteria" in request.prompt and "#" not in code:
-            return Review(
-                findings=["modules/example.py needs a short explanatory comment"]
+        acceptance = "as the acceptance reviewer" in request.prompt
+        finding = {
+            "criterion": "AC-02",
+            "evidence": {"path": "modules/example.py", "line": 1, "quote": "VALUE = 2"},
+            "requested_outcome": "Add an explanatory comment",
+            "constraint": None,
+        }
+        if scenario == "evidence" and not restoring and acceptance:
+            finding["evidence"]["quote"] = "Unrelated past candidate"
+        elif scenario == "disagreement" and '"version": 1' in request.prompt:
+            finding["constraint"] = {
+                "subject": "comment",
+                "when": "value-updates",
+                "direction": "require" if acceptance else "forbid",
+            }
+            finding["requested_outcome"] = (
+                "Keep the comment" if acceptance else "Omit the comment"
             )
-        return Review(findings=[])
+        elif not (scenario == "repair" and acceptance and "#" not in code):
+            if scenario == "disagreement":
+                assert (
+                    '"version": 2' in request.prompt
+                    and '"direction": "forbid"' in request.prompt
+                )
+            return CandidateReview(findings=[])
+        return CandidateReview.model_validate({"findings": [finding]})
 
     def fake_coding(self, request):
         def edit(checkout):
             feedback = request.prompt.partition(
                 "Fix these findings on the current candidate: "
             )[2]
-            content = "VALUE = 0\n"
+            content = "VALUE = 0\n" if scenario == "repair" else "VALUE = 2\n"
             if "Acceptance suite" in feedback:
                 content = "VALUE = 2\n"
             if "explanatory comment" in feedback:
@@ -131,6 +156,8 @@ def test_feature_repairs_and_waits_for_exactly_one_outcome_review(
             member = archive.extractfile("modules/example.py")
             assert member is not None
             code = member.read()
+        if scenario == "check_infrastructure" and b"VALUE = 2" in code:
+            return 124, "The sandbox timed out."
         return (
             (1, "Acceptance assertion failed")
             if b"VALUE = 0" in code
@@ -211,7 +238,118 @@ def test_feature_repairs_and_waits_for_exactly_one_outcome_review(
         assert response.status_code == 202, response.text
         run_id = response.json()["id"]
         base_path = f"/api/runs/{run_id}"
+        if scenario in {"evidence", "check_infrastructure"}:
+            failed = _wait_for(client, run_id, "failed")
+            assert "evidence_failed" in failed["error"]
+            assert failed["result"]["outputs"]["checks"]["status"] == (
+                "pass" if scenario == "evidence" else "evidence_failure"
+            )
+            assert "repair" not in failed["result"]["outputs"]
+            assert "package" not in failed["result"]["outputs"]
+            assert client.get(f"{base_path}/feature-patch").status_code == 404
+            if scenario == "check_infrastructure":
+                return
+            candidate = failed["result"]["outputs"]["implement"]["commit_sha"]
+            digest = checklist(request["spec"]["acceptance"])["digest"]
+            assert (
+                client.post(
+                    f"{base_path}/resume-integration",
+                    json={"candidate": candidate, "checklist_digest": "a" * 64},
+                ).status_code
+                == 409
+            )
+            restoring = True
+            payload = {"candidate": candidate, "checklist_digest": digest}
+            restored = client.post(f"{base_path}/resume-integration", json=payload)
+            assert restored.status_code == 202, restored.text
+            assert (
+                client.post(f"{base_path}/resume-integration", json=payload).json()
+                == restored.json()
+            )
+            resumed = _wait_for(client, restored.json()["id"], "waiting_approval")
+            assert resumed["graph"]["entry"] == "resume"
+            assert (
+                resumed["inputs"]["_sdlc_feature"]["resume"]["candidate"] == candidate
+            )
+            rows = client.get(f"/api/runs/{resumed['id']}/artifacts").json()
+            assert any(
+                item["kind"] == "feature-checkpoint"
+                and item["data"]["source_run"] == run_id
+                for item in rows
+            )
+            assert any(
+                item["kind"] == "feature-checks"
+                and item["data"].get("source_run") == run_id
+                for item in rows
+            )
+            assert all(
+                item["node_id"] not in {"baseline", "plan", "implement", "repair"}
+                for item in rows
+            )
+            return
+        if scenario == "disagreement":
+            pending = _wait_for(client, run_id, "needs_decision")
+            assert pending["status"] == "needs_decision"
+            (gate,) = client.get(f"{base_path}/approvals").json()
+            assert gate["node_id"] == "needs_decision"
+            (artifact,) = [
+                item
+                for item in client.get(f"{base_path}/artifacts").json()
+                if item["id"] in gate["artifact_ids"]
+            ]
+            assert artifact["data"]["route"] == "needs_decision"
+            assert set(artifact["data"]["positions"]) == {
+                "acceptance",
+                "maintainability",
+            }
+            assert client.get(f"{base_path}/feature-patch").status_code == 404
+            assert (
+                client.post(
+                    f"{base_path}/approvals/{gate['id']}",
+                    json={
+                        "approved": False,
+                        "actor": "Fixture reviewer",
+                    },
+                ).status_code
+                == 202
+            )
+            _wait_for(client, run_id, "waiting_approval")
+            events = client.get(f"{base_path}/events").json()
+            for stage, count in {
+                "baseline": 1,
+                "plan": 1,
+                "implement": 1,
+                "checks": 2,
+                "acceptance": 2,
+                "maintainability": 2,
+                "repair": 0,
+            }.items():
+                assert (
+                    sum(
+                        event["kind"] == "node.started" and event["node_id"] == stage
+                        for event in events
+                    )
+                    == count
+                )
+            return
         paused = _wait_for(client, run_id, "waiting_approval")
+        if scenario == "source_changed":
+            git(source, "commit", "--allow-empty", "-m", "New base")
+            (gate,) = client.get(f"{base_path}/approvals").json()
+            assert (
+                client.post(
+                    f"{base_path}/approvals/{gate['id']}",
+                    json={
+                        "approved": True,
+                        "actor": "Fixture reviewer",
+                    },
+                ).status_code
+                == 202
+            )
+            failed = _wait_for(client, run_id, "failed")
+            assert "FeatureCandidateError" in failed["error"]
+            assert "accept" not in failed["result"]["outputs"]
+            return
         assert paused["inputs"]["_sdlc_feature"]["runner"] == "pi"
         assert paused["graph_version"] == expected + 1
         assert paused["graph"]["nodes"]["repair"]["max_visits"] == 4
@@ -267,7 +405,7 @@ def test_feature_repairs_and_waits_for_exactly_one_outcome_review(
         )
         assert any(
             event["kind"] == "edge.selected"
-            and event["data"].get("source") == "review_join"
+            and event["data"].get("source") == "review_route"
             and event["data"].get("target") == "repair"
             for event in events
         )

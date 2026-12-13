@@ -83,4 +83,10 @@ The registered checkout supplies the committed source. The lab leaves local edit
 4. Follow the graph and execution evidence. Open **Implementation design and plan** in the artifact inspector to download the OpenSpec change with the proposal, requirements delta, design, and tasks. Extract it at a project root to use the files with OpenSpec. [OpenSpec project](https://github.com/Fission-AI/OpenSpec)
 5. When the run reaches **Feature outcome review**, inspect the patch or draft PR, checks, and reviewer findings, then accept or decline the outcome.
 
+## Review disagreements and checkpoint recovery
+
+The submitted acceptance criteria become a versioned checklist. Each reviewer binds a blocker to its checklist criterion and quotes the exact candidate. Repair loops handle actionable checks and findings within the flow budget. Missing, stale, or invalid evidence ends verification. When reviewers require opposite outcomes under the same criterion and condition, the run asks the operator to choose between the two grounded positions. That choice updates the checklist, then both reviewers verify it against the candidate. The decision itself does not authorize the handoff.
+
+A failed run's graph snapshot remains immutable. To reopen a reviewed integration checkpoint on the revised graph, POST to `/api/runs/{id}/resume-integration` with the exact candidate SHA and the digest of its confirmed acceptance checklist. The API validates the pinned source, project policy and check image, restores the sealed candidate, and reuses its passing checks. Fresh reviews are required. Checkpoint continuations hand off a local patch and preserve the source run.
+
 The HTTP API supports the same workflow. Use `GET /api/feature-runners` to discover runners, `POST /api/feature-workspaces` to register a workspace, and `POST /api/features` to start a run with `project`, `spec`, `runner`, `flow_id`, and `flow_version`. Download evidence from `/api/runs/{id}/openspec` and `/api/runs/{id}/feature-patch`. The API schema is at [localhost:8000/docs](http://127.0.0.1:8000/docs).

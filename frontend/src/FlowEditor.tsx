@@ -55,13 +55,18 @@ export function FlowEditor({ source, onPreview, onSave, onClose }: {
     }
   }
 
-  const checkRoute = graph && [...graph.edges].reverse().find((edge) => edge.source === "checks");
-  const reviewRoute = graph && [...graph.edges].reverse().find((edge) => edge.source === "review_join");
+  const decisionRoute = graph?.nodes.review_route ? "review_route" : "review_join";
+  const isActionable = (condition: unknown) => condition && typeof condition === "object" &&
+    "value" in condition && condition.value === "actionable_failure";
+  const failureEdge = (source: string) => graph && graph.edges.find((edge) =>
+    edge.source === source && (graph.nodes.review_route ? isActionable(edge.condition) : !edge.condition));
+  const checkRoute = failureEdge("checks");
+  const reviewRoute = failureEdge(decisionRoute);
   const repair = graph?.nodes.repair;
-  function setFailureRoute(sourceId: "checks" | "review_join", target: "repair" | "verification_failed") {
+  function setFailureRoute(sourceId: "checks" | "review_join" | "review_route", target: "repair" | "verification_failed") {
     if (!graph) return;
     const edges = graph.edges.map((edge) => (
-      edge.source === sourceId && !edge.condition ? { ...edge, target } : edge
+      edge === failureEdge(sourceId) ? { ...edge, target } : edge
     ));
     const nodes = { ...graph.nodes };
     if (target === "verification_failed" && !nodes.verification_failed) {
@@ -73,7 +78,7 @@ export function FlowEditor({ source, onPreview, onSave, onClose }: {
     if (target === "repair" && !nodes.repair) {
       nodes.repair = source.nodes.repair ?? {
         kind: "action", label: "Repair candidate", handler: "feature_repair",
-        join: null, max_attempts: 2, max_visits: 3, params: {},
+        join: null, max_attempts: 1, max_visits: 3, params: {},
       };
       edges.push({ source: "repair", target: "checks", label: "Recheck repair", condition: null });
     }
@@ -110,7 +115,7 @@ export function FlowEditor({ source, onPreview, onSave, onClose }: {
         </select></label>}
       {reviewRoute && ["repair", "verification_failed"].includes(reviewRoute.target) && <label>When review fails
         <select value={reviewRoute.target}
-          onChange={(event) => setFailureRoute("review_join", event.target.value as "repair" | "verification_failed")}>
+          onChange={(event) => setFailureRoute(decisionRoute, event.target.value as "repair" | "verification_failed")}>
           <option value="repair">Repair and recheck</option><option value="verification_failed">End run as failed</option>
         </select></label>}
     </fieldset>}

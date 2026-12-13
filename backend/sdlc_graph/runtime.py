@@ -133,9 +133,15 @@ def get_graph(graph_id: str) -> WorkflowGraph:
     raise KeyError(graph_id)
 
 
-def start_run(graph: WorkflowGraph, *, mode: str, inputs: dict | None = None) -> str:
+def start_run(
+    graph: WorkflowGraph,
+    *,
+    mode: str,
+    inputs: dict | None = None,
+    run_id: str | None = None,
+) -> str:
     assert _client is not None
-    run_id = str(uuid4())
+    run_id = run_id or str(uuid4())
     graph_data = graph.model_dump(mode="json")
     options: EnqueueOptions = {
         "queue_name": _QUEUE_NAME,
@@ -348,8 +354,14 @@ async def _run_action(
     state: WalkState,
 ) -> tuple[dict, list[dict]]:
     assert node.handler is not None
-    if node.handler == "release" or "requires_approval" in node.params:
-        approval_node = node.params.get("requires_approval", "approve")
+    if (
+        node.handler == "release"
+        or "requires_approval" in node.params
+        or "requires_decision" in node.params
+    ):
+        approval_node = node.params.get(
+            "requires_decision", node.params.get("requires_approval", "approve")
+        )
         decision = (
             state.outputs.get(approval_node, {})
             if isinstance(approval_node, str)
@@ -630,7 +642,7 @@ async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
             if any(
                 state.outputs.get(node_id, {}).get("status") == "rejected"
                 for node_id, node in graph.nodes.items()
-                if node.kind == "approval"
+                if node.kind == "approval" and node_id != "needs_decision"
             ):
                 status = "rejected"
                 error = "The release approval was declined."
