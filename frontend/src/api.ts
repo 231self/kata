@@ -1,14 +1,25 @@
 export type Mode = "demo" | "codex";
 export type Planner = "deterministic" | "magenticbrain";
-export type RunStatus = "queued" | "running" | "needs_decision" | "waiting_approval" | "succeeded" | "failed" | "rejected";
+export type RunStatus = "queued" | "running" | "needs_decision" | "waiting_approval" | "stopping" | "stopped" | "succeeded" | "failed" | "rejected";
 export type NodeKind = "action" | "fork" | "join" | "approval" | "terminal";
 
 export interface FeatureProject { id: string; name: string; draft_pr: boolean }
 export interface WorkspaceDirectory { path: string; parent: string | null; folders: string[]; is_checkout: boolean; limited: boolean }
 export type Runner = "pi" | "opencode" | "codex";
 export interface RunnerOption { id: Runner; name: string; available: boolean }
+export interface ModelOption { id: string; label: string; efforts: string[] }
+export interface ModelChoice { model: string; effort: string | null }
+export type NodeModels = Record<string, ModelChoice>;
 export interface SpecMessage { role: "user" | "assistant"; text: string }
 export interface FeatureSpec { title: string; brief: string; acceptance: string[] }
+export interface FeatureInput {
+  runner?: Runner;
+  node_models?: NodeModels;
+  project?: string;
+  spec?: FeatureSpec;
+  runner_timeout_seconds?: number;
+  resume?: unknown;
+}
 export interface OpenSpecRequirement { id: number; path: string; operation: string; name: string; markdown: string }
 export interface OpenSpecChange { digest: string; requirements: OpenSpecRequirement[] }
 export interface OpenSpecSelection { change: string; digest: string; requirements: number[]; markdown?: string }
@@ -54,7 +65,7 @@ export interface RunSummary {
 
 export interface Run extends RunSummary {
   graph: WorkflowGraph;
-  inputs?: { _sdlc_planner?: { model: string }; _sdlc_feature?: { runner?: Runner } };
+  inputs?: { _sdlc_planner?: { model: string }; _sdlc_feature?: FeatureInput };
   error: string | null;
 }
 
@@ -82,7 +93,7 @@ export interface Artifact {
 export interface Approval {
   id: string;
   node_id: string;
-  status: "pending" | "approved" | "rejected" | "expired";
+  status: "pending" | "approved" | "rejected" | "expired" | "cancelled";
   artifact_ids: string[];
   actor: string | null;
   reason: string | null;
@@ -126,6 +137,7 @@ export const api = {
   start: (graph_id: string, mode: Mode, planner: Planner) => post<{ id: string }>("/runs", { graph_id, mode, planner }),
   featureProjects: (signal: AbortSignal) => request<FeatureProject[]>("/feature-projects", { signal }),
   featureRunners: (signal: AbortSignal) => request<{ default: Runner; runners: RunnerOption[] }>("/feature-runners", { signal }),
+  runnerModels: (runner: Runner, signal: AbortSignal) => request<ModelOption[]>(`/feature-runners/${runner}/models`, { signal }),
   workspaceConfig: (signal: AbortSignal) => request<{ roots: string[] }>("/feature-workspaces/config", { signal }),
   addWorkspace: (name: string, path: string) => post<FeatureProject>("/feature-workspaces", { name, path }),
   browseWorkspace: (path: string, signal: AbortSignal) =>
@@ -137,8 +149,13 @@ export const api = {
     request<{ changes: string[] }>(`/feature-projects/${encodeURIComponent(project)}/openspec`, { signal }),
   openSpecChange: (project: string, change: string, signal: AbortSignal) =>
     request<OpenSpecChange>(`/feature-projects/${encodeURIComponent(project)}/openspec/${encodeURIComponent(change)}`, { signal }),
-  startFeature: (project: string, source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }, runner: Runner, flow: WorkflowGraph) =>
-    post<{ id: string }>("/features", { project, ...source, runner, flow_id: flow.id, flow_version: flow.version }),
+  startFeature: (project: string, source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }, runner: Runner, flow: WorkflowGraph, nodeModels: NodeModels) =>
+    post<{ id: string }>("/features", { project, ...source, runner, flow_id: flow.id, flow_version: flow.version,
+      ...(Object.keys(nodeModels).length ? { node_models: nodeModels } : {}) }),
+  retryFeature: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string, node_models: Record<string, ModelChoice | null>) =>
+    post<{ id: string }>(`/runs/${run}/retry-feature`, { runner, timeout_seconds, request_id, node_models }),
+  stopRun: (run: string) => post<{ status: "stopping" | "stopped" }>(`/runs/${run}/stop`, {}),
+  discardChanges: (run: string) => post<{ status: "discarded" }>(`/runs/${run}/discard-changes`, {}),
   previewFlow: (graph: unknown) => post<WorkflowGraph>("/feature-flows/validate", graph),
   saveFlow: (graph: unknown, expected_version: number) =>
     post<WorkflowGraph>("/feature-flows", { graph, expected_version }),
@@ -165,6 +182,8 @@ export const runLabels: Record<RunStatus, string> = {
   queued: "Queued",
   running: "Running",
   waiting_approval: "Awaiting approval",
+  stopping: "Stopping…",
+  stopped: "Stopped",
   needs_decision: "Needs decision",
   succeeded: "Converged",
   failed: "Failed",

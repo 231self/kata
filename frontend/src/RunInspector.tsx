@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowDownRight, ArrowRight, ArrowUpRight, Box, Check, Circle, Clock3, FileSearch,
   GitCommitHorizontal, History, LockKeyhole, Play, RotateCcw, X,
@@ -33,6 +33,8 @@ function describeEvent(event: RuntimeEvent, graph: WorkflowGraph) {
   switch (event.kind) {
     case "run.queued": return { title: "Run queued", icon: Circle };
     case "run.started": return { title: "Run started", icon: Play };
+    case "run.stop_requested": return { title: "Stop requested", icon: Clock3 };
+    case "run.changes_discarded": return { title: "Local run changes deleted", icon: Check };
     case "run.finished": return { title: "Run finished", detail: textValue(event.data.status) ?? detail, icon: Check };
     case "node.started": return { title: label, detail: `Started${visit}`, icon: Play };
     case "node.completed":
@@ -49,6 +51,7 @@ function describeEvent(event: RuntimeEvent, graph: WorkflowGraph) {
     case "approval.requested": return { title: event.node_id === "outcome_review" ? "Outcome review requested" : "Release approval requested", detail: "Waiting for a human decision", icon: LockKeyhole, tone: "warn" };
     case "approval.approved": return { title: event.node_id === "needs_decision" ? "Acceptance position selected" : event.node_id === "outcome_review" ? "Outcome accepted" : "Release approved", detail: textValue(event.data.actor), icon: Check, tone: "success" };
     case "approval.rejected": return { title: event.node_id === "needs_decision" ? "Maintainability position selected" : event.node_id === "outcome_review" ? "Outcome declined" : "Release declined", detail: textValue(event.data.actor), icon: X, tone: "failed" };
+    case "approval.cancelled": return { title: "Approval cancelled", icon: X };
     case "approval.expired": return { title: "Approval expired", icon: Clock3, tone: "failed" };
     default: return { title: event.kind.replaceAll(".", " "), detail, icon: Circle };
   }
@@ -146,9 +149,10 @@ function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: App
   );
 }
 
-function ArtifactDetails({ artifact, artifacts, onArtifact }: {
+function ArtifactDetails({ artifact, artifacts, discarded, onArtifact }: {
   artifact: Artifact;
   artifacts: Artifact[];
+  discarded: boolean;
   onArtifact: (id: string) => void;
 }) {
   const patch = artifact.uri && /^\/api\/runs\/[a-f0-9-]{36}\/feature-patch$/.test(artifact.uri);
@@ -157,7 +161,7 @@ function ArtifactDetails({ artifact, artifacts, onArtifact }: {
   return (
     <div className="artifact-details">
       <div className="evidence-id"><span>Artifact ID</span><code>{artifact.id}</code></div>
-      {artifact.uri && <div className="evidence-id"><span>Source</span>{patch || openspec || pullRequest ?
+      {artifact.uri && <div className="evidence-id"><span>Source</span>{patch && discarded ? <span>Local patch deleted</span> : patch || openspec || pullRequest ?
         <a href={artifact.uri} target={pullRequest ? "_blank" : undefined} rel="noreferrer">
           {patch ? "Download verified patch" : openspec ? "Download OpenSpec change" : "Open draft pull request"} <ArrowUpRight size={12} />
         </a> : <code>{artifact.uri}</code>}</div>}
@@ -181,38 +185,56 @@ function ArtifactDetails({ artifact, artifacts, onArtifact }: {
 
 type Tab = "Trace" | "Artifacts" | "Approvals";
 
-export function RunInspector({ graph, snapshot, selected, nodeState, onClear, onRefresh }: {
+export function RunInspector({ graph, snapshot, selected, nodeState, nodeControls, inspectionTarget, onClear, onRefresh }: {
   graph: WorkflowGraph;
   snapshot?: Snapshot;
   selected: string | null;
   nodeState?: NodeState;
+  nodeControls?: ReactNode;
+  inspectionTarget?: { node: string } | null;
   onClear: () => void;
   onRefresh: () => void;
 }) {
   const [tab, setTab] = useState<Tab>("Trace");
   const [activeArtifact, setActiveArtifact] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState<string[]>([]);
+  const inspector = useRef<HTMLElement>(null);
+  const artifactDetails = useRef<HTMLDivElement>(null);
   const artifacts = snapshot?.artifacts ?? [];
   const approvals = snapshot?.approvals ?? [];
-  const pending = approvals.filter(({ status, id }) => status === "pending" && !submitted.includes(id));
+  const halted = snapshot?.run.status === "stopping" || snapshot?.run.status === "stopped";
+  const discarded = !!snapshot?.events.some(({ kind }) => kind === "run.changes_discarded");
+  const pending = halted ? [] : approvals.filter(({ status, id }) => status === "pending" && !submitted.includes(id));
   const history = approvals.filter(({ status }) => status !== "pending");
   const events = (snapshot?.events ?? []).filter((event) => !selected || event.node_id === selected);
   const active = artifacts.find(({ id }) => id === activeArtifact);
-  const listedArtifacts = [...artifacts].reverse().filter((artifact) =>
-    !selected || artifact.node_id === selected || artifact.id === activeArtifact);
+  const listedArtifacts = [...artifacts].reverse();
 
   useEffect(() => {
     if (selected) setTab("Trace");
   }, [selected]);
 
+  useEffect(() => {
+    if (!inspectionTarget) return;
+    setTab("Trace");
+    inspector.current?.focus({ preventScroll: true });
+    inspector.current?.scrollIntoView({ block: "nearest" });
+  }, [inspectionTarget]);
+
+  useEffect(() => {
+    if (tab === "Artifacts" && activeArtifact) {
+      artifactDetails.current?.focus({ preventScroll: true });
+      artifactDetails.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [tab, activeArtifact]);
+
   function openArtifact(id: string) {
     setActiveArtifact(id);
     setTab("Artifacts");
-    onClear();
   }
 
   return (
-    <aside className="inspector" aria-label="Execution inspector">
+    <aside ref={inspector} tabIndex={-1} className="inspector" aria-label="Execution inspector">
       <div className="panel-heading">
         <div className="panel-title"><FileSearch size={17} /><h2>Execution inspector</h2></div>
         {snapshot && <code className="run-short" title={snapshot.run.id}>{snapshot.run.id.slice(0, 8)}</code>}
@@ -230,6 +252,7 @@ export function RunInspector({ graph, snapshot, selected, nodeState, onClear, on
         <div><strong>{nodeLabel(graph, selected)}</strong><small>{nodeState ? statusLabels[nodeState.status] : ""}</small></div>
         <button type="button" title="Clear node selection" aria-label="Clear node selection" onClick={onClear}><X size={15} /></button>
       </div>}
+      {nodeControls}
       <div className="inspector-body" key={tab + (selected ?? "")}>
         {!!snapshot && tab !== "Artifacts" && pending.map((approval) => (
           <ApprovalForm key={approval.id} approval={approval} runId={snapshot.run.id} artifacts={artifacts}
@@ -240,12 +263,13 @@ export function RunInspector({ graph, snapshot, selected, nodeState, onClear, on
         ))}
         {tab === "Trace" && <TraceFeed graph={graph} events={events} />}
         {tab === "Artifacts" && <div data-testid="artifact-panel">
-          {active && <div className="active-artifact">
+          {selected && <p className="feature-note artifacts-scope">Showing artifacts from all steps in this run.</p>}
+          {active && <div className="active-artifact" ref={artifactDetails} tabIndex={-1}>
             <div className="artifact-heading">
               <h3>{active.name}</h3>
               <button type="button" aria-label="Close artifact details" onClick={() => setActiveArtifact(null)}><X size={15} /></button>
             </div>
-            <ArtifactDetails artifact={active} artifacts={artifacts} onArtifact={openArtifact} />
+            <ArtifactDetails artifact={active} artifacts={artifacts} discarded={discarded} onArtifact={openArtifact} />
           </div>}
           {listedArtifacts.length ? <ul className="artifact-list">
             {listedArtifacts.map((artifact) => (

@@ -1,12 +1,15 @@
 """Replayable graph orchestration using DBOS workflows and checkpointed effects."""
 
 import asyncio
+import hashlib
 import json
+import os
+import shutil
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from dbos import (
     DBOS,
@@ -20,19 +23,23 @@ from sqlalchemy.engine import URL, Connection
 from .feature_flows import FEATURE_GRAPH, FLOW_PREFIX
 from .graph import Edge, Node, WorkflowGraph, load_graph
 from .models import ActionResult
-from .store import ApprovalConflict, RunStore
+from .run_stop import StopRequested, stop_checks
+from .store import ApprovalConflict, RunConflict, RunStore
 from .telemetry import tracer
 
 __all__ = [
     "ApprovalConflict",
+    "RunConflict",
     "approve_run",
     "configure",
+    "discard_changes",
     "get_graph",
     "get_store",
     "launch",
     "list_graphs",
     "shutdown",
     "start_run",
+    "stop_run",
 ]
 
 _QUEUE_NAME = "sdlc-graph-runs"
@@ -184,8 +191,65 @@ def approve_run(
     )
 
 
+def stop_run(run_id: str) -> str:
+    assert _client is not None
+    client = _client
+
+    def wake(conn: Connection, workflow_id: str, approval_id: str) -> None:
+        client.send_in_transaction(
+            conn,
+            workflow_id,
+            {"stop": True},
+            topic=approval_id,
+            idempotency_key=f"stop:{approval_id}",
+            serialization_type=_SERIALIZATION,
+        )
+
+    return get_store().stop_run(run_id, wake)
+
+
+def discard_changes(run_id: str) -> None:
+    assert _work_root is not None
+    if str(UUID(run_id)) != run_id:
+        raise ValueError("Expected a canonical run ID")
+    root = _work_root
+
+    def cleanup(mode: str) -> None:
+        parent = root / ("features" if mode == "feature" else "fixture-runs")
+        name = (
+            run_id if mode == "feature" else hashlib.sha256(run_id.encode()).hexdigest()
+        )
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            parent_fd = os.open(parent, flags)
+        except FileNotFoundError:
+            return
+        try:
+            try:
+                shutil.rmtree(name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                try:
+                    os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return
+                raise
+        finally:
+            os.close(parent_fd)
+
+    get_store().discard_changes(run_id, cleanup)
+
+
+async def _check_stop(run_id: str) -> None:
+    if await asyncio.to_thread(get_store().stop_requested, run_id):
+        raise StopRequested
+
+
 class ExecutionFailure(Exception):
     """A graph stopped safely at a known execution boundary."""
+
+    def __init__(self, message: str, *, code: str | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass
@@ -261,8 +325,8 @@ async def _request_approval(
     workflow_id: str,
     frontier: list[str],
     timeout_seconds: float,
-) -> None:
-    await asyncio.to_thread(
+) -> bool:
+    return await asyncio.to_thread(
         get_store().request_approval,
         run_id,
         approval_id,
@@ -289,8 +353,8 @@ async def _close_approval(run_id: str, approval_id: str) -> dict:
 
 
 @DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=0.25)
-async def _finish(run_id: str, status: str, result: dict, error: str | None) -> None:
-    await asyncio.to_thread(get_store().finish, run_id, status, result, error)
+async def _finish(run_id: str, status: str, result: dict, error: str | None) -> str:
+    return await asyncio.to_thread(get_store().finish, run_id, status, result, error)
 
 
 @DBOS.step()
@@ -320,22 +384,29 @@ async def _action_attempt(
             "workflow.node.attempt": attempt,
         },
     ) as span:
+
+        def run_action() -> ActionResult:
+            with stop_checks(lambda: get_store().stop_requested(run_id)):
+                return execute_action(
+                    handler,
+                    run_id=run_id,
+                    step_id=step_id,
+                    attempt=attempt,
+                    mode=mode,
+                    work_root=_work_root,
+                    inputs=deepcopy(inputs),
+                    outputs=deepcopy(outputs),
+                    params=deepcopy(params),
+                    artifact_ids=artifact_ids.copy(),
+                )
+
         try:
-            result = await asyncio.to_thread(
-                execute_action,
-                handler,
-                run_id=run_id,
-                step_id=step_id,
-                attempt=attempt,
-                mode=mode,
-                work_root=_work_root,
-                inputs=deepcopy(inputs),
-                outputs=deepcopy(outputs),
-                params=deepcopy(params),
-                artifact_ids=artifact_ids.copy(),
-            )
+            result = await asyncio.to_thread(run_action)
             payload = ActionResult.model_validate(result).model_dump(mode="json")
             json.dumps(payload, allow_nan=False)
+        except StopRequested:
+            span.set_attribute("workflow.node.status", "stopped")
+            return {"stopped": True}
         except Exception as exc:  # noqa: BLE001 - action plug-in boundary
             # Handler exceptions may include command output or credentials. Project its type only.
             span.set_attribute("workflow.node.status", "failed")
@@ -387,9 +458,22 @@ async def _run_action(
             node.params,
             state.artifact_ids,
         )
+        if result.get("stopped"):
+            raise StopRequested
+        await _check_stop(run_id)
         if "error" not in result:
             break
         if attempt == node.max_attempts:
+            if result["error"] == "RunnerTimeout":
+                raise ExecutionFailure(
+                    f"{node.label} reached the runner’s time limit.",
+                    code="runner_timeout",
+                )
+            if result["error"] == "HarnessError":
+                raise ExecutionFailure(
+                    f"{node.label} could not finish in the coding runner.",
+                    code="runner_failed",
+                )
             raise ExecutionFailure(
                 f"Node {node_id} failed after {attempt} attempt(s) ({result['error']})."
             )
@@ -456,6 +540,8 @@ async def _branch(
         result = await _walk(
             run_id, graph, graph_data, mode, inputs, start, join, scope, depth, state
         )
+    except StopRequested:
+        return {"error": "Run stopped by the operator."}
     except ExecutionFailure as exc:
         return {"error": str(exc)}
     return {
@@ -483,25 +569,30 @@ async def _fork(
             f"Node {node_id} exceeded the parallel depth limit of {graph.max_parallel_depth}."
         )
     handles = []
+    launch_error = None
     for index, edge in enumerate(graph.transitions(node_id, {})):
-        await _select_edge(run_id, step_id, edge)
-        branch_scope = f"{step_id}/branch-{index + 1}"
-        with SetWorkflowID(f"{run_id}/{branch_scope}"):
-            handle = await DBOS.start_workflow_async(
-                _branch,
-                run_id,
-                graph_data,
-                mode,
-                inputs,
-                edge.target,
-                node.join,
-                branch_scope,
-                depth + 1,
-                state.outputs.copy(),
-                state.artifact_ids.copy(),
-                state.frontier.copy(),
-            )
-        handles.append((edge.target, handle))
+        try:
+            await _select_edge(run_id, step_id, edge)
+            branch_scope = f"{step_id}/branch-{index + 1}"
+            with SetWorkflowID(f"{run_id}/{branch_scope}"):
+                handle = await DBOS.start_workflow_async(
+                    _branch,
+                    run_id,
+                    graph_data,
+                    mode,
+                    inputs,
+                    edge.target,
+                    node.join,
+                    branch_scope,
+                    depth + 1,
+                    state.outputs.copy(),
+                    state.artifact_ids.copy(),
+                    state.frontier.copy(),
+                )
+            handles.append((edge.target, handle))
+        except Exception as exc:  # noqa: BLE001 - drain branches already started
+            launch_error = exc
+            break
     results = []
     for name, handle in handles:
         try:
@@ -509,6 +600,9 @@ async def _fork(
         except Exception as exc:  # noqa: BLE001 - failed child must not skip its siblings
             result = {"error": f"Branch {name} interrupted by {type(exc).__name__}."}
         results.append((name, result))
+    await _check_stop(run_id)
+    if launch_error is not None:
+        raise launch_error
     errors = [branch["error"] for _, branch in results if "error" in branch]
     if errors:
         raise ExecutionFailure(
@@ -534,13 +628,16 @@ async def _walk(
     output: dict[str, Any] = {}
     join_output: dict | None = None
     while node_id != stop:
+        await _check_stop(run_id)
         ordinal += 1
         step_id = f"{scope}/{ordinal}:{node_id}"
         node = graph.nodes[node_id]
         try:
-            if error := await _reserve(
+            error = await _reserve(
                 run_id, node_id, step_id, graph.max_steps, scope, node.max_visits
-            ):
+            )
+            if error:
+                await _check_stop(run_id)
                 raise ExecutionFailure(error)
             drafts = []
             if node.kind == "action":
@@ -572,7 +669,7 @@ async def _walk(
                 timeout = float(node.params.get("timeout_seconds", 86_400))
                 workflow_id = DBOS.workflow_id
                 assert workflow_id is not None
-                await _request_approval(
+                requested = await _request_approval(
                     run_id,
                     approval_id,
                     node_id,
@@ -581,12 +678,15 @@ async def _walk(
                     state.frontier,
                     timeout,
                 )
+                if requested is False:
+                    raise StopRequested
                 # DBOS records the receive once it starts. Read the database
                 # clock again when replaying the gap before the receive starts.
                 remaining = await asyncio.to_thread(
                     get_store().approval_seconds_remaining, approval_id
                 )
                 await DBOS.recv_async(topic=approval_id, timeout_seconds=remaining)
+                await _check_stop(run_id)
                 output = await _close_approval(run_id, approval_id)
             else:
                 if stop is not None:
@@ -620,7 +720,7 @@ async def _walk(
                 "node.failed",
                 node_id,
                 step_id,
-                {"error": str(exc)},
+                {"error": str(exc), **({"code": exc.code} if exc.code else {})},
             )
             raise
     return output
@@ -646,6 +746,16 @@ async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
             ):
                 status = "rejected"
                 error = "The release approval was declined."
+    except StopRequested:
+        result = {
+            "status": "stopped",
+            "outputs": state.outputs,
+            "artifact_ids": state.artifact_ids,
+        }
+        # A live stop can interrupt replay before an already-recorded DBOS step.
+        # Finish this projection idempotently without consuming its step index.
+        await asyncio.to_thread(get_store().finish, run_id, "stopped", result, None)
+        return result
     except ExecutionFailure as exc:
         status, result, error = "failed", {}, str(exc)
     except Exception as exc:  # noqa: BLE001 - top-level operational failure
@@ -661,5 +771,5 @@ async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
         "outputs": state.outputs,
         "artifact_ids": state.artifact_ids,
     }
-    await _finish(run_id, status, result, error)
-    return result
+    stored_status = await _finish(run_id, status, result, error)
+    return {**result, "status": stored_status or status}

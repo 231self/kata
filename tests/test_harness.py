@@ -13,6 +13,7 @@ from sdlc_graph.harness import (
     OperationConflictError,
     WorktreeHarness,
 )
+from sdlc_graph.run_stop import StopRequested
 
 
 def git(repo: Path, *args: str) -> str:
@@ -45,6 +46,19 @@ def harness(tmp_path: Path) -> WorktreeHarness:
     git(repo, "add", ".")
     git(repo, "commit", "-m", "seed")
     return WorktreeHarness(repo, tmp_path / "worktrees")
+
+
+def test_stopping_an_edit_retains_unverified_files_only_in_private_worktree(harness):
+    def edit(checkout):
+        (checkout / "unfinished.txt").write_text("partial work")
+        raise StopRequested
+
+    with pytest.raises(StopRequested):
+        harness.apply(CodingRequest(operation_id="interrupted", prompt="Test"), edit)
+    [retained] = harness.workspace_dir.glob("coding-*/checkout/unfinished.txt")
+    assert retained.read_text() == "partial work"
+    assert not (harness.repo_dir / "unfinished.txt").exists()
+    assert not git(harness.repo_dir, "for-each-ref", "refs/sdlc-graph/coding")
 
 
 def test_candidate_rejects_filenames_that_cannot_round_trip(harness, monkeypatch):

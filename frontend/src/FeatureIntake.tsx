@@ -1,31 +1,34 @@
 import { useState, type FormEvent } from "react";
 import { FolderPlus, Play, Send } from "lucide-react";
-import { api, type FeatureProject, type FeatureSpec, type OpenSpecSelection, type Runner, type RunnerOption, type SpecMessage, type WorkflowGraph } from "./api";
+import { api, type FeatureProject, type FeatureSpec, type NodeModels, type OpenSpecSelection, type Runner, type RunnerOption, type SpecMessage, type WorkflowGraph } from "./api";
 import { OpenSpecImport } from "./OpenSpecImport";
 import { WorkspaceBrowser } from "./WorkspaceBrowser";
 import { readOpenSpecDraft } from "./openSpecDraft";
 
-export function FeatureIntake({ projects, runners, roots, flow, error, onProject, onRun }: {
+export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner, roots, flow, error, initialDraft, onProject, onRun }: {
   projects: FeatureProject[];
   runners: RunnerOption[];
+  runner: Runner;
+  nodeModels: NodeModels;
+  onRunner: (runner: Runner) => void;
   roots: string[];
   flow: WorkflowGraph;
   error: string | null;
+  initialDraft?: { project: string; spec: FeatureSpec };
   onProject: (project: FeatureProject) => void;
   onRun: (id: string) => void;
 }) {
-  const [projectId, setProjectId] = useState("");
-  const [runner, setRunner] = useState<Runner>("pi");
-  const [title, setTitle] = useState("");
-  const [brief, setBrief] = useState("");
-  const [criteria, setCriteria] = useState("");
+  const [projectId, setProjectId] = useState(initialDraft?.project ?? "");
+  const [title, setTitle] = useState(initialDraft?.spec.title ?? "");
+  const [brief, setBrief] = useState(initialDraft?.spec.brief ?? "");
+  const [criteria, setCriteria] = useState(initialDraft?.spec.acceptance.join("\n") ?? "");
   const [prompt, setPrompt] = useState("");
   const [messages, setMessages] = useState<SpecMessage[]>([]);
   const [busy, setBusy] = useState<"launch" | "draft" | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [addingWorkspace, setAddingWorkspace] = useState(false);
-  const [importing, setImporting] = useState(() => !!readOpenSpecDraft().markdown);
-  const selected = projects.find(({ id }) => id === projectId) ?? projects[0];
+  const [importing, setImporting] = useState(() => !initialDraft && !!readOpenSpecDraft().markdown);
+  const selected = projectId ? projects.find(({ id }) => id === projectId) : projects[0];
   const runnable = runners.some(({ id, available }) => id === runner && available);
   const acceptance = criteria.split("\n").map((line) => line.trim()).filter(Boolean);
   const validSpec = title.trim() && brief.trim() && acceptance.length > 0 &&
@@ -59,7 +62,7 @@ export function FeatureIntake({ projects, runners, roots, flow, error, onProject
     setBusy("launch");
     setFailure(null);
     try {
-      onRun((await api.startFeature(selected.id, source, runner, flow)).id);
+      onRun((await api.startFeature(selected.id, source, runner, flow, nodeModels)).id);
     } catch (error) {
       setFailure(error instanceof Error ? error.message : "Could not start the feature.");
     } finally {
@@ -91,12 +94,15 @@ export function FeatureIntake({ projects, runners, roots, flow, error, onProject
         <button className="button quiet-button" type="button" disabled aria-describedby="workspace-browser-blocker">Browse project folders</button>
         <p id="workspace-browser-blocker" className="feature-note">No folders are approved for browsing. On the API host, set <code>SDLC_FEATURE_WORKSPACE_ROOTS</code> to the allowed parent folder and <code>SDLC_FEATURE_WORKSPACE_POLICY</code> to its verification policy file, then restart the API.</p>
       </section>)}
-      {!selected && !error && !addingWorkspace && <p className="feature-note">Open Add workspace to choose a target Git checkout or see why browsing is unavailable.</p>}
+      {initialDraft && !importing && <p className="feature-note">Editing a copy of the failed run’s requirements. Starting again will use the selected workspace’s current base and checks.</p>}
+      {!selected && !error && !addingWorkspace && <p className="feature-note">{projects.length ? "Choose a project before starting." :
+        "Open Add workspace to choose a target Git checkout or see why browsing is unavailable."}</p>}
       <div className="feature-config">
-        {selected && <label>Project<select value={selected.id} disabled={!!busy} onChange={(event) => setProjectId(event.target.value)}>
+        {projects.length > 0 && <label>Project<select aria-label="Project" value={selected?.id ?? ""} disabled={!!busy} onChange={(event) => setProjectId(event.target.value)}>
+          {!selected && <option value="" disabled>Choose a project</option>}
           {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
         </select></label>}
-        <label>Runner<select aria-label="Runner" value={runner} disabled={!!busy} onChange={(event) => setRunner(event.target.value as Runner)}>
+        <label>Runner<select aria-label="Runner" value={runner} disabled={!!busy} onChange={(event) => onRunner(event.target.value as Runner)}>
           {runners.length ? runners.map((option) => <option key={option.id} value={option.id}>
             {option.name}{option.available ? "" : " · unavailable"}
           </option>) : <option value="pi">Pi</option>}

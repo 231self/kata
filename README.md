@@ -1,9 +1,9 @@
-# SDLC Graph Lab
+# Kata 型 - Agentic SDLC Loop
 
 [![CI](https://github.com/231self/sdlc-graph-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/231self/sdlc-graph-lab/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-SDLC Graph Lab is a browser app for taking a feature from a human-written spec to a verified candidate in an existing Git repository. Pi is the default runner, and OpenCode or Codex can be selected per run. DBOS checkpoints each run in SQLite by default, while the React Flow dashboard shows the graph, verification evidence, and human decisions.
+Kata is a browser app for taking a feature from a human-written spec to a verified candidate in an existing Git repository. Pi is the default runner, and OpenCode or Codex can be selected per run. DBOS checkpoints each run in SQLite by default, while the React Flow dashboard shows the graph, verification evidence, and human decisions.
 
 [Deliver a feature](#deliver-a-feature) · [Run the deterministic demo](#run-the-deterministic-demo) · [Agent setup prompt](#agent-setup-prompt) · [Architecture](#architecture)
 
@@ -86,7 +86,7 @@ docker compose up --build --wait
 
 Open the [local dashboard](http://127.0.0.1:8080) and select **Run demo**. Follow each correction in the graph or execution trace. Approve the first candidate to let simulated queue telemetry create a follow-up requirement. The updated candidate goes through its own approval before the run finishes. Each approval links to its candidate evidence.
 
-![SDLC Graph Lab dashboard showing the live graph and execution evidence](docs/dashboard.png)
+![Kata dashboard showing the live graph and execution evidence](docs/dashboard.png)
 
 The same scenario can run from a terminal. This script explicitly approves both local demo candidates and checks the observed route and lineage.
 
@@ -109,7 +109,7 @@ A simulated queue-depth observation raises the supported batch ceiling from 20 t
 Copy this prompt to a coding agent running on the machine where you want to use the app.
 
 ```text
-Set up and run SDLC Graph Lab from this checkout. Read README.md and
+Set up and run Kata from this checkout. Read README.md and
 docs/features.md first. Check which of Docker with Compose, uv, Node,
 Pi, OpenCode, Codex, and oMLX are available and whether an instance is
 already running. Then ask me the questions relevant to my setup in one
@@ -278,6 +278,13 @@ curl -X POST "http://127.0.0.1:8080/api/runs/$RUN_ID/feedback" \
 ```
 
 ## References
+
+### Research papers
+
+- Athinagoras Skiadopoulos et al. (2021), [*DBOS: A DBMS-oriented Operating System*](https://doi.org/10.14778/3485450.3485454). Background on DBOS’s database-backed architecture. Kata uses the [DBOS Python SDK](https://docs.dbos.dev/python/programming-guide) for durable workflow steps and checkpoints.
+- Qwen Team (2025), [*Qwen3 Technical Report*](https://arxiv.org/abs/2505.09388). Describes Qwen3, the base model family behind the optional demo planner. The [MagenticBrain model card](https://huggingface.co/microsoft/MagenticBrain) describes its separate post-training; the default demo planner is deterministic.
+
+### Design influences and tools
 
 - [StrongDM Attractor specification](https://github.com/strongdm/attractor/blob/main/attractor-spec.md) and [StrongDM Software Factory](https://factory.strongdm.ai/) for executable graphs and scenario-driven verification.
 - [Microsoft Amplifier Attractor](https://microsoft.github.io/amplifier-bundle-attractor/attractor-explained.html) for graph execution and bounded convergence.

@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  ArrowUpRight, Box, CircleHelp, GitBranch, Layers2, LockKeyhole, Play, RotateCcw, Workflow,
+  ArrowUpRight, Box, CircleHelp, GitBranch, Layers2, LockKeyhole, Play, RotateCcw, Square, Workflow,
 } from "lucide-react";
 
-import { api, isFeatureFlow, runnerLabels, runLabels, type FeatureProject, type Mode, type Planner, type RunnerOption, type RunSummary, type Snapshot, type WorkflowGraph } from "./api";
+import { api, isFeatureFlow, runnerLabels, runLabels, type FeatureProject, type FeatureSpec, type Mode, type NodeModels, type Planner, type Runner, type RunnerOption, type RunSummary, type Snapshot, type WorkflowGraph } from "./api";
 import { FeatureIntake } from "./FeatureIntake";
+import { FeatureRecovery } from "./FeatureRecovery";
 import { FlowEditor } from "./FlowEditor";
 import { summarizeGraph } from "./graph-state";
 import { RunInspector } from "./RunInspector";
+import { NodeModelConfig, usesRunner } from "./NodeModelConfig";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
 const initialRun = new URLSearchParams(window.location.search).get("run");
@@ -25,6 +27,11 @@ export function App() {
   const [planner, setPlanner] = useState<Planner>("deterministic");
   const [featureProjects, setFeatureProjects] = useState<FeatureProject[]>([]);
   const [runners, setRunners] = useState<RunnerOption[]>([]);
+  const [featureRunner, setFeatureRunner] = useState<Runner>("pi");
+  const [modelDrafts, setModelDrafts] = useState<Record<string, NodeModels>>({});
+  const [runAction, setRunAction] = useState<"stop" | "discard" | null>(null);
+  const [keptRun, setKeptRun] = useState<string | null>(null);
+  const [recoveryDraft, setRecoveryDraft] = useState<{ project: string; spec: FeatureSpec }>();
   const [workspaceRoots, setWorkspaceRoots] = useState<string[]>([]);
   const [editingFlow, setEditingFlow] = useState(false);
   const [flowPreview, setFlowPreview] = useState<WorkflowGraph>();
@@ -34,6 +41,7 @@ export function App() {
   const [runId, setRunId] = useState<string | null>(initialRun);
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [selected, setSelected] = useState<string | null>(null);
+  const [inspectionTarget, setInspectionTarget] = useState<{ node: string } | null>(null);
   const [starting, setStarting] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [networkError, setNetworkError] = useState<string | null>(null);
@@ -107,6 +115,8 @@ export function App() {
   const launchGraph = graphs.find(({ id }) => id === graphId);
   const graph = current?.run.graph ?? flowPreview ?? launchGraph;
   const featureWorkflow = isFeatureFlow(launchGraph);
+  const modelKey = `${launchGraph?.id}:${launchGraph?.version}:${featureRunner}`;
+  const nodeModels = modelDrafts[modelKey] ?? {};
   const displayedFeature = isFeatureFlow(graph);
   const runRunner = current?.run.inputs?._sdlc_feature?.runner ?? (displayedFeature && current?.run.mode === "codex" ? "codex" : undefined);
   const plannerAvailable = planners.includes("magenticbrain") &&
@@ -124,9 +134,15 @@ export function App() {
   function selectRun(id: string | null) {
     setEditingFlow(false);
     setFlowPreview(undefined);
-    setSelected(null);
+    pickNode(null);
     setActionError(null);
+    setRecoveryDraft(undefined);
     setRunId(id);
+  }
+
+  function pickNode(node: string | null) {
+    setSelected(node);
+    setInspectionTarget(null);
   }
 
   async function launch() {
@@ -143,14 +159,37 @@ export function App() {
     }
   }
 
+  async function controlRun(action: "stop" | "discard") {
+    if (!runId || runAction) return;
+    setRunAction(action);
+    setActionError(null);
+    try {
+      if (action === "stop") await api.stopRun(runId);
+      else await api.discardChanges(runId);
+      setRefresh((value) => value + 1);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not update the run.");
+    } finally {
+      setRunAction(null);
+    }
+  }
+
   const status = current?.run.status;
+  const failedFeature = current?.run.mode === "feature" && status === "failed" ? current : undefined;
+  const failedInput = failedFeature?.run.inputs?._sdlc_feature;
+  const canStop = !!status && ["queued", "running", "needs_decision", "waiting_approval"].includes(status);
+  const discarded = current?.events.some(({ kind }) => kind === "run.changes_discarded");
+  const activeSteps = graph && state ? Object.entries(state.states)
+    .flatMap(([id, nodeState]) => nodeState.status === "running" && graph.nodes[id].kind === "action" ? [graph.nodes[id].label] : []) : [];
+  const runNodeModel = selected ? current?.run.inputs?._sdlc_feature?.node_models?.[selected] : undefined;
 
   return (
     <>
       <header className="app-header">
         <div className="header-inner">
-          <a className="brand" href="/" aria-label="SDLC Graph Lab home">
-            <span className="brand-mark"><Workflow size={22} /></span><span>SDLC <strong>Graph Lab</strong></span>
+          <a className="brand" href="/" aria-label="Kata 型 - Agentic SDLC Loop home">
+            <span className="brand-mark"><Workflow size={22} /></span>
+            <span className="brand-text"><strong>Kata <span lang="ja">型</span></strong><small>Agentic SDLC Loop</small></span>
           </a>
           <nav aria-label="Resources">
             {loaded && <span className={`connection ${networkError ? "is-offline" : ""}`}><i />{networkError ? "Disconnected" : "Connected"}</span>}
@@ -196,6 +235,10 @@ export function App() {
               <option value="deterministic">Deterministic</option>
               <option value="magenticbrain">MagenticBrain</option>
             </select></label>}
+            {(canStop || status === "stopping") && <button className="button stop-run-button" type="button"
+              disabled={!!runAction || status === "stopping"} onClick={() => void controlRun("stop")}>
+              <Square size={14} />{runAction === "stop" || status === "stopping" ? "Stopping…" : "Stop run"}
+            </button>}
             {featureWorkflow ? (runId ?
               <button className="button primary" type="button" onClick={() => selectRun(null)}>New feature</button> :
               <button className="button quiet-button" type="button" disabled={editingFlow}
@@ -204,11 +247,42 @@ export function App() {
                 disabled={starting || !graphId}><Play size={15} fill="currentColor" />{starting ? "Starting…" : mode === "demo" ? "Run demo" : "Run Codex"}</button>}
           </div>
         </section>
-        {(networkError || actionError || current?.run.error) && (
+        {(networkError || actionError || (!failedFeature && current?.run.error)) && (
           <div className="alert" role="alert">{actionError ?? networkError ?? current?.run.error}
             {networkError && <button type="button" onClick={() => setReload((value) => value + 1)}>Retry connection</button>}
           </div>
         )}
+        {failedFeature && <FeatureRecovery key={failedFeature.run.id} snapshot={failedFeature} runners={runners}
+          onRetry={selectRun} onInspect={(node) => {
+            setSelected(node);
+            setInspectionTarget({ node });
+          }} onEdit={failedInput?.project && failedInput.spec ? () => {
+            const retryRunner = failedInput.runner ?? "codex";
+            const editableFlow = isFeatureFlow(launchGraph) ? launchGraph : graphs.find((item) => item.id === "feature-bootstrap");
+            if (!editableFlow || !failedInput.project || !failedInput.spec) return;
+            setGraphId(editableFlow.id);
+            setFeatureRunner(retryRunner);
+            setModelDrafts((drafts) => ({ ...drafts,
+              [`${editableFlow.id}:${editableFlow.version}:${retryRunner}`]: Object.fromEntries(
+                Object.entries(failedInput.node_models ?? {}).filter(([node]) => usesRunner(editableFlow.nodes[node])),
+              ),
+            }));
+            selectRun(null);
+            setRecoveryDraft({ project: failedInput.project, spec: failedInput.spec });
+          } : undefined} />}
+        {status === "stopped" && <section className="stop-run-panel" aria-label="Stopped run changes">
+          {discarded ? <p role="status">This run’s local changes were deleted. Run history was kept.</p> : keptRun === runId ?
+            <><p role="status">This run’s local changes were kept.</p>
+              <button className="button" type="button" onClick={() => setKeptRun(null)}>Review cleanup options</button></> :
+            <><div><strong>Delete this run’s local changes?</strong>
+              <p>This deletes the private worktree and any local patch. It won’t touch your checkout, run history, or published pull requests.</p></div>
+              <div className="openspec-selection-actions">
+                <button className="button" type="button" disabled={!!runAction} onClick={() => setKeptRun(runId)}>Keep changes</button>
+                <button className="button stop-run-button" type="button" disabled={!!runAction} onClick={() => void controlRun("discard")}>
+                  {runAction === "discard" ? "Deleting…" : "Delete local changes"}
+                </button>
+              </div></>}
+        </section>}
         {featureWorkflow && launchGraph && !runId && editingFlow && <FlowEditor key={launchGraph.id}
           source={launchGraph} onPreview={(preview) => { setFlowPreview(preview); setSelected(null); }}
           onClose={() => { setEditingFlow(false); setFlowPreview(undefined); }}
@@ -218,7 +292,8 @@ export function App() {
             selectRun(null);
           }} />}
         {featureWorkflow && launchGraph && !runId && <div hidden={editingFlow}>
-          <FeatureIntake projects={featureProjects} runners={runners} roots={workspaceRoots}
+          <FeatureIntake projects={featureProjects} runners={runners} runner={featureRunner} onRunner={setFeatureRunner}
+            nodeModels={nodeModels} roots={workspaceRoots} initialDraft={recoveryDraft}
             flow={launchGraph} error={featureError} onProject={(project) => {
               setFeatureProjects((items) => [...items.filter(({ id }) => id !== project.id), project]);
             }} onRun={selectRun} />
@@ -242,10 +317,11 @@ export function App() {
                 </div>
               </div>
               <WorkflowCanvas key={`${graph.id}-${graph.version}`} graph={graph} states={state.states}
-                visitedEdges={state.visitedEdges} selected={selected} onSelect={setSelected} />
-              <div className="graph-footer"><span className="graph-hint">Select a node to inspect its execution.</span>
+                visitedEdges={state.visitedEdges} selected={selected} inspectionTarget={inspectionTarget} onSelect={pickNode} />
+              <div className="graph-footer"><span className="graph-hint" role="status">{activeSteps.length ? `Executing: ${activeSteps.join(", ")}` :
+                featureWorkflow && !runId && !editingFlow ? "Select a model-backed node to set its model and effort." : "Select a node to inspect its execution."}</span>
                 <label className="mobile-node-picker">Inspect node
-                  <select value={selected ?? ""} onChange={(event) => setSelected(event.target.value || null)}>
+                  <select value={selected ?? ""} onChange={(event) => pickNode(event.target.value || null)}>
                     <option value="">All nodes</option>
                     {Object.entries(graph.nodes).map(([id, node]) => <option key={id} value={id}>{node.label || id}</option>)}
                   </select>
@@ -254,7 +330,17 @@ export function App() {
               </div>
             </section>
             <RunInspector key={runId ?? "preview"} graph={graph} snapshot={current} selected={selected}
-              nodeState={selected ? state.states[selected] : undefined} onClear={() => setSelected(null)}
+              nodeState={selected ? state.states[selected] : undefined} inspectionTarget={inspectionTarget} onClear={() => pickNode(null)}
+              nodeControls={selected && usesRunner(graph.nodes[selected]) ? (runId ?
+                current && <p className="node-model-readout">{runNodeModel ? `${runNodeModel.model}${runNodeModel.effort ? ` · ${runNodeModel.effort}` : ""}` : "Runner default model"}</p> :
+                featureWorkflow && !editingFlow && <NodeModelConfig key={`${modelKey}:${selected}`} runner={featureRunner}
+                  available={runners.some(({ id, available }) => id === featureRunner && available)} choice={nodeModels[selected]}
+                  onChange={(choice) => setModelDrafts((drafts) => {
+                    const next = { ...drafts[modelKey] };
+                    if (choice) next[selected] = choice;
+                    else delete next[selected];
+                    return { ...drafts, [modelKey]: next };
+                  })} />) : undefined}
               onRefresh={() => setRefresh((value) => value + 1)} />
           </div>
         </> : <section className="page-empty"><Workflow size={30} /><h2>{loaded ? "No workflow available" : "Loading workflows…"}</h2></section>}

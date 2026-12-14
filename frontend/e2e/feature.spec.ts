@@ -1,5 +1,73 @@
 import { expect, test } from "@playwright/test";
 
+test("offers a slower retry or restores the saved requirements after a runner timeout", async ({ page }) => {
+  const graph = await (await page.request.get("/api/graphs/feature-bootstrap")).json();
+  const id = "8fef762a-8db0-4d06-8cba-4fcf0d5375af";
+  const project = { id: "workspace-invoices", name: "Invoices", draft_pr: false };
+  const now = new Date().toISOString();
+  await page.route("**/api/feature-projects", (route) => route.fulfill({ json: [project] }));
+  await page.route("**/api/feature-runners", (route) => route.fulfill({ json: { default: "pi", runners: [{ id: "pi", name: "Pi", available: true }] } }));
+  await page.route(`**/api/runs/${id}`, (route) => route.fulfill({ json: {
+    id, graph, graph_id: graph.id, graph_version: graph.version, mode: "feature", status: "failed", step_count: 3,
+    error: "Implement in worktree reached the runner’s time limit.", created_at: now, updated_at: now,
+    inputs: { _sdlc_feature: { project: project.id, runner: "pi", spec: { title: "CSV export", brief: "Export invoices", acceptance: ["Only selected rows"] } } },
+  } }));
+  await page.route(`**/api/runs/${id}/events`, (route) => route.fulfill({ json: [{ id: 1, node_id: "implement", step_id: "implement-1", kind: "node.failed", data: { code: "runner_timeout", error: "Runner timed out." }, created_at: now }] }));
+  await page.route(`**/api/runs/${id}/approvals`, (route) => route.fulfill({ json: [] }));
+  await page.route(`**/api/runs/${id}/artifacts`, (route) => route.fulfill({ json: [{
+    id: "planning-artifact", node_id: "plan", step_id: "plan-1", name: "Saved implementation plan",
+    kind: "feature-plan", data: { summary: "Evidence from planning" }, parent_ids: [], uri: null, created_at: now,
+  }] }));
+  await page.route("**/api/feature-runners/pi/models", (route) => route.fulfill({
+    json: [{ id: "test-provider/retry-model", label: "Retry model", efforts: ["low", "high"] }],
+  }));
+  await page.route(`**/api/runs/${id}/retry-feature`, (route) => {
+    expect(route.request().postDataJSON()).toMatchObject({ runner: "pi", timeout_seconds: 1200,
+      node_models: { implement: { model: "test-provider/retry-model", effort: "high" } } });
+    return route.fulfill({ status: 409, json: { detail: "The base commit changed." } });
+  });
+  await page.goto(`/?run=${id}`);
+  const panel = page.getByRole("region", { name: "Recover failed feature" });
+  await expect(panel.getByText("Pi reached its time limit.", { exact: false })).toBeVisible();
+  const canvas = page.getByTestId("workflow-graph");
+  const connections = canvas.locator(".react-flow__edge-path");
+  await expect(connections).toHaveCount(graph.edges.length);
+  await expect(connections.first()).toHaveCSS("stroke-width", "1.8px");
+  const haveArrowheads = () => connections.evaluateAll((paths) => paths.every((path) => {
+    const id = path.getAttribute("marker-end")?.match(/^url\(['"]?#([^'")]+)['"]?\)$/)?.[1];
+    return id ? document.getElementById(id)?.tagName.toLowerCase() === "marker" : false;
+  }));
+  await expect.poll(haveArrowheads).toBe(true);
+  const inspect = panel.getByRole("button", { name: "View failed step" });
+  await inspect.click();
+  await expect(connections).toHaveCount(graph.edges.length);
+  await expect.poll(haveArrowheads).toBe(true);
+  const inspector = page.getByRole("complementary", { name: "Execution inspector" });
+  const failed = page.getByTestId("graph-node-implement");
+  await expect(inspector).toBeFocused();
+  await expect(failed).toHaveCSS("outline-color", "rgb(180, 76, 62)");
+  await expect(inspector.getByText("Runner timed out.")).toBeVisible();
+  const artifactTab = inspector.getByRole("button", { name: "Artifacts" });
+  await expect(artifactTab).toHaveText("Artifacts1");
+  await artifactTab.click();
+  await inspector.getByRole("button", { name: "Saved implementation plan" }).click();
+  await expect(inspector.getByText("Evidence from planning", { exact: false })).toBeVisible();
+  await inspect.click();
+  await expect(inspector.getByRole("button", { name: "Trace", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(inspector.getByText("Runner timed out.")).toBeVisible();
+  await panel.getByRole("combobox", { name: "Time limit per runner call" }).selectOption("1200");
+  await panel.getByRole("button", { name: "Change model and effort" }).click();
+  await panel.getByRole("combobox", { name: "Model", exact: true }).selectOption("test-provider/retry-model");
+  await panel.getByRole("combobox", { name: "Reasoning effort" }).selectOption("high");
+  await panel.getByRole("button", { name: "Retry from start" }).click();
+  await expect(panel.getByRole("alert")).toHaveText("The base commit changed.");
+  await panel.getByRole("button", { name: "Edit requirements" }).click();
+  const intake = page.getByRole("region", { name: "OpenSpec change" });
+  await expect(intake.getByLabel("Feature brief")).toHaveValue("Export invoices");
+  await expect(intake.getByLabel(/Acceptance criteria/)).toHaveValue("Only selected rows");
+  await expect(intake.getByRole("combobox", { name: "Project", exact: true })).toHaveValue(project.id);
+});
+
 test("browses and registers a Git project folder", async ({ page }) => {
   await page.route("**/api/feature-projects", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/feature-workspaces/config", (route) => route.fulfill({ json: { roots: ["/projects"] } }));
@@ -73,7 +141,7 @@ test("saves an OpenSpec draft and explains why workspace browsing is disabled", 
   await expect(intake.getByRole("button", { name: "Import OpenSpec change" })).toBeVisible();
 });
 
-test("imports just the chosen OpenSpec requirement", async ({ page }) => {
+test("imports the chosen requirement and submits the clicked node’s model and effort", async ({ page }) => {
   await page.route("**/api/feature-projects", (route) => route.fulfill({
     json: [{ id: "invoices", name: "Invoices", draft_pr: false }],
   }));
@@ -82,6 +150,9 @@ test("imports just the chosen OpenSpec requirement", async ({ page }) => {
   }));
   await page.route("**/api/feature-projects/invoices/openspec", (route) => route.fulfill({
     json: { changes: ["export-invoices"] },
+  }));
+  await page.route("**/api/feature-runners/pi/models", (route) => route.fulfill({
+    json: [{ id: "test-provider/example", label: "Example", efforts: ["low", "high"] }],
   }));
   const digest = "a".repeat(64);
   const path = "specs/invoices/spec.md";
@@ -103,11 +174,16 @@ test("imports just the chosen OpenSpec requirement", async ({ page }) => {
   await expect(intake.getByText("Empty selection returns a header", { exact: false })).toBeVisible();
   await intake.getByRole("checkbox", { name: /CSV export/ }).check();
   await expect(intake.getByRole("checkbox", { name: /PDF export/ })).not.toBeChecked();
+  await page.getByTestId("graph-node-plan").click();
+  const modelPanel = page.getByRole("region", { name: "Node model settings" });
+  await modelPanel.getByRole("combobox", { name: "Model", exact: true }).selectOption("test-provider/example");
+  await modelPanel.getByRole("combobox", { name: "Reasoning effort", exact: true }).selectOption("high");
   const submitted = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/features");
   await start.click();
   expect((await submitted).postDataJSON()).toMatchObject({
     project: "invoices", runner: "pi", flow_id: "feature-bootstrap",
     openspec: { change: "export-invoices", digest, requirements: [1] },
+    node_models: { plan: { model: "test-provider/example", effort: "high" } },
   });
 });
 
