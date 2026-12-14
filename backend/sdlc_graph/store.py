@@ -188,6 +188,14 @@ Index(
 )
 
 
+STOPPING_STATUSES = frozenset({"stopping", "stopped"})
+ACTIVE_STATUSES = frozenset({"queued", "running", "needs_decision", "waiting_approval"})
+
+
+class RunConflict(Exception):
+    """The run is not in a state that allows the requested operation."""
+
+
 class ApprovalConflict(Exception):
     """The approval is already closed or the submitted decision differs from the stored one."""
 
@@ -427,6 +435,83 @@ class RunStore:
             )
             return dict(row) if row else None
 
+    def stop_requested(self, run_id: str) -> bool:
+        with self.engine.connect() as conn:
+            status = conn.execute(
+                select(runs.c.status).where(runs.c.id == run_id)
+            ).scalar_one()
+            return status in STOPPING_STATUSES
+
+    def stop_run(
+        self, run_id: str, notify: Callable[[Connection, str, str], None]
+    ) -> str:
+        with self._write() as conn:
+            status = conn.execute(
+                select(runs.c.status).where(runs.c.id == run_id).with_for_update()
+            ).scalar_one_or_none()
+            if status is None:
+                raise KeyError(run_id)
+            if status in STOPPING_STATUSES:
+                return status
+            if status not in ACTIVE_STATUSES:
+                raise RunConflict("Only an active run can be stopped.")
+            _touch(conn, run_id, status="stopping")
+            _event(conn, run_id, "run.stop_requested", "run.stop_requested")
+            pending = conn.execute(
+                update(approvals)
+                .where(approvals.c.run_id == run_id, approvals.c.status == "pending")
+                .values(
+                    status="cancelled",
+                    reason="Run stopped by the operator.",
+                    decided_at=DatabaseTimestamp(),
+                )
+                .returning(
+                    approvals.c.id,
+                    approvals.c.workflow_id,
+                    approvals.c.node_id,
+                    approvals.c.step_id,
+                )
+            ).all()
+            for approval in pending:
+                _event(
+                    conn,
+                    run_id,
+                    f"{approval.step_id}:approval.cancelled",
+                    "approval.cancelled",
+                    node_id=approval.node_id,
+                    step_id=approval.step_id,
+                    data={"approval_id": approval.id},
+                )
+                notify(conn, approval.workflow_id, approval.id)
+            return "stopping"
+
+    def discard_changes(self, run_id: str, cleanup: Callable[[str], None]) -> None:
+        with self._write() as conn:
+            row = conn.execute(
+                select(runs.c.status, runs.c.mode)
+                .where(runs.c.id == run_id)
+                .with_for_update()
+            ).one_or_none()
+            if row is None:
+                raise KeyError(run_id)
+            if row.status != "stopped":
+                raise RunConflict(
+                    "Wait for the run to stop before deleting its changes."
+                )
+            if (
+                conn.execute(
+                    select(events.c.id).where(
+                        events.c.run_id == run_id,
+                        events.c.event_key == "run.changes_discarded",
+                    )
+                ).scalar_one_or_none()
+                is not None
+            ):
+                return
+            cleanup(row.mode)
+            _touch(conn, run_id)
+            _event(conn, run_id, "run.changes_discarded", "run.changes_discarded")
+
     def list_runs(self, limit: int = 50) -> list[dict]:
         columns = _public_table_columns(runs, "graph")
         query = (
@@ -508,6 +593,8 @@ class RunStore:
     ) -> str | None:
         with self._write() as conn:
             run = _lock_run(conn, run_id)
+            if run.status in STOPPING_STATUSES:
+                return "Run stopped by the operator."
             key = f"{step_id}:started"
             already_recorded = conn.execute(
                 select(events.c.id).where(
@@ -593,9 +680,10 @@ class RunStore:
         workflow_id: str,
         artifact_ids: list[str],
         timeout_seconds: float,
-    ) -> None:
+    ) -> bool:
         with self._write() as conn:
-            _lock_run(conn, run_id)
+            if _lock_run(conn, run_id).status in STOPPING_STATUSES:
+                return False
             expires_at = _clock(conn) + timedelta(seconds=timeout_seconds)
             created = conn.execute(
                 _upsert(conn, approvals)
@@ -629,6 +717,7 @@ class RunStore:
                     step_id=step_id,
                     data={"approval_id": approval_id, "artifact_ids": artifact_ids},
                 )
+            return True
 
     def claim_approval(
         self,
@@ -639,6 +728,8 @@ class RunStore:
         frontier: list[str],
     ) -> bool:
         with self._write() as conn:
+            if _lock_run(conn, run_id).status in STOPPING_STATUSES:
+                return False
             approved_frontier = conn.execute(
                 select(approvals.c.artifact_ids).where(
                     approvals.c.id == approval_id,
@@ -724,7 +815,7 @@ class RunStore:
 
     def close_approval(self, run_id: str, approval_id: str) -> dict:
         with self._write() as conn:
-            _lock_run(conn, run_id)
+            run = _lock_run(conn, run_id)
             approval = (
                 conn.execute(select(approvals).where(approvals.c.id == approval_id))
                 .mappings()
@@ -754,7 +845,8 @@ class RunStore:
                 if pending
                 else "running"
             )
-            _touch(conn, run_id, status=next_status)
+            if run.status not in STOPPING_STATUSES:
+                _touch(conn, run_id, status=next_status)
             output = {
                 "approval_id": approval_id,
                 "approved": status == "approved",
@@ -775,8 +867,14 @@ class RunStore:
             )
             return output
 
-    def finish(self, run_id: str, status: str, result: dict, error: str | None) -> None:
+    def finish(self, run_id: str, status: str, result: dict, error: str | None) -> str:
         with self._write() as conn:
+            run = _lock_run(conn, run_id)
+            if run.status == "stopped":
+                return "stopped"
+            if run.status == "stopping":
+                status, error = "stopped", None
+                result = {**result, "status": status}
             _touch(conn, run_id, status=status, result=result, error=error)
             pending = conn.execute(
                 update(approvals)
@@ -805,6 +903,7 @@ class RunStore:
                 "run.finished",
                 data={"status": status, "error": error},
             )
+            return status
 
     def _list(self, query: Any) -> list[dict]:
         with self.engine.connect() as conn:

@@ -1,5 +1,6 @@
 """Exercises the durable scheduler against DBOS and a real database."""
 
+import hashlib
 import sys
 import threading
 import time
@@ -7,8 +8,9 @@ from collections import Counter
 from types import ModuleType
 
 import pytest
-from sdlc_graph import runtime
+from sdlc_graph import feature_io, runtime
 from sdlc_graph.graph import WorkflowGraph
+from sdlc_graph.harness import RunnerTimeout
 from sdlc_graph.models import ActionResult, ArtifactDraft
 
 pytestmark = pytest.mark.integration
@@ -58,7 +60,7 @@ def wait_approval(run_id):
 def wait_finished(run_id):
     def terminal_projection():
         run = runtime.get_store().get_run(run_id)
-        if run and run["status"] in {"failed", "rejected", "succeeded"}:
+        if run and run["status"] in {"failed", "rejected", "succeeded", "stopped"}:
             return run
         return None
 
@@ -103,6 +105,110 @@ def release_graph(timeout=30):
                 *edges(("approve", "failure"), ("release", "success")),
             ],
         }
+    )
+
+
+def test_runner_timeout_has_a_safe_recovery_code(factory):
+    def execute(*_, **__):
+        raise RunnerTimeout("private runner details must not be published")
+
+    factory.execute_action = execute
+    graph = WorkflowGraph.model_validate(
+        {
+            "id": "timeout-test",
+            "name": "Timeout test",
+            "entry": "implement",
+            "nodes": {
+                "implement": {
+                    "kind": "action",
+                    "handler": "implement",
+                    "label": "Implement feature",
+                },
+                "done": {"kind": "terminal"},
+            },
+            "edges": edges(("implement", "done")),
+        }
+    )
+    run_id = runtime.start_run(graph, mode="demo")
+    run = wait_finished(run_id)
+    assert run["status"] == "failed"
+    assert "runner’s time limit" in run["error"]
+    [failure] = [
+        event
+        for event in runtime.get_store().get_events(run_id)
+        if event["kind"] == "node.failed"
+    ]
+    assert failure["data"]["code"] == "runner_timeout"
+    assert "private runner details" not in str(failure)
+
+
+def test_stop_waits_for_parallel_action_cleanup_then_discards_only_that_run(
+    factory, tmp_path
+):
+    ready = threading.Barrier(3, timeout=12)
+    drained = set()
+    lock = threading.Lock()
+
+    def execute(handler, *, run_id, work_root, **_):
+        assert handler in {"first", "second"}
+        directory = (
+            work_root / "fixture-runs" / hashlib.sha256(run_id.encode()).hexdigest()
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+        change = directory / handler
+        change.write_text("private run change")
+        with change.open("rb") as stream:
+            ready.wait()
+            try:
+                feature_io._run_check(
+                    [sys.executable, "-c", "import time; time.sleep(12)"], stream, 15
+                )
+                pytest.fail("Stop should interrupt the active subprocess")
+            finally:
+                with lock:
+                    drained.add(handler)
+
+    factory.execute_action = execute
+    original = tmp_path / "untouched.txt"
+    original.write_text("untouched")
+    run_id = runtime.start_run(release_graph(), mode="demo")
+    ready.wait()
+    directory = (
+        tmp_path / "work" / "fixture-runs" / hashlib.sha256(run_id.encode()).hexdigest()
+    )
+    with pytest.raises(runtime.RunConflict):
+        runtime.discard_changes(run_id)
+    assert runtime.stop_run(run_id) == "stopping"
+    assert wait_finished(run_id)["status"] == "stopped"
+    assert drained == {"first", "second"}
+    assert {item.name for item in directory.iterdir()} == {"first", "second"}
+    assert runtime.stop_run(run_id) == "stopped"
+    runtime.discard_changes(run_id)
+    runtime.discard_changes(run_id)
+    assert not directory.exists()
+    assert original.read_text() == "untouched"
+    assert [event["kind"] for event in runtime.get_store().get_events(run_id)].count(
+        "run.changes_discarded"
+    ) == 1
+
+
+def test_stop_interrupts_pending_approval_without_releasing(factory):
+    def execute(handler, **_):
+        assert handler != "release"
+        return ActionResult(
+            output={}, artifacts=[ArtifactDraft(kind=handler, name=handler)]
+        )
+
+    factory.execute_action = execute
+    run_id = runtime.start_run(release_graph(), mode="demo")
+    pending = wait_approval(run_id)
+    assert runtime.stop_run(run_id) == "stopping"
+    with pytest.raises(runtime.ApprovalConflict):
+        runtime.approve_run(run_id, pending["id"], approved=True, actor="Reviewer")
+    assert wait_finished(run_id)["status"] == "stopped"
+    assert runtime.get_store().list_approvals(run_id)[0]["status"] == "cancelled"
+    assert not any(
+        item["kind"] == "release" for item in runtime.get_store().get_artifacts(run_id)
     )
 
 

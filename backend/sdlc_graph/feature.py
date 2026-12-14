@@ -36,6 +36,7 @@ from .feature_review import (
 from .harness import CodingRequest, HarnessError, WorktreeHarness
 from .models import ActionResult, ArtifactDraft
 from .openspec import design_documents, spec_documents
+from .runner_models import ModelChoice
 from .runners import DEFAULT_RUNNER, RunnerName, runner_for
 
 FEATURE_INPUT = "_sdlc_feature"
@@ -399,6 +400,16 @@ def prepare_resume(
         **request,
         "review_policy": REVIEW_POLICY,
         **(
+            {"node_models": snapshot["node_models"]}
+            if "node_models" in snapshot
+            else {}
+        ),
+        **(
+            {"runner_timeout_seconds": snapshot["runner_timeout_seconds"]}
+            if "runner_timeout_seconds" in snapshot
+            else {}
+        ),
+        **(
             {"openspec_source": snapshot["openspec_source"]}
             if "openspec_source" in snapshot
             else {}
@@ -468,8 +479,16 @@ class FeatureActions:
     @property
     def runner(self):
         # Earlier feature runs did not snapshot a runner and used Codex.
+        node_id = self.step_id.rsplit(":", 1)[-1]
+        override = self.request.get("node_models", {}).get(node_id)
         return runner_for(
-            self.request.get("runner", "codex"), self.repo, self.home / "worktrees"
+            self.request.get("runner", "codex"),
+            self.repo,
+            self.home / "worktrees",
+            choice=ModelChoice.model_validate(override)
+            if override is not None
+            else None,
+            timeout_seconds=self.request.get("runner_timeout_seconds"),
         )
 
     def _operation(self) -> str:

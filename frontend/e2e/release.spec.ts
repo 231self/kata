@@ -53,6 +53,43 @@ async function results<T>(page: Page, run: string, collection: string): Promise<
   return response.json() as Promise<T>;
 }
 
+test("visually highlights the executing action in the graph", async ({ page }) => {
+  const response = await page.request.get("/api/graphs/sdlc-demo");
+  const graph = await response.json();
+  const run = "8fef762a-8db0-4d06-8cba-4fcf0d5375af";
+  const now = new Date().toISOString();
+  await page.route(`**/api/runs/${run}`, (route) => route.fulfill({
+    json: { id: run, graph, graph_id: graph.id, graph_version: graph.version, mode: "demo", status: "running", step_count: 1, created_at: now, updated_at: now, error: null },
+  }));
+  await page.route(`**/api/runs/${run}/events`, (route) => route.fulfill({
+    json: [{ id: 1, kind: "node.started", node_id: "plan", step_id: "plan-1", data: {}, created_at: now }],
+  }));
+  await page.route(`**/api/runs/${run}/{artifacts,approvals}`, (route) => route.fulfill({ json: [] }));
+  await page.goto(`/?run=${run}`);
+  const active = page.getByTestId("graph-node-plan");
+  await expect(active).toHaveClass(/is-running/);
+  await expect(active).toHaveCSS("outline-width", "3px");
+  await expect(page.getByText(`Executing: ${graph.nodes.plan.label}`, { exact: true })).toBeVisible();
+});
+
+test("stops an active run and separately confirms local cleanup", async ({ page }) => {
+  const run = await startDemo(page);
+  await gate(page);
+  await page.getByRole("button", { name: "Stop run" }).click();
+  await expect(page.getByTestId("run-status")).toHaveText("Stopped");
+  const cleanup = page.getByRole("region", { name: "Stopped run changes" });
+  await cleanup.getByRole("button", { name: "Keep changes" }).click();
+  await expect(cleanup.getByText("This run’s local changes were kept.")).toBeVisible();
+  let trace = await results<RuntimeEvent[]>(page, run, "events");
+  expect(trace.some(({ kind }) => kind === "run.changes_discarded")).toBe(false);
+  await cleanup.getByRole("button", { name: "Review cleanup options" }).click();
+  await cleanup.getByRole("button", { name: "Delete local changes" }).click();
+  await expect(cleanup.getByText("Run history was kept.", { exact: false })).toBeVisible();
+  trace = await results<RuntimeEvent[]>(page, run, "events");
+  expect(trace.some(({ kind }) => kind === "run.changes_discarded")).toBe(true);
+  expect(trace.some(({ kind }) => kind === "approval.cancelled")).toBe(true);
+});
+
 test("corrects three findings, binds both approvals to candidates and converges", async ({ page }) => {
   const run = await startDemo(page);
   const first = await gate(page);

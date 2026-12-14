@@ -32,6 +32,9 @@ code, time { font-family: var(--font-mono); }
 .header-inner { height: 100%; justify-content: space-between; }
 .brand { gap: 11px; font-size: 17px; letter-spacing: -.035em; font-weight: 650; }
 .brand strong { font-weight: 860; }
+.brand-text { display: grid; gap: 2px; white-space: nowrap; }
+.brand-text strong { line-height: 1.08; }
+.brand-text small { color: #c6e7d3; font-size: 10px; letter-spacing: .01em; line-height: 1.2; }
 .brand-mark {
   display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px;
   background: #daf0e2; color: #234939;
@@ -66,6 +69,23 @@ main { padding-bottom: 30px; }
 .status-succeeded { color: #216548; background: #e5f5e9; border-color: #bedaca; }
 .status-needs_decision, .status-waiting_approval { color: #775019; background: #fff4da; border-color: #f0dcae; }
 .status-failed, .status-rejected { color: #9a423b; background: #fff0ec; border-color: #ecc9c1; }
+.status-stopping, .status-stopped { color: #5b625e; background: #f1f2ef; border-color: #d5dcd4; }
+.stop-run-button { color: #96382d; border-color: #edcac2; }
+.stop-run-button:hover:not(:disabled) { background: #fff2ef; }
+.stop-run-panel { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  margin-bottom: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--white); padding: 12px; font-size: 13px; }
+.stop-run-panel p { color: var(--muted); line-height: 1.5; }
+.feature-recovery { display: grid; gap: 10px; padding: 14px; margin-bottom: 14px;
+  border: 1px solid #edcac2; border-radius: 8px; background: var(--white); }
+.feature-recovery h2 { margin: 0 0 3px; font-size: 15px; }
+.feature-recovery details { margin-top: 5px; }
+.feature-recovery summary { cursor: pointer; }
+.feature-recovery form { display: flex; flex-wrap: wrap; align-items: end; gap: 7px 12px; }
+.feature-recovery form label { display: grid; gap: 4px; font-size: 12px; font-weight: 700; }
+.feature-recovery form > p, .retry-model-panel { flex: 1 0 100%; }
+.retry-model-panel { display: grid; justify-items: start; gap: 6px; }
+.retry-model-panel .node-model-config { border: 1px solid var(--border); border-radius: 6px; width: min(100%, 420px); }
+.artifacts-scope { margin: 8px 12px; }
 
 .run-controls { display: flex; align-items: flex-end; gap: 9px; flex: none; flex-wrap: wrap; }
 .run-controls label { display: grid; gap: 4px; }
@@ -142,8 +162,14 @@ select {
 .workflow-card.is-finding, .workflow-card.is-waiting { border-color: #daa956; background: #fff9ec; }
 .is-finding .node-light, .is-waiting .node-light { background: #bc862d; }
 .workflow-card.is-running { border-color: #3a8d74; background: #eff9f2; }
+.workflow-card--action.is-running { outline: 3px solid #168269; outline-offset: 2px; background: #dcf7e8; }
+.workflow-card--action.is-running .card-copy small { color: #175d48; font-weight: 820; }
+.workflow-card.is-stopped { border-color: #a9b4ad; background: #f1f2ef; }
 .is-running .node-light { background: #278768; box-shadow: 0 0 0 2px #72b39b4d; }
 .workflow-card.is-failed { border-color: #d89990; background: #fff7f5; }
+.graph-stage .react-flow__node.selected .workflow-card.is-failed {
+  outline: 3px solid #b44c3e; outline-offset: 2px; border-color: #b44c3e; box-shadow: none;
+}
 .is-failed .node-light { background: #bd574a; }
 .phase, .learning-path { position: absolute; pointer-events: none; white-space: nowrap; }
 .phase {
@@ -295,8 +321,14 @@ select {
 .feature-intake { background: var(--white); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
 .feature-intake h2 { font-size: 16px; margin: 0; }
 .feature-intake h3 { font-size: 13px; margin: 0; }
-.feature-intake .feature-note { color: var(--muted); font-size: .75rem; line-height: 1.55; overflow-wrap: anywhere; }
-.feature-intake .feature-note[role="alert"] { color: #96382d; }
+.feature-note { color: var(--muted); font-size: .75rem; line-height: 1.55; overflow-wrap: anywhere; }
+.feature-note[role="alert"] { color: #96382d; }
+.node-model-config { display: grid; gap: 7px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+.node-model-config > p:first-child { font-size: 13px; font-weight: 750; }
+.node-model-config label { display: grid; gap: 3px; font-size: 12px; font-weight: 700; }
+.node-model-config select { max-width: 100%; width: 100%; }
+.node-model-config .button { justify-self: start; }
+.node-model-readout { padding: 8px 14px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .feature-intake > .feature-note, .openspec-import > .feature-note { margin-block: 8px; }
 .feature-heading, .feature-intake-actions, .flow-actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
 .feature-intake label { display: grid; align-content: start; gap: 5px; font-weight: 700; font-size: 12px; }

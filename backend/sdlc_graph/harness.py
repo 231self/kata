@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -18,6 +19,8 @@ from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .run_stop import StopRequested, check_stop, communicate
+
 _LOG = logging.getLogger(__name__)
 _GIT_IDENTITY = "SDLC Graph Lab"
 _GIT_EMAIL = "worktrees@example.invalid"
@@ -27,6 +30,10 @@ _CODEX_AUTH = ("OPENAI_API_KEY", "CODEX_API_KEY")
 
 class HarnessError(RuntimeError):
     """A candidate could not be created or recovered."""
+
+
+class RunnerTimeout(HarnessError):
+    """The runner exhausted its configured time budget."""
 
 
 class OperationConflictError(HarnessError):
@@ -140,8 +147,9 @@ class WorktreeHarness:
                 return self._result(request, saved.strip().decode("ascii"), fingerprint)
 
             base = self._resolve(request.base_ref or "HEAD")
-            with self._checkout(base, key) as checkout:
+            with self._checkout(base, key, keep_on_stop=True) as checkout:
                 edit(checkout)
+                check_stop()
                 head = self._git(checkout, "rev-parse", "HEAD").strip().decode("ascii")
                 if head != base:
                     raise HarnessError("The coding harness moved the worktree HEAD")
@@ -230,29 +238,39 @@ class WorktreeHarness:
             yield
 
     @contextmanager
-    def _checkout(self, base: str, key: str) -> Iterator[Path]:
+    def _checkout(
+        self, base: str, key: str, *, keep_on_stop: bool = False
+    ) -> Iterator[Path]:
         self.workspace_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(
-            prefix=f"coding-{key[:12]}-", dir=self.workspace_dir
-        ) as temp:
-            checkout = Path(temp) / "checkout"
+        directory = Path(
+            tempfile.mkdtemp(prefix=f"coding-{key[:12]}-", dir=self.workspace_dir)
+        )
+        checkout = directory / "checkout"
+        registered = retained = False
+        try:
             self._git(
                 self.repo_dir, "worktree", "add", "--detach", "--", str(checkout), base
             )
-            try:
-                yield checkout
-            finally:
-                try:
-                    self._git(
-                        self.repo_dir,
-                        "worktree",
-                        "remove",
-                        "--force",
-                        "--",
-                        str(checkout),
-                    )
-                except HarnessError:
-                    _LOG.warning("Could not unregister a disposable Git worktree")
+            registered = True
+            yield checkout
+        except StopRequested:
+            retained = registered and keep_on_stop
+            raise
+        finally:
+            if not retained:
+                if registered:
+                    try:
+                        self._git(
+                            self.repo_dir,
+                            "worktree",
+                            "remove",
+                            "--force",
+                            "--",
+                            str(checkout),
+                        )
+                    except HarnessError:
+                        _LOG.warning("Could not unregister a disposable Git worktree")
+                shutil.rmtree(directory, ignore_errors=True)
 
     @staticmethod
     def _git(
@@ -330,6 +348,8 @@ class CodexHarness:
         enabled: bool = False,
         executable: str = "codex",
         timeout_seconds: float = 600,
+        model: str | None = None,
+        effort: str | None = None,
     ) -> None:
         if not isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("Codex timeout must be positive")
@@ -337,6 +357,8 @@ class CodexHarness:
         self.enabled = enabled
         self.executable = executable
         self.timeout_seconds = timeout_seconds
+        self.model = model
+        self.effort = effort
 
     def run(self, request: CodingRequest) -> CodingResult:
         if not self.enabled:
@@ -427,6 +449,12 @@ class CodexHarness:
             "sandbox_workspace_write.network_access=false",
             "-c",
             "shell_environment_policy.ignore_default_excludes=false",
+            *(("--model", self.model) if self.model else ()),
+            *(
+                ("-c", f"model_reasoning_effort={json.dumps(self.effort)}")
+                if self.effort
+                else ()
+            ),
             *options,
             "-",
         ]
@@ -447,7 +475,7 @@ class CodexHarness:
                 encoding="utf-8",
             ) as job:
                 try:
-                    job.communicate(prompt, timeout=self.timeout_seconds)
+                    communicate(job, prompt, self.timeout_seconds)
                 except BaseException:
                     with suppress(ProcessLookupError):
                         os.killpg(job.pid, signal.SIGKILL)
@@ -456,6 +484,6 @@ class CodexHarness:
                 if job.returncode:
                     raise HarnessError(f"Codex exited with status {job.returncode}")
         except subprocess.TimeoutExpired as exc:
-            raise HarnessError("Codex exceeded its time budget") from exc
+            raise RunnerTimeout("Codex exceeded its time budget") from exc
         except (OSError, ValueError) as exc:
             raise HarnessError("Could not start the Codex CLI") from exc

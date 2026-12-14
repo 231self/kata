@@ -63,10 +63,18 @@ from .openspec_import import (
     read_change,
 )
 from .planner import PLANNER_INPUT, OmlxSettings, PlannerConfigurationError, PlannerName
+from .runner_models import (
+    MODEL_HANDLERS,
+    ModelChoice,
+    ModelDiscoveryError,
+    ModelOption,
+    model_catalog,
+)
 from .runners import DEFAULT_RUNNER, RunnerName, available, catalog, runner_for
 from .telemetry import configure_tracing, tracer
 
 _SPEC_DRAFT_SLOTS = BoundedSemaphore(2)
+_MODEL_CATALOG_SLOTS = BoundedSemaphore(3)
 
 
 class Payload(BaseModel):
@@ -116,12 +124,24 @@ class FeatureRequest(Payload):
     runner: RunnerName = DEFAULT_RUNNER
     flow_id: Identifier = FEATURE_GRAPH
     flow_version: int | None = Field(default=None, ge=1)
+    node_models: dict[Identifier, ModelChoice] = Field(
+        default_factory=dict, max_length=32
+    )
 
     @model_validator(mode="after")
     def one_source(self):
         if (self.spec is None) == (self.openspec is None):
             raise ValueError("Supply either a feature spec or an OpenSpec selection")
         return self
+
+
+class FeatureRetryRequest(Payload):
+    request_id: UUID
+    runner: RunnerName
+    timeout_seconds: int | None = Field(default=None, ge=60, le=3600)
+    node_models: dict[Identifier, ModelChoice | None] = Field(
+        default_factory=dict, max_length=32
+    )
 
 
 class FeatureResumeRequest(Payload):
@@ -174,7 +194,7 @@ async def lifespan(_app: FastAPI):
         tracing.shutdown()
 
 
-app = FastAPI(title="SDLC Graph Lab", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Kata 型 - Agentic SDLC Loop", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     TrustedHostMiddleware,
     allowed_hosts=[
@@ -335,6 +355,42 @@ def _require_runner(name: RunnerName) -> None:
         )
 
 
+@app.get("/api/feature-runners/{runner}/models")
+def feature_runner_models(runner: RunnerName) -> list[ModelOption]:
+    _require_runner(runner)
+    if not _MODEL_CATALOG_SLOTS.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429, detail="Model discovery is busy. Try again shortly."
+        )
+    try:
+        return model_catalog(runner)
+    except ModelDiscoveryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    finally:
+        _MODEL_CATALOG_SLOTS.release()
+
+
+def _verify_node_models(workflow: WorkflowGraph, payload: FeatureRequest) -> None:
+    if not payload.node_models:
+        return
+    for node_id in payload.node_models:
+        node = workflow.nodes.get(node_id)
+        if node is None or node.handler not in MODEL_HANDLERS:
+            raise HTTPException(
+                status_code=422, detail=f"Node {node_id} does not use a feature model."
+            )
+    catalog_by_id = {item.id: item for item in feature_runner_models(payload.runner)}
+    for node_id, choice in payload.node_models.items():
+        option = catalog_by_id.get(choice.model)
+        if option is None or (
+            choice.effort is not None and choice.effort not in option.efforts
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=f"The selected model or effort is unavailable for node {node_id}.",
+            )
+
+
 @app.post("/api/feature-spec/draft", response_model=SpecDraft)
 def draft_feature_spec(payload: SpecDraftRequest) -> SpecDraft:
     _require_runner(payload.runner)
@@ -480,6 +536,7 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
             detail="Use the revised Feature delivery flow for new runs.",
         )
     _require_runner(payload.runner)
+    _verify_node_models(workflow, payload)
     spec = payload.spec
     source = payload.openspec
     if source is not None:
@@ -500,6 +557,11 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
             **intake(payload.project, spec, payload.runner),
             "review_policy": REVIEW_POLICY,
         }
+        if payload.node_models:
+            request["node_models"] = {
+                node: choice.model_dump()
+                for node, choice in payload.node_models.items()
+            }
         if source is not None:
             request["openspec_source"] = source.model_dump(exclude={"markdown"})
             if source.markdown is not None:
@@ -527,6 +589,81 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
         span.set_attribute("workflow.run.id", run_id)
         span.set_attribute("session.id", run_id)
     return {"id": run_id}
+
+
+@app.post("/api/runs/{run_id}/retry-feature", status_code=202)
+def retry_feature(run_id: UUID, payload: FeatureRetryRequest) -> dict[str, str]:
+    source = require_run(run_id)
+    previous = source["inputs"].get(FEATURE_INPUT)
+    if (
+        source["mode"] != "feature"
+        or source["status"] != "failed"
+        or not previous
+        or "resume" in previous
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Only a failed feature run with its original input can be retried from the start.",
+        )
+    workflow = WorkflowGraph.model_validate(source["graph"])
+    if "review_route" not in workflow.nodes:
+        raise HTTPException(
+            status_code=409,
+            detail="Edit the requirements and start with the current Feature delivery flow.",
+        )
+    retry_id = str(uuid5(NAMESPACE_URL, f"sdlc/{run_id}/retry/{payload.request_id}"))
+    if runtime.get_store().get_run(retry_id) is not None:
+        return {"id": retry_id}
+    _require_runner(payload.runner)
+    spec = FeatureSpec.model_validate(previous["spec"])
+    try:
+        request = intake(previous["project"], spec, payload.runner)
+    except (KeyError, HarnessError, FeatureConfigurationError):
+        raise HTTPException(
+            status_code=409,
+            detail="The original workspace or its base branch is unavailable. Edit the requirements to choose a workspace.",
+        ) from None
+    if any(
+        previous.get(key) != request[key] for key in ("base_sha", "project_fingerprint")
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The base commit or workspace policy changed. Edit the requirements to start from the current baseline.",
+        )
+    choices = (
+        dict(previous.get("node_models", {}))
+        if payload.runner == previous.get("runner", "codex")
+        else {}
+    )
+    for node_id, choice in payload.node_models.items():
+        node = workflow.nodes.get(node_id)
+        if node is None or node.handler not in MODEL_HANDLERS:
+            raise HTTPException(
+                status_code=422, detail=f"Node {node_id} does not use a feature model."
+            )
+        if choice is None:
+            choices.pop(node_id, None)
+        else:
+            choices[node_id] = choice.model_dump()
+    if choices:
+        options = FeatureRequest(
+            project=previous["project"],
+            spec=spec,
+            runner=payload.runner,
+            node_models=choices,
+        )
+        _verify_node_models(workflow, options)
+        request["node_models"] = choices
+    if "openspec_source" in previous:
+        request["openspec_source"] = previous["openspec_source"]
+    if payload.timeout_seconds is not None:
+        request["runner_timeout_seconds"] = payload.timeout_seconds
+    request.update(retry_of=str(run_id), review_policy=REVIEW_POLICY)
+    return {
+        "id": runtime.start_run(
+            workflow, mode="feature", inputs={FEATURE_INPUT: request}, run_id=retry_id
+        )
+    }
 
 
 @app.post("/api/runs/{run_id}/resume-integration", status_code=202)
@@ -647,6 +784,32 @@ def feature_patch(run_id: UUID) -> Response:
             "Content-Disposition": f'attachment; filename="feature-{run_id}.patch"',
         },
     )
+
+
+@app.post("/api/runs/{run_id}/stop", status_code=202)
+def stop_run(run_id: UUID) -> dict[str, str]:
+    try:
+        return {"status": runtime.stop_run(str(run_id))}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Unknown run") from None
+    except runtime.RunConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.post("/api/runs/{run_id}/discard-changes")
+def discard_run_changes(run_id: UUID) -> dict[str, str]:
+    try:
+        runtime.discard_changes(str(run_id))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Unknown run") from None
+    except runtime.RunConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except OSError:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not remove the run's local changes. Try again.",
+        ) from None
+    return {"status": "discarded"}
 
 
 @app.get("/api/runs/{run_id}")

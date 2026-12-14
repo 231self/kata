@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .harness import WorktreeHarness
+from .run_stop import StopRequested, check_stop, poll_timeout, wait
 
 
 class FeatureInfrastructureError(RuntimeError):
@@ -43,6 +44,7 @@ def resolve_check_image(image: str) -> str:
 def isolated_check(
     archive: BinaryIO, *, image: str, argv: list[str], timeout: int, operation: str
 ) -> tuple[int, str]:
+    check_stop()
     name = "sdlc-feature-" + hashlib.sha256(operation.encode()).hexdigest()[:24]
     # Only this per-attempt container can exist after an interrupted worker.
     docker = [
@@ -102,6 +104,9 @@ def isolated_check(
     archive.seek(0)
     try:
         exit_code, tail = _run_check(docker, archive, timeout)
+    except StopRequested:
+        cleanup()
+        raise
     except subprocess.TimeoutExpired:
         cleanup()
         return 124, "The check exceeded its configured time budget."
@@ -130,14 +135,17 @@ def _run_check(
             with selectors.DefaultSelector() as selector:
                 selector.register(child.stdout, selectors.EVENT_READ)
                 while True:
+                    check_stop()
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
+                    if remaining <= 0:
                         raise subprocess.TimeoutExpired(command, timeout)
+                    if not selector.select(poll_timeout(remaining)):
+                        continue
                     chunk = os.read(child.stdout.fileno(), 8192)
                     if not chunk:
                         break
                     tail = (tail + chunk)[-6000:]
-            exit_code = child.wait(timeout=max(0.0, deadline - time.monotonic()))
+            exit_code = wait(child, max(0.0, deadline - time.monotonic()))
         except BaseException:
             with suppress(ProcessLookupError):
                 child.kill()
@@ -146,6 +154,7 @@ def _run_check(
 
 
 def _gh(repo_dir: Path, *args: str) -> bytes:
+    check_stop()
     env = {
         key: value
         for key, value in os.environ.items()
@@ -258,6 +267,7 @@ def publish_draft(
             "The GitHub feature branch points at a different candidate"
         )
     if not current:
+        check_stop()
         git(
             repo_dir,
             *credentials,

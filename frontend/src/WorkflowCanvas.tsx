@@ -43,6 +43,13 @@ const actionIcons: Record<string, typeof Circle> = {
 };
 
 const sides = [Position.Left, Position.Right, Position.Top, Position.Bottom];
+// Cards have fixed dimensions. Seed handles so edges can render even before
+// React Flow observes the DOM, including when a run snapshot replaces a preview.
+const cardHandles: NonNullable<CardNode["handles"]> = sides.flatMap((position) => {
+  const x = position === Position.Left ? -.5 : position === Position.Right ? nodeWidth - .5 : (nodeWidth - 1) / 2;
+  const y = position === Position.Top ? -.5 : position === Position.Bottom ? nodeHeight - .5 : (nodeHeight - 1) / 2;
+  return (["source", "target"] as const).map((type) => ({ id: `${type}-${position}`, type, position, x, y, width: 1, height: 1 }));
+});
 
 const WorkflowCard = memo(function WorkflowCard({ id, data }: NodeProps<CardNode>) {
   const { spec, label, execution } = data;
@@ -83,14 +90,31 @@ const fitViewOptions = { padding: 0.16, minZoom: 0.12, maxZoom: 1.12 };
 // Include the external learning loop and phase labels, which extend beyond the nodes.
 const demoBounds = { x: 2, y: -9, width: 910, height: 582 };
 
-function CanvasTools({ demo }: { demo: boolean }) {
-  const { zoomIn, zoomOut, fitView, fitBounds } = useReactFlow();
+function CanvasTools({ demo, inspectionTarget, focusX, focusY }: {
+  demo: boolean;
+  inspectionTarget?: { node: string } | null;
+  focusX?: number;
+  focusY?: number;
+}) {
+  const { zoomIn, zoomOut, fitView, fitBounds, getViewport, setCenter } = useReactFlow();
   const width = useViewportStore((store) => store.width);
   const height = useViewportStore((store) => store.height);
 
   useEffect(() => {
     if (demo && width && height) void fitBounds(demoBounds, { padding: 0.04 });
   }, [demo, width, height, fitBounds]);
+
+  useEffect(() => {
+    if (!inspectionTarget || focusX === undefined || focusY === undefined || !width || !height) return;
+    const { x, y, zoom } = getViewport();
+    const left = x + focusX * zoom;
+    const top = y + focusY * zoom;
+    const margin = 8;
+    // Don't move a visible step or zoom away from its connecting routes.
+    if (left < margin || top < margin || left + nodeWidth * zoom > width - margin || top + nodeHeight * zoom > height - margin) {
+      void setCenter(focusX + nodeWidth / 2, focusY + nodeHeight / 2, { zoom });
+    }
+  }, [inspectionTarget, focusX, focusY, width, height, getViewport, setCenter]);
 
   function fitGraph() {
     if (demo) return fitBounds(demoBounds, { padding: 0.04, duration: 210 });
@@ -121,19 +145,21 @@ interface Props {
   states: Record<string, NodeState>;
   visitedEdges: Set<string>;
   selected: string | null;
+  inspectionTarget?: { node: string } | null;
   onSelect: (node: string | null) => void;
 }
 
-export function WorkflowCanvas({ graph, states, visitedEdges, selected, onSelect }: Props) {
+export function WorkflowCanvas({ graph, states, visitedEdges, selected, inspectionTarget, onSelect }: Props) {
   const demo = isDemoLayout(graph);
   const layout = useMemo(() => positions(graph), [graph]);
+  const focus = inspectionTarget ? layout[inspectionTarget.node] : undefined;
 
   const nodes: CardNode[] = Object.entries(graph.nodes).map(([id, spec]) => {
     const execution = states[id];
     const label = spec.label || id.replaceAll("_", " ");
     return {
       id, data: { spec, label, execution }, position: layout[id], type: "workflowCard",
-      width: nodeWidth, height: nodeHeight, selected: id === selected,
+      width: nodeWidth, height: nodeHeight, handles: cardHandles, selected: id === selected,
       ariaLabel: `${label}: ${statusLabels[execution.status]}`,
     };
   });
@@ -144,16 +170,16 @@ export function WorkflowCanvas({ graph, states, visitedEdges, selected, onSelect
     const role = edgeRole(edge.source, edge.target);
     const route = routeFor(key, layout[edge.source], layout[edge.target], demo, isFeatureFlow(graph));
     const alternate = Boolean(edge.condition) || role !== "forward" || edge.label === "Declined or expired";
-    const stroke = role === "learning" ? (traversed ? "#6978cb" : "#a0a9d3") :
-      role === "correction" ? (traversed ? "#b97a2a" : "#cbad7c") : traversed ? "#337c68" : "#96a6a1";
+    const stroke = role === "learning" ? (traversed ? "#4953a4" : "#626bb0") :
+      role === "correction" ? (traversed ? "#755019" : "#8a6226") : traversed ? "#246451" : "#667972";
 
     return {
       id: `${key}:${index}`, source: edge.source, target: edge.target, type: "workflowEdge",
       sourceHandle: "source-" + route.from, targetHandle: "target-" + route.to,
       data: { via: route.via }, selectable: false,
       ariaLabel: edge.label || `${graph.nodes[edge.source].label} to ${graph.nodes[edge.target].label}`,
-      markerEnd: { type: MarkerType.ArrowClosed, color: stroke, height: 12, width: 12 },
-      style: { stroke, strokeWidth: traversed ? 1.65 : 1.25, strokeDasharray: alternate ? "4 4" : undefined },
+      markerEnd: { type: MarkerType.ArrowClosed, color: stroke, height: 13, width: 13 },
+      style: { stroke, strokeWidth: traversed ? 2.2 : 1.8, strokeDasharray: alternate ? "5 3" : undefined },
     };
   });
 
@@ -169,7 +195,7 @@ export function WorkflowCanvas({ graph, states, visitedEdges, selected, onSelect
       >
         <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#dce4df" />
         {demo && <PhaseLabels />}
-        <CanvasTools demo={demo} />
+        <CanvasTools demo={demo} inspectionTarget={inspectionTarget} focusX={focus?.x} focusY={focus?.y} />
       </ReactFlow>
     </div>
   );

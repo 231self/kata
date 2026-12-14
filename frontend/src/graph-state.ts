@@ -1,6 +1,6 @@
 import { eventRoute, type RuntimeEvent, type WorkflowGraph } from "./api";
 
-export type NodeStatus = "pending" | "running" | "complete" | "finding" | "waiting" | "failed";
+export type NodeStatus = "pending" | "running" | "complete" | "finding" | "waiting" | "failed" | "stopped";
 
 export interface NodeState {
   status: NodeStatus;
@@ -14,6 +14,7 @@ export const statusLabels: Record<NodeStatus, string> = {
   finding: "Changes requested",
   waiting: "Awaiting approval",
   failed: "Failed",
+  stopped: "Stopped",
 };
 
 export type EdgeRole = "correction" | "learning" | "forward";
@@ -45,6 +46,11 @@ export function summarizeGraph(graph: WorkflowGraph, events: RuntimeEvent[]) {
         if (edgeRole(from, to) === "learning" || correctionNodes.has(to)) feedback++;
       }
     }
+    if (event.kind === "run.finished" && event.data.status === "stopped") {
+      for (const item of Object.values(states)) {
+        if (item.status === "running" || item.status === "waiting") item.status = "stopped";
+      }
+    }
     if (!node || !state) continue;
     if (event.kind === "node.started") {
       const key = event.step_id ?? String(event.id);
@@ -65,6 +71,7 @@ export function summarizeGraph(graph: WorkflowGraph, events: RuntimeEvent[]) {
     }
     if (event.kind === "approval.requested") state.status = "waiting";
     if (event.kind === "approval.approved") state.status = "complete";
+    if (event.kind === "approval.cancelled") state.status = "stopped";
   }
 
   return { states, visitedEdges, feedback, completed: completed.size };

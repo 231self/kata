@@ -21,8 +21,11 @@ from .harness import (
     CodingRequest,
     CodingResult,
     HarnessError,
+    RunnerTimeout,
     WorktreeHarness,
 )
+from .run_stop import wait
+from .runner_models import ModelChoice
 
 RunnerName = Literal["pi", "opencode", "codex"]
 NativeRunner = Literal["pi", "opencode"]
@@ -69,10 +72,19 @@ def catalog() -> list[dict]:
 
 
 def runner_for(
-    name: RunnerName, repo: Path, workspaces: Path
+    name: RunnerName,
+    repo: Path,
+    workspaces: Path,
+    *,
+    choice: ModelChoice | None = None,
+    timeout_seconds: int | None = None,
 ) -> CodexHarness | NativeHarness:
     try:
-        timeout = float(os.getenv(f"SDLC_{name.upper()}_TIMEOUT_SECONDS", "600"))
+        timeout = float(
+            timeout_seconds
+            if timeout_seconds is not None
+            else os.getenv(f"SDLC_{name.upper()}_TIMEOUT_SECONDS", "600")
+        )
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError
     except ValueError:
@@ -84,17 +96,26 @@ def runner_for(
             enabled=os.getenv("SDLC_ENABLE_CODEX") == "1",
             executable=executable(name),
             timeout_seconds=timeout,
+            model=choice.model if choice else os.getenv("SDLC_CODEX_MODEL"),
+            effort=choice.effort if choice else None,
         )
-    return NativeHarness(name, repo, workspaces, timeout)
+    return NativeHarness(name, repo, workspaces, timeout, choice=choice)
 
 
 class NativeHarness:
     def __init__(
-        self, name: NativeRunner, repo: Path, workspaces: Path, timeout: float
+        self,
+        name: NativeRunner,
+        repo: Path,
+        workspaces: Path,
+        timeout: float,
+        *,
+        choice: ModelChoice | None = None,
     ):
         self.name = name
         self.worktrees = WorktreeHarness(repo, workspaces)
         self.timeout = timeout
+        self.choice = choice
 
     def run(self, request: CodingRequest) -> CodingResult:
         return self.worktrees._create(
@@ -144,7 +165,8 @@ class NativeHarness:
 
     def _execute(self, cwd: Path, prompt: str, access: Access) -> str:
         env = {key: os.environ[key] for key in _BASE_ENV if key in os.environ}
-        model = os.getenv(f"SDLC_{self.name.upper()}_MODEL")
+        choice = self.choice
+        model = choice.model if choice else os.getenv(f"SDLC_{self.name.upper()}_MODEL")
         with tempfile.TemporaryDirectory(prefix="sdlc-runner-") as temp:
             config = Path(temp)
             if self.name == "pi":
@@ -153,6 +175,11 @@ class NativeHarness:
                 if access != "none":
                     self._check_worktree_links(cwd)
                 command = self._opencode(access, config, env)
+            if choice and choice.effort:
+                if self.name == "pi":
+                    command.extend(("--thinking", choice.effort))
+                else:
+                    model = f"{choice.model}#{choice.effort}"
             if model:
                 command.extend(("--model", model))
             command.extend(("--", prompt))
@@ -172,7 +199,7 @@ class NativeHarness:
                     ) as job,
                 ):
                     try:
-                        exit_code = job.wait(timeout=self.timeout)
+                        exit_code = wait(job, self.timeout)
                     except BaseException:
                         with suppress(ProcessLookupError):
                             os.killpg(job.pid, signal.SIGKILL)
@@ -182,7 +209,7 @@ class NativeHarness:
                     raise HarnessError(error)
                 return self._reply(output, error)
             except subprocess.TimeoutExpired:
-                raise HarnessError(
+                raise RunnerTimeout(
                     f"{_LABELS[self.name]} exceeded its time budget"
                 ) from None
             except (OSError, ValueError):
