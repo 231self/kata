@@ -36,6 +36,14 @@ class RunnerTimeout(HarnessError):
     """The runner exhausted its configured time budget."""
 
 
+class RunnerProcessError(HarnessError):
+    """A runner exited unsuccessfully with a safe, bounded diagnostic."""
+
+    def __init__(self, message: str, diagnostic: str | None = None) -> None:
+        self.public_message = message + (f"\nRunner stderr:\n{diagnostic}" if diagnostic else "")
+        super().__init__(self.public_message)
+
+
 class OperationConflictError(HarnessError):
     """A completed operation was requested with different inputs."""
 

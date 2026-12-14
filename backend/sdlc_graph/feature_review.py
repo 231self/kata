@@ -38,7 +38,8 @@ class Finding(ReviewModel):
 
 
 class CandidateReview(ReviewModel):
-    findings: list[Finding] = Field(max_length=12)
+    # Chunked reviews scale with the candidate; the bound keeps repair prompts finite.
+    findings: list[Finding] = Field(max_length=48)
 
 
 class ReviewEvidenceError(ValueError):

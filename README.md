@@ -21,9 +21,9 @@ flowchart LR
     Checks -->|Fail| Repair[Repair candidate]
     Review -->|Findings| Repair
     Repair --> Checks
-    Review -->|Pass| Handoff[Verified patch or draft PR]
+    Review -->|Pass| Handoff[Package verified candidate]
     Handoff --> Outcome{Human outcome review}
-    Outcome -->|Accept| Accepted[Accepted outcome]
+    Outcome -->|Accept| Accepted[Record acceptance and handoff]
     Outcome -->|Decline or expire| Closed[Closed run]
 ```
 
@@ -70,7 +70,7 @@ In a second terminal, run `npm run dev --prefix frontend` and open the URL print
 2. Use the built-in flow or click **Create flow** to change failure routes and budgets. Preview the graph and save a revision. Each run keeps the flow version it started with, including its required verification and approval stages.
 3. Select **Pi**, **OpenCode**, or **Codex**. Describe the feature in chat or enter the requirements directly. Edit the acceptance criteria and click **Start feature**.
 4. Follow the run in the graph. Download the OpenSpec proposal, requirements delta, design, and tasks from the **Implementation design and plan** artifact.
-5. At **Feature outcome review**, inspect the checks, reviewer findings, and verified patch or opt-in draft pull request. Accept or decline the outcome in the browser. Merge and deployment follow the repository's release process.
+5. At **Feature outcome review**, inspect the checks, reviewer findings, and verified patch, then accept or decline the outcome. Accepting asks how the candidate should be handed off: **Download verified patch**, **Apply patch to source workspace** (written into the registered checkout without committing; conflicting local edits block it), **Apply patch and commit to base branch** (one local commit on the base branch; requires a clean checkout on that branch), or **Open draft pull request** for projects with `github_repo` configured. A pending decision pulses in the run status, the Approvals badge, and the review card until someone intervenes. Merge and deployment follow the repository's release process.
 
 For model configuration, project-specific checks, and optional draft pull requests, see the [feature delivery guide](docs/features.md).
 
@@ -263,7 +263,7 @@ Codex is an opt-in local API mode. Run the API on a host with a current Codex CL
 SDLC_ENABLE_CODEX=1 uv run uvicorn sdlc_graph.api:app --host 127.0.0.1 --port 8000
 ```
 
-The API's [OpenAPI interface](http://127.0.0.1:8000/docs) can start a run with `{"graph_id":"sdlc-demo","mode":"codex"}`. The local Compose image includes the deterministic harness. Git worktrees isolate edits and the native Codex adapter enables workspace-write sandboxing. The API and approval UI assume a trusted local operator. The approval actor field is a recorded label. A shared deployment needs authentication, release authorization, execution isolation, and a hostname allowlist set through `SDLC_ALLOWED_HOSTS`.
+The API's [OpenAPI interface](http://127.0.0.1:8000/docs) can start a run with `{"graph_id":"sdlc-demo","mode":"codex"}`. The local Compose image includes the deterministic harness. Git worktrees isolate edits and the native Codex adapter enables workspace-write sandboxing. The API and approval UI assume a trusted local operator. The approval actor field is a recorded label. At feature outcome review, the recorded handoff — patch download, local application, or draft PR — is the only step that can touch the source checkout, and it refuses to overwrite conflicting local edits. A shared deployment needs authentication, release authorization, execution isolation, and a hostname allowlist set through `SDLC_ALLOWED_HOSTS`.
 
 ### Telemetry
 

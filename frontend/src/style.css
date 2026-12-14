@@ -68,6 +68,8 @@ main { padding-bottom: 30px; }
 .status-running { color: #246451; background: #e9f5ed; border-color: #bedaca; }
 .status-succeeded { color: #216548; background: #e5f5e9; border-color: #bedaca; }
 .status-needs_decision, .status-waiting_approval { color: #775019; background: #fff4da; border-color: #f0dcae; }
+/* A pending human decision must be impossible to miss. */
+.status-needs_decision i, .status-waiting_approval i { animation: attention-blink 1.15s ease-in-out infinite; }
 .status-failed, .status-rejected { color: #9a423b; background: #fff0ec; border-color: #ecc9c1; }
 .status-stopping, .status-stopped { color: #5b625e; background: #f1f2ef; border-color: #d5dcd4; }
 .stop-run-button { color: #96382d; border-color: #edcac2; }
@@ -203,7 +205,7 @@ select {
 .tabs button[aria-pressed="true"] { color: #215c49; border-bottom-color: #3b896e; }
 .tabs button:hover { color: #215c49; }
 .tabs button span { font: 650 9px var(--font-mono); border-radius: 4px; padding: 1px 4px; background: #edf3ed; color: #476b5b; }
-.tabs .approval-count { background: #f7e8c8; color: #7b541c; }
+.tabs .approval-count { background: #f7e8c8; color: #7b541c; animation: attention-glow 1.6s ease-in-out infinite; }
 .inspector-body { flex: 1; overflow: auto; overscroll-behavior: contain; min-height: 0; }
 .node-filter { display: flex; align-items: center; justify-content: space-between; padding: 8px 13px;
   background: #edf6ee; border-bottom: 1px solid #d6e5d9; }
@@ -246,6 +248,27 @@ select {
 .approval-card label { display: block; font-size: 10px; font-weight: 820; margin-bottom: 7px; }
 .approval-card label span { color: #6d7266; font-weight: 620; }
 .approval-card input { display: block; width: 100%; min-height: 30px; padding: 5px 7px; margin-top: 3px; font-size: 11px; }
+@keyframes attention-blink { 0%, 100% { opacity: 1; } 50% { opacity: .15; } }
+@keyframes attention-glow {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(212, 146, 40, .4); }
+  50% { box-shadow: 0 0 0 5px rgba(212, 146, 40, 0); }
+}
+@keyframes attention-card {
+  0%, 100% { border-color: #ebd6a7; box-shadow: 0 0 0 0 rgba(212, 146, 40, 0); }
+  50% { border-color: #d9a441; box-shadow: 0 0 0 3px rgba(212, 146, 40, .16); }
+}
+.approval-card--attention { animation: attention-card 2.4s ease-in-out infinite; }
+.handoff-choice { border: 1px dashed #dfc894; border-radius: 7px; padding: 7px 9px 3px; margin: 0 0 9px; }
+.handoff-choice legend { font-size: 10px; font-weight: 820; color: #79531e; padding: 0 4px; }
+.handoff-choice label {
+  display: flex; align-items: flex-start; gap: 7px; margin-bottom: 7px;
+  font-size: 11px; font-weight: 700; color: #4a5c52; cursor: pointer;
+}
+.handoff-choice input { display: block; width: auto; min-height: 0; margin-top: 2px; accent-color: #246451; }
+.handoff-choice label span { display: grid; gap: 1px; font-weight: 620; color: #6d7266; }
+.handoff-choice label strong { font-size: 11px; font-weight: 800; color: #33463c; }
+.handoff-choice label:has(input:checked) strong { color: #1f5c43; }
+.handoff-choice label small { font-size: 10px; }
 .approval-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .approval-actions .button { min-height: 30px; font-size: 10px; padding: 0 8px; }
 .approve-button { background: #246451; color: #fff; border-color: #246451; }
@@ -316,6 +339,8 @@ select {
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; }
+  .status-needs_decision i, .status-waiting_approval i,
+  .tabs .approval-count, .approval-card--attention { animation: none; }
 }
 
 .feature-intake { background: var(--white); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
@@ -330,6 +355,13 @@ select {
 .node-model-config .button { justify-self: start; }
 .node-model-readout { padding: 8px 14px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .feature-intake > .feature-note, .openspec-import > .feature-note { margin-block: 8px; }
+.feature-role-models { margin: 14px 0; padding: 14px; border: 1px solid var(--border); border-radius: 9px; background: #f8fafc; }
+.feature-role-models h3 { margin-bottom: 5px; }
+.feature-role-model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }
+.feature-role-model { min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--white); }
+.feature-role-model > strong, .feature-role-model > span { display: block; }
+.feature-role-model > span { margin-top: 3px; color: var(--muted); font-size: 12px; }
+.feature-role-model .node-model-config { padding: 8px 0 0; border: 0; }
 .feature-heading, .feature-intake-actions, .flow-actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
 .feature-intake label { display: grid; align-content: start; gap: 5px; font-weight: 700; font-size: 12px; }
 .feature-intake label span, .feature-intake-actions span { color: var(--muted); font-weight: 500; }

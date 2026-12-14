@@ -12,9 +12,9 @@ flowchart LR
     Checks -->|Fail| Repair[Repair candidate]
     Reviews -->|Findings| Repair
     Repair --> Checks
-    Reviews -->|Pass| Handoff[Package verified patch or draft PR]
+    Reviews -->|Pass| Handoff[Package verified candidate]
     Handoff --> Outcome[Human outcome review]
-    Outcome -->|Accept| Accepted[Record acceptance]
+    Outcome -->|Accept| Accepted[Record acceptance and chosen handoff]
     Outcome -->|Decline or expire| Failed[End run]
 ```
 
@@ -38,11 +38,11 @@ mkdir -p .sdlc
 | **OpenCode** | Install OpenCode V2 and configure provider access. Set `SDLC_OPENCODE_MODEL` to a `provider/model` string. For a custom provider such as oMLX, point `SDLC_OPENCODE_CONFIG` at a separate JSON file containing its `providers` and optional `model` settings. The runner applies its own file-tool permissions in a standalone session. [OpenCode configuration](https://opencode.ai/docs/config) |
 | **Codex** | Optional. Install and authenticate the CLI, then set `SDLC_ENABLE_CODEX=1` to offer it in the runner selector. |
 
-Each runner supports `SDLC_<RUNNER>_EXECUTABLE` and `SDLC_<RUNNER>_TIMEOUT_SECONDS`. Only the host configures binaries, models, and credentials. The browser selects a configured runner for the run. Pi and OpenCode review an attached diff and are intended for feature changes with a text diff of at most 37 KB.
+Each runner supports `SDLC_<RUNNER>_EXECUTABLE` and `SDLC_<RUNNER>_TIMEOUT_SECONDS`. Only the host configures binaries, models, and credentials. The browser selects a configured runner for the run. Pi and OpenCode review large candidate diffs as bounded file-oriented chunks; each reviewer sees every chunk and can inspect the complete candidate tree for context. Pi session files and OpenCode session databases are isolated under `.sdlc/features/<run-id>/runner-sessions/`, one session per node attempt; their turn history is retained with the run. Tool/event streams are not copied wholesale into memory: implementation stdout is discarded while the runner’s session store preserves the conversation, and bounded structured responses are captured for planning and review.
 
 ### Browser workspace registration
 
-Choose one or more parent directories that contain trusted Git checkouts. Set `SDLC_FEATURE_WORKSPACE_ROOTS` to those absolute paths, separated by your platform's path-list separator. Provide an operator-owned policy in `.sdlc/workspace-policy.json`. Every workspace added through the browser uses this policy and hands off a verified patch.
+Choose one or more parent directories that contain trusted Git checkouts. Set `SDLC_FEATURE_WORKSPACE_ROOTS` to those absolute paths, separated by your platform's path-list separator. Provide an operator-owned policy in `.sdlc/workspace-policy.json`. Every workspace added through the browser uses this policy and hands off a verified patch you can download, apply to the checkout, or apply and commit to the base branch.
 
 ```json
 {
@@ -59,6 +59,8 @@ Choose one or more parent directories that contain trusted Git checkouts. Set `S
 }
 ```
 
+Use `"allowed_paths": ["*"]` to authorize changes anywhere in the tracked repository; otherwise list only the files and directories needed for the feature. For jj-backed Git checkouts with no named Git branch, set `base_branch` to an explicit jj revision selector such as `jj:@-` (the parent of the current working-copy commit) or `jj:main@origin`. Kata resolves and pins that commit ID; the selector is re-resolved before review so a moved baseline invalidates stale evidence. Git branch names continue to work unchanged.
+
 Adjust the paths and checks to match your repositories. The image must already be on the host. For the example, run `docker pull python:3.12-alpine`. The check container receives a Git archive of the exact commit and runs unprivileged with no network or host mounts. Choose commands that exercise the project and fail if its required behavior regresses.
 
 ```sh
@@ -71,9 +73,9 @@ In a second terminal run `npm run dev --prefix frontend` and open the URL printe
 
 ### Individual project policies and draft PRs
 
-For project-specific checks or draft PR publication, set `SDLC_FEATURE_PROJECTS` to an operator-owned JSON file. Each entry uses the same check-policy fields plus `name` and an absolute `checkout` path. A project with `"github_repo": "owner/project"` also opts into pushing a feature branch and opening a verified draft PR. Authenticate `gh` with the required access. At publication, the GitHub base branch must still match the run's pinned base.
+For project-specific checks or draft PR publication, set `SDLC_FEATURE_PROJECTS` to an operator-owned JSON file. Each entry uses the same check-policy fields plus `name` and an absolute `checkout` path. A project with `"github_repo": "owner/project"` offers a draft pull request as an outcome-review handoff: when the reviewer selects **Open draft pull request**, the lab pushes the verified branch and opens the draft PR. Authenticate `gh` with the required access. At publication, the GitHub base branch must still match the run's pinned base.
 
-The registered checkout supplies the committed source. The lab leaves local edits and project branches alone. It keeps run worktrees and candidate commits in private run storage. An accepted outcome records the human decision. The repository's release process handles merge and deployment.
+The registered checkout supplies the committed source. The lab leaves local edits and project branches alone. It keeps run worktrees and candidate commits in private run storage. An accepted outcome records the human decision and the chosen handoff: a patch download, an application of the patch to the registered checkout (clean, uncommitted), an application and one local commit on the base branch (requires a clean checkout on that branch; refuses a mismatched branch or dirty tracked files), or the draft pull request. The repository's release process handles merge and deployment.
 
 ## Author and launch
 
@@ -81,15 +83,15 @@ The registered checkout supplies the committed source. The lab leaves local edit
 2. Use **Create flow** to fork the built-in workflow. Set step and repair budgets, choose whether to repair or stop after checks or review, and preview the graph. The JSON editor also exposes node settings, conditional failure routes, and the approval timeout. Save a version and select it when launching. Required verification stages and outcome approval stay on the path to acceptance. Existing runs keep the exact graph revision they started with.
 3. Select **Pi**, **OpenCode**, or **Codex**. Draft the change in chat, enter a brief and acceptance criteria directly, or choose **Import OpenSpec change**. **Start feature** submits the selected scope and begins durable execution.
 4. Follow the graph and execution evidence. Open **Implementation design and plan** in the artifact inspector to download the OpenSpec change with the proposal, requirements delta, design, and tasks. Extract it at a project root to use the files with OpenSpec. [OpenSpec project](https://github.com/Fission-AI/OpenSpec)
-5. When the run reaches **Feature outcome review**, inspect the patch or draft PR, checks, and reviewer findings, then accept or decline the outcome.
+5. When the run reaches **Feature outcome review**, inspect the patch, checks, and reviewer findings, then choose how an accepted candidate is handed off — download the patch, apply it to the source workspace, apply and commit it to the base branch, or open a draft pull request — and accept or decline. The pending decision pulses in the status pill, the Approvals badge, and the review card until someone intervenes.
 
 ### Set a model for a step
 
-Choose **Pi**, **OpenCode**, or **Codex**, then click a planning, implementation, review, or repair node on the graph. The inspector lists the selected runner’s available models and the effort levels or variants it reports. Choose **Runner default** to leave a step unconfigured. The run snapshots the choices at launch and uses them again on retries; an active run can’t be reconfigured. Nodes that don’t call a model, such as project checks or approvals, have no model picker.
+Choose **Pi**, **OpenCode**, or **Codex**, then assign models for planning, implementation, both independent reviewers, and repair in the intake panel before starting. The panel suggests using a distinct model for each reviewer; choose **Runner default** for any role you don’t want to override. You can also click a model-backed node on the graph to configure it. The run snapshots choices at launch and uses them again on retries; an active run can’t be reconfigured. Nodes that don’t call a model, such as project checks or approvals, have no model picker.
 
 ### Recover a failed run
 
-A failed feature shows the step that failed and what you can try next. Use **View failed step** for the trace, **Retry from start** to make a fresh run with the same scope and base, or **Edit requirements** to narrow the request without re-importing the spec. A retry can use a longer per-call time limit or a different runner. For a model-backed step, open **Change model and effort** to override that step on the retry. Switching runners uses the new runner’s defaults for the other steps. The original failed run stays in history. A retry always runs the baseline again and does not reuse old approvals. If the base or workspace policy changed, edit the requirements and start a new run on the current baseline.
+A failed feature shows the step that failed and what you can try next. Use **View failed step** for the trace, **Proceed from this step** to continue in a new run from that stage, **Retry from start** to make a fresh run with the same scope and base, or **Edit requirements** to narrow the request without re-importing the spec. Proceed re-verifies the base commit and baseline checks, then reuses the failed run's completed design, implementation, checks and reviews; it is offered only when that evidence exists, and stages the continuation skips disappear from its graph. A retry or a proceed can use a longer per-call time limit or a different runner. For a model-backed step, open **Change model and effort** to override that step on the new run. Switching runners uses the new runner’s defaults for the other steps. The original failed run stays in history. A retry always runs the baseline again and does not reuse old approvals. If the base or workspace policy changed, edit the requirements and start a new run on the current baseline.
 
 ### Stop a run
 
@@ -109,4 +111,4 @@ The submitted acceptance criteria become a versioned checklist. Each reviewer bi
 
 A failed run's graph snapshot remains immutable. To reopen a reviewed integration checkpoint on the revised graph, POST to `/api/runs/{id}/resume-integration` with the exact candidate SHA and the digest of its confirmed acceptance checklist. The API validates the pinned source, project policy and check image, restores the sealed candidate, and reuses its passing checks. Fresh reviews are required. Checkpoint continuations hand off a local patch and preserve the source run.
 
-The HTTP API supports the same workflow. Use `GET /api/feature-runners` to discover runners, `POST /api/feature-workspaces` to register a workspace, and `POST /api/features` to start a run with `project`, `spec`, `runner`, `flow_id`, and `flow_version`. Download evidence from `/api/runs/{id}/openspec` and `/api/runs/{id}/feature-patch`. The API schema is at [localhost:8000/docs](http://127.0.0.1:8000/docs).
+The HTTP API supports the same workflow. Use `GET /api/feature-runners` to discover runners, `POST /api/feature-workspaces` to register a workspace, and `POST /api/features` to start a run with `project`, `spec`, `runner`, `flow_id`, and `flow_version`. `POST /api/runs/{id}/proceed` continues a failed run from the stage that stopped it with a fresh `request_id`; it returns 409 when the stage has no reusable evidence or the base changed. `POST /api/runs/{id}/approvals/{approval_id}` records a decision with `approved`, `actor`, and `reason`; at the feature outcome review it also accepts a `handoff` of `patch`, `apply`, `commit`, or `pr`, and returns 409 when the project cannot honor that choice. Download evidence from `/api/runs/{id}/openspec` and `/api/runs/{id}/feature-patch`. The API schema is at [localhost:8000/docs](http://127.0.0.1:8000/docs).

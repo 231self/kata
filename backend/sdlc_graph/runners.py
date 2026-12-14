@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
+import uuid
 from contextlib import suppress
 from math import isfinite
 from pathlib import Path
@@ -21,6 +23,7 @@ from .harness import (
     CodingRequest,
     CodingResult,
     HarnessError,
+    RunnerProcessError,
     RunnerTimeout,
     WorktreeHarness,
 )
@@ -102,6 +105,23 @@ def runner_for(
     return NativeHarness(name, repo, workspaces, timeout, choice=choice)
 
 
+def _stderr_diagnostic(path: Path) -> str | None:
+    try:
+        text = path.read_bytes()[-8192:].decode("utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    text = re.sub(r"(?i)Bearer\s+[^\s,;]+", "Bearer [REDACTED]", text)
+    text = re.sub(
+        r"(?i)(api[-_ ]?key|access[-_ ]?token|secret|password)(\s*[:=]\s*)[^\s,;]+",
+        r"\1\2[REDACTED]",
+        text,
+    )
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "[REDACTED KEY]", text)
+    return text
+
+
 class NativeHarness:
     def __init__(
         self,
@@ -126,6 +146,7 @@ class NativeHarness:
                 "the checkout. The orchestrator runs checks and records the commit.\n\n"
                 + request.prompt,
                 "write",
+                operation_id=request.operation_id,
             ),
             kind=self.name,
         )
@@ -136,93 +157,144 @@ class NativeHarness:
         base = self.worktrees._resolve(request.base_ref or "HEAD")
         key = hashlib.sha256(request.operation_id.encode()).hexdigest()
         with self.worktrees._checkout(base, key) as checkout:
-            return self._structured(checkout, request.prompt, schema, "read")
+            return self._structured(
+                checkout, request.prompt, schema, "read", operation_id=request.operation_id
+            )
 
     def draft[Result: BaseModel](self, prompt: str, schema: type[Result]) -> Result:
         with tempfile.TemporaryDirectory(prefix="sdlc-spec-") as temp:
-            return self._structured(Path(temp), prompt, schema, "none")
+            return self._structured(
+                Path(temp), prompt, schema, "none", operation_id=f"draft/{uuid.uuid4()}"
+            )
 
     def _structured[Result: BaseModel](
-        self, cwd: Path, prompt: str, schema: type[Result], access: Access
+        self, cwd: Path, prompt: str, schema: type[Result], access: Access,
+        *, operation_id: str,
     ) -> Result:
         structure = json.dumps(schema.model_json_schema(), ensure_ascii=False)
-        reply = self._execute(
-            cwd,
-            f"{prompt}\n\nReturn one JSON object matching this schema, with no prose "
-            f"outside the object:\n{structure}",
-            access,
-        ).strip()
-        if reply.startswith("```") and reply.endswith("```"):
-            reply = reply.partition("\n")[2].removesuffix("```").strip()
-        try:
-            if len(reply.encode()) > 65_536:
-                raise ValueError
-            return schema.model_validate_json(reply)
-        except ValueError:
-            raise HarnessError(
-                f"{_LABELS[self.name]} returned an invalid structured result"
-            ) from None
+        # Structured output is model-generated; retry a malformed reply once.
+        for attempt in (1, 2):
+            reply = self._execute(
+                cwd,
+                f"{prompt}\n\nReturn one JSON object matching this schema, with no prose "
+                f"outside the object:\n{structure}",
+                access,
+                operation_id=(
+                    operation_id if attempt == 1 else f"{operation_id}/attempt-{attempt}"
+                ),
+            ).strip()
+            if reply.startswith("```") and reply.endswith("```"):
+                reply = reply.partition("\n")[2].removesuffix("```").strip()
+            try:
+                if len(reply.encode()) > 65_536:
+                    raise ValueError
+                return schema.model_validate_json(reply)
+            except ValueError:
+                if attempt == 2:
+                    raise HarnessError(
+                        f"{_LABELS[self.name]} returned an invalid structured result"
+                    ) from None
 
-    def _execute(self, cwd: Path, prompt: str, access: Access) -> str:
+    def _execute(
+        self, cwd: Path, prompt: str, access: Access, *, operation_id: str | None = None
+    ) -> str:
         env = {key: os.environ[key] for key in _BASE_ENV if key in os.environ}
         choice = self.choice
         model = choice.model if choice else os.getenv(f"SDLC_{self.name.upper()}_MODEL")
-        with tempfile.TemporaryDirectory(prefix="sdlc-runner-") as temp:
-            config = Path(temp)
+        run_root = self.worktrees.workspace_dir.parent
+        session_root = (
+            run_root / "runner-sessions"
+            if operation_id
+            else Path.cwd() / ".sdlc" / "runner-sessions"
+        )
+        session_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        operation_key = operation_id or str(uuid.uuid4())
+        if self.name == "opencode":
+            opencode_data = session_root / "opencode-data"
+            opencode_data.mkdir(parents=True, exist_ok=True, mode=0o700)
+            env["XDG_DATA_HOME"] = str(opencode_data)
+        # Providers and structured output fail transiently. Retry once in a fresh
+        # session; a time-budget exhaustion is never retried.
+        for attempt in (1, 2):
+            session_key = hashlib.sha256(
+                f"{operation_key}/attempt-{attempt}".encode()
+            ).hexdigest()
             if self.name == "pi":
-                command = self._pi(access)
+                runner_session = session_root / "pi" / f"{session_key}.jsonl"
+                runner_session.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             else:
-                if access != "none":
-                    self._check_worktree_links(cwd)
-                command = self._opencode(access, config, env)
-            if choice and choice.effort:
-                if self.name == "pi":
-                    command.extend(("--thinking", choice.effort))
-                else:
-                    model = f"{choice.model}#{choice.effort}"
-            if model:
-                command.extend(("--model", model))
-            command.extend(("--", prompt))
-            output = config / "events.jsonl"
-            error = f"{_LABELS[self.name]} did not complete the request"
+                runner_session = f"ses_{session_key[:24]}"
             try:
-                with (
-                    output.open("wb") as stream,
-                    subprocess.Popen(
-                        command,
-                        cwd=cwd,
-                        env=env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=stream,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    ) as job,
-                ):
+                with tempfile.TemporaryDirectory(prefix="sdlc-runner-") as temp:
+                    config = Path(temp)
+                    if self.name == "pi":
+                        command = self._pi(access, runner_session, session_root / "pi")
+                    else:
+                        if access != "none":
+                            self._check_worktree_links(cwd)
+                        command = self._opencode(access, config, env, runner_session)
+                    if choice and choice.effort:
+                        if self.name == "pi":
+                            command.extend(("--thinking", choice.effort))
+                        else:
+                            model = f"{choice.model}#{choice.effort}"
+                    if model:
+                        command.extend(("--model", model))
+                    command.extend(("--", prompt))
+                    output = config / "response.txt"
+                    stderr_path = config / "stderr.log"
+                    error = f"{_LABELS[self.name]} did not complete the request"
                     try:
-                        exit_code = wait(job, self.timeout)
-                    except BaseException:
-                        with suppress(ProcessLookupError):
-                            os.killpg(job.pid, signal.SIGKILL)
-                        job.wait()
-                        raise
-                if exit_code or output.stat().st_size > 8 * 1024 * 1024:
-                    raise HarnessError(error)
-                return self._reply(output, error)
-            except subprocess.TimeoutExpired:
-                raise RunnerTimeout(
-                    f"{_LABELS[self.name]} exceeded its time budget"
-                ) from None
-            except (OSError, ValueError):
-                raise HarnessError(error) from None
+                        with (
+                            (output.open("wb") if access != "write" else open(os.devnull, "wb")) as stream,
+                            stderr_path.open("wb") as stderr_stream,
+                            subprocess.Popen(
+                                command,
+                                cwd=cwd,
+                                env=env,
+                                stdin=subprocess.DEVNULL,
+                                stdout=stream,
+                                stderr=stderr_stream,
+                                start_new_session=True,
+                            ) as job,
+                        ):
+                            try:
+                                exit_code = wait(job, self.timeout)
+                            except BaseException:
+                                with suppress(ProcessLookupError):
+                                    os.killpg(job.pid, signal.SIGKILL)
+                                job.wait()
+                                raise
+                        if exit_code:
+                            raise RunnerProcessError(
+                                f"{_LABELS[self.name]} exited with status {exit_code}",
+                                _stderr_diagnostic(stderr_path),
+                            )
+                        return self._reply(output, error) if access != "write" else ""
+                    except subprocess.TimeoutExpired:
+                        raise RunnerTimeout(
+                            f"{_LABELS[self.name]} exceeded its time budget"
+                        ) from None
+                    except (OSError, ValueError):
+                        raise HarnessError(error) from None
+            except RunnerTimeout:
+                raise
+            except HarnessError:
+                if attempt == 2:
+                    raise
+        raise HarnessError(f"{_LABELS[self.name]} did not complete the request")
 
     @staticmethod
-    def _pi(access: Access) -> list[str]:
+    def _pi(access: Access, session_file: Path, session_dir: Path) -> list[str]:
         command = [
             executable("pi"),
             "--print",
             "--mode",
-            "json",
-            "--no-session",
+            "text",
+            "--session-dir",
+            str(session_dir),
+            "--session",
+            str(session_file),
             "--no-extensions",
             "--no-skills",
             "--no-prompt-templates",
@@ -264,7 +336,9 @@ class NativeHarness:
                         )
 
     @staticmethod
-    def _opencode(access: Access, config: Path, env: dict[str, str]) -> list[str]:
+    def _opencode(
+        access: Access, config: Path, env: dict[str, str], session_id: str
+    ) -> list[str]:
         allowed = {
             "none": (),
             "read": ("read", "glob", "grep"),
@@ -318,40 +392,22 @@ class NativeHarness:
             "run",
             "--standalone",
             "--archived",
-            "--format",
-            "json",
+            "--session",
+            session_id,
             "--agent",
             "sdlc-runner",
         ]
 
     def _reply(self, output: Path, error: str) -> str:
-        messages: list[str] = []
-        completed = False
-        for line in output.read_text().splitlines():
-            if not line.strip():
-                continue
-            event = json.loads(line)
-            if not isinstance(event, dict):
-                raise HarnessError(error)
-            kind = event.get("type")
-            if kind in {"error", "extension_error"}:
-                raise HarnessError(error)
-            if self.name == "pi":
-                message = event.get("message", {})
-                if kind == "message_end" and message.get("role") == "assistant":
-                    completed = message.get("stopReason") == "stop"
-                    messages = [
-                        part["text"]
-                        for part in message.get("content", [])
-                        if part.get("type") == "text"
-                    ]
-            else:
-                if kind == "step_start":
-                    messages = []
-                if kind == "text":
-                    messages.append(event.get("part", {}).get("text", ""))
-                if kind == "step_finish":
-                    completed = event.get("part", {}).get("reason") == "stop"
-        if not completed:
-            raise HarnessError(error)
-        return "\n".join(messages)
+        try:
+            response = output.read_bytes()
+        except OSError:
+            raise HarnessError(error) from None
+        if len(response) > 65_536:
+            raise RunnerProcessError(
+                f"{_LABELS[self.name]} exceeded the 64 KiB structured-response limit"
+            )
+        try:
+            return response.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            raise HarnessError(error) from None

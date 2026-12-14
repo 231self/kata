@@ -1,6 +1,8 @@
 """Validation for user-authored feature flow revisions."""
 
+from collections.abc import Mapping
 from itertools import groupby
+from typing import Any
 
 from .graph import Edge, Node, WorkflowGraph
 
@@ -20,6 +22,67 @@ _FORWARD = {
     "draft": "outcome_review",
 }
 _GATES = {"baseline", "checks", "review_route", "needs_decision", "outcome_review"}
+
+# Stages a continuation may enter. Joins, terminals and the snapshot stages are
+# excluded: a join needs its fork branches, and intake/baseline carry no reusable
+# work beyond what every continuation re-runs anyway.
+_PROCEEDABLE = frozenset(
+    {
+        "plan",
+        "implement",
+        "checks",
+        "review",
+        "review_route",
+        "needs_decision",
+        "repair",
+        "package",
+        "draft",
+        "outcome_review",
+        "accept",
+    }
+)
+_PROCEED_ALIASES = {
+    "acceptance": "review",
+    "maintainability": "review",
+    "review_join": "review",
+    "resolve_review": "needs_decision",
+    "declined": "outcome_review",
+    "decision_expired": "needs_decision",
+}
+# Evidence a continuation reuses instead of regenerating. Anything missing here
+# would surface later as an opaque KeyError inside an action.
+_CONTINUATION_EVIDENCE = {
+    "implement": ("plan",),
+    "review": ("checks",),
+    "review_route": ("checks", "acceptance", "maintainability"),
+    "needs_decision": ("checks", "acceptance", "maintainability", "review_route"),
+    "repair": ("checks", "acceptance", "maintainability"),
+    "package": ("checks", "acceptance", "maintainability"),
+    "draft": ("package",),
+    "outcome_review": ("draft",),
+    "accept": ("draft", "outcome_review"),
+}
+_CANDIDATE_ENTRIES = frozenset(
+    {"checks", "review", "review_route", "needs_decision", "repair", "package"}
+)
+# Node outputs actions actually read across stages. Snapshot outputs, fork/join
+# bookkeeping and terminal outcomes are recreated or irrelevant in the new run.
+_SEEDABLE = frozenset(
+    {
+        "plan",
+        "implement",
+        "repair",
+        "checks",
+        "acceptance",
+        "maintainability",
+        "resolve_review",
+        "review_route",
+        "needs_decision",
+        "package",
+        "draft",
+        "outcome_review",
+    }
+)
 
 
 def validate_feature_flow(candidate: WorkflowGraph, template: WorkflowGraph) -> None:
@@ -118,6 +181,101 @@ def resume_flow(template: WorkflowGraph) -> WorkflowGraph:
         if edge["source"] not in omitted and edge["target"] not in omitted
     ]
     graph["edges"].append(Edge(source="resume", target="checks").model_dump())
+    return WorkflowGraph.model_validate(graph)
+
+
+def proceed_entry(
+    *,
+    failed_node: str | None,
+    terminal: str | None,
+    nodes: Mapping[str, Node],
+    outputs: Mapping[str, Any],
+) -> str | None:
+    """Map a failed run onto the first stage its continuation must execute."""
+    key = failed_node or terminal
+    if key is None:
+        return None
+    if key == "evidence_failed":
+        # Depending on which gate failed, only the checks or the reviewers are stale.
+        checks = outputs.get("checks")
+        passing = (
+            isinstance(checks, dict)
+            and checks.get("status") == "pass"
+            and checks.get("passed") is True
+        )
+        key = "review" if passing else "checks"
+    else:
+        key = _PROCEED_ALIASES.get(key, key)
+    if key not in _PROCEEDABLE:
+        return None
+    node = nodes.get(key)
+    if node is None or node.kind in {"join", "terminal"}:
+        return None
+    return key
+
+
+def continuation_missing(entry: str, outputs: Mapping[str, Any]) -> list[str]:
+    """Completed evidence the continuation at `entry` reads but would not recreate."""
+    missing = [
+        key
+        for key in _CONTINUATION_EVIDENCE.get(entry, ())
+        if not isinstance(outputs.get(key), dict)
+    ]
+    if entry in _CANDIDATE_ENTRIES and not any(
+        isinstance(outputs.get(key), dict)
+        for key in ("repair", "implement", "resume")
+    ):
+        missing.append("implementation")
+    return missing
+
+
+def continuation_seed(outputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Completed evidence a continuation reads.
+
+    A stage can fail on a visit budget after earlier successful visits (repair,
+    checks), so its last output is exactly what the continuation must keep
+    working from. Re-running a stage overwrites its seeded value.
+    """
+    return {
+        key: value
+        for key, value in outputs.items()
+        if key in _SEEDABLE and isinstance(value, dict)
+    }
+
+
+def proceed_flow(template: WorkflowGraph, entry: str) -> WorkflowGraph:
+    """Keep the run's graph revision but skip the stages it already completed."""
+    if entry not in template.nodes:
+        raise ValueError("The continuation stage is missing from this run's graph")
+    if entry in {template.entry, "baseline"}:
+        raise ValueError("A continuation must start after the baseline stage")
+    if template.nodes[entry].kind in {"join", "terminal"}:
+        raise ValueError("A continuation cannot start at a join or terminal stage")
+    graph = template.model_dump()
+    graph.update(name=f"Feature continuation from {template.nodes[entry].label}")
+    rerouted = False
+    for edge in graph["edges"]:
+        if edge["source"] == "baseline" and edge["target"] != "base_failed":
+            edge["target"] = entry
+            rerouted = True
+    if not rerouted:
+        raise ValueError("The baseline stage does not lead to a continuation stage")
+    reachable = {graph["entry"]}
+    pending = [graph["entry"]]
+    while pending:
+        source = pending.pop()
+        for edge in graph["edges"]:
+            if edge["source"] == source and edge["target"] not in reachable:
+                reachable.add(edge["target"])
+                pending.append(edge["target"])
+    graph["nodes"] = {
+        key: node for key, node in graph["nodes"].items() if key in reachable
+    }
+    graph["edges"] = [
+        edge
+        for edge in graph["edges"]
+        if edge["source"] in reachable and edge["target"] in reachable
+    ]
     return WorkflowGraph.model_validate(graph)
 
 

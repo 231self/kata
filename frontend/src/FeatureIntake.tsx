@@ -3,14 +3,16 @@ import { FolderPlus, Play, Send } from "lucide-react";
 import { api, type FeatureProject, type FeatureSpec, type NodeModels, type OpenSpecSelection, type Runner, type RunnerOption, type SpecMessage, type WorkflowGraph } from "./api";
 import { OpenSpecImport } from "./OpenSpecImport";
 import { WorkspaceBrowser } from "./WorkspaceBrowser";
+import { NodeModelConfig } from "./NodeModelConfig";
 import { readOpenSpecDraft } from "./openSpecDraft";
 
-export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner, roots, flow, error, initialDraft, onProject, onRun }: {
+export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner, onNodeModels, roots, flow, error, initialDraft, onProject, onRun }: {
   projects: FeatureProject[];
   runners: RunnerOption[];
   runner: Runner;
   nodeModels: NodeModels;
   onRunner: (runner: Runner) => void;
+  onNodeModels: (models: NodeModels) => void;
   roots: string[];
   flow: WorkflowGraph;
   error: string | null;
@@ -109,6 +111,7 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
         </select></label>
       </div>
       {runners.length > 0 && !runnable && <p className="feature-note">Install or select an available runner on the API host.</p>}
+      <FeatureRoleModels flow={flow} runner={runner} available={runnable} nodeModels={nodeModels} onChange={onNodeModels} />
       {importing ? <OpenSpecImport project={selected?.id} busy={!!busy}
         launchBlocker={!selected ? (roots.length ? "Use Add workspace to select the Git checkout to change. Your requirement selection will be kept." :
           "No delivery workspace is configured. Open Add workspace to see how to enable the folder browser.") :
@@ -150,6 +153,43 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
       {failure && <p className="feature-note" role="alert">{failure}</p>}
     </section>
   );
+}
+
+function FeatureRoleModels({ flow, runner, available, nodeModels, onChange }: {
+  flow: WorkflowGraph;
+  runner: Runner;
+  available: boolean;
+  nodeModels: NodeModels;
+  onChange: (models: NodeModels) => void;
+}) {
+  const roles = [
+    { name: "Planner", handler: "feature_plan", hint: "Design and task breakdown" },
+    { name: "Implementer", handler: "feature_implement", hint: "Primary code changes" },
+    { name: "Acceptance reviewer", handler: "feature_review", focus: "acceptance", hint: "Checks requirements and regressions; consider a different model from the implementer." },
+    { name: "Maintainability reviewer", handler: "feature_review", focus: "maintainability", hint: "Independent correctness review; consider a different model from the implementer and first reviewer." },
+    { name: "Repair agent", handler: "feature_repair", hint: "Fixes verification or review findings" },
+  ];
+  const configured = roles.flatMap((role) => {
+    const node = Object.entries(flow.nodes).find(([, spec]) => spec.handler === role.handler &&
+      (!role.focus || spec.params.focus === role.focus));
+    return node ? [{ ...role, nodeId: node[0] }] : [];
+  });
+  return <section className="feature-role-models" aria-labelledby="role-model-heading">
+    <h3 id="role-model-heading">Choose models for the workflow</h3>
+    <p className="feature-note">Suggested setup: use a capable reasoning model for planning and implementation, a different model for each independent reviewer, and a faster model for repairs. Choose Runner default or assign any available model to each role below.</p>
+    <div className="feature-role-model-grid">{configured.map(({ name, hint, nodeId }) =>
+      <div className="feature-role-model" key={nodeId}>
+        <strong>{name}</strong><span>{hint}</span>
+        <NodeModelConfig runner={runner} available={available} choice={nodeModels[nodeId]}
+          ariaLabel={`${name} model settings`} hint="Applies to this role for the new run." onChange={(choice) => {
+            const next = { ...nodeModels };
+            if (choice) next[nodeId] = choice;
+            else delete next[nodeId];
+            onChange(next);
+          }} />
+      </div>)}
+    </div>
+  </section>;
 }
 
 function WorkspaceForm({ roots, onSaved }: { roots: string[]; onSaved: (project: FeatureProject) => void }) {

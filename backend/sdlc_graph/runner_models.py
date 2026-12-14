@@ -262,7 +262,7 @@ def model_catalog(runner: str) -> list[ModelOption]:
             env = {key: os.environ[key] for key in _BASE_ENV if key in os.environ}
             if runner == "opencode":
                 # Match the standalone execution environment, including operator-supplied providers.
-                NativeHarness._opencode("none", cwd, env)
+                NativeHarness._opencode("none", cwd, env, "ses_sdlcmodelcatalog0000000000")
             elif runner == "codex":
                 from .harness import _CODEX_AUTH, _CODEX_ENV
 

@@ -130,6 +130,8 @@ approvals = Table(
     Column("artifact_ids", json_column, nullable=False),
     Column("actor", String),
     Column("reason", Text),
+    # Handoff chosen at the feature outcome review: patch, apply or pr.
+    Column("handoff", String),
     Column(
         "created_at", UtcDateTime(), nullable=False, server_default=DatabaseTimestamp()
     ),
@@ -262,6 +264,25 @@ def _public_table_columns(table: Table, private: str) -> Iterable[Any]:
     return (column for column in table.c if column.name != private)
 
 
+def _ensure_column(conn: Connection, table: str, column: str, ddl: str) -> None:
+    """Add a column that the current schema defines but an existing database lacks."""
+    if conn.dialect.name == "sqlite":
+        rows = conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
+        existing = {row[1] for row in rows}
+    else:
+        existing = set(
+            conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = :table"
+                ),
+                {"table": table},
+            ).scalars()
+        )
+    if column not in existing:
+        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+
+
 class RunStore:
     def __init__(self, database_url: str | URL):
         url = make_url(database_url)
@@ -302,6 +323,7 @@ class RunStore:
             if not self.is_sqlite:
                 conn.execute(text("SELECT pg_advisory_xact_lock(612009834672997908)"))
             metadata.create_all(conn)
+            _ensure_column(conn, "sdlc_approvals", "handoff", "TEXT")
 
     def close(self) -> None:
         self.engine.dispose()
@@ -792,6 +814,7 @@ class RunStore:
                 approval["status"] == status
                 and approval["actor"] == message["actor"]
                 and approval["reason"] == message["reason"]
+                and approval["handoff"] == message.get("handoff")
             ):
                 return
             now = _clock(conn)
@@ -808,6 +831,7 @@ class RunStore:
                     status=status,
                     actor=message["actor"],
                     reason=message["reason"],
+                    handoff=message.get("handoff"),
                     decided_at=now,
                 )
             )
@@ -854,6 +878,7 @@ class RunStore:
                 "artifact_ids": approval["artifact_ids"],
                 "actor": approval["actor"],
                 "reason": approval["reason"],
+                "handoff": approval["handoff"],
             }
             kind = f"approval.{status}"
             _event(

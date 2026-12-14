@@ -1,5 +1,6 @@
 export type Mode = "demo" | "codex";
 export type Planner = "deterministic" | "magenticbrain";
+export type Handoff = "patch" | "apply" | "commit" | "pr";
 export type RunStatus = "queued" | "running" | "needs_decision" | "waiting_approval" | "stopping" | "stopped" | "succeeded" | "failed" | "rejected";
 export type NodeKind = "action" | "fork" | "join" | "approval" | "terminal";
 
@@ -97,6 +98,7 @@ export interface Approval {
   artifact_ids: string[];
   actor: string | null;
   reason: string | null;
+  handoff?: Handoff | null;
   created_at: string;
   decided_at: string | null;
   expires_at: string;
@@ -154,13 +156,16 @@ export const api = {
       ...(Object.keys(nodeModels).length ? { node_models: nodeModels } : {}) }),
   retryFeature: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string, node_models: Record<string, ModelChoice | null>) =>
     post<{ id: string }>(`/runs/${run}/retry-feature`, { runner, timeout_seconds, request_id, node_models }),
+  proceedRun: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string, node_models: Record<string, ModelChoice | null>) =>
+    post<{ id: string }>(`/runs/${run}/proceed`, { runner, timeout_seconds, request_id, node_models }),
   stopRun: (run: string) => post<{ status: "stopping" | "stopped" }>(`/runs/${run}/stop`, {}),
   discardChanges: (run: string) => post<{ status: "discarded" }>(`/runs/${run}/discard-changes`, {}),
   previewFlow: (graph: unknown) => post<WorkflowGraph>("/feature-flows/validate", graph),
   saveFlow: (graph: unknown, expected_version: number) =>
     post<WorkflowGraph>("/feature-flows", { graph, expected_version }),
-  decide: (run: string, approval: string, approved: boolean, actor: string, reason: string) =>
-    post(`/runs/${run}/approvals/${encodeURIComponent(approval)}`, { approved, actor, reason }),
+  decide: (run: string, approval: string, approved: boolean, actor: string, reason: string, handoff?: Handoff) =>
+    post(`/runs/${run}/approvals/${encodeURIComponent(approval)}`,
+      { approved, actor, reason, ...(handoff ? { handoff } : {}) }),
   snapshot: async (id: string, signal: AbortSignal): Promise<Snapshot> => {
     const path = "/runs/" + id;
     const [run, events, artifacts, approvals] = await Promise.all([
@@ -177,6 +182,13 @@ export const isFeatureFlow = (graph: WorkflowGraph | undefined) =>
   graph?.id === "feature-bootstrap" || !!graph?.id.startsWith("feature-flow-");
 
 export const runnerLabels: Record<Runner, string> = { pi: "Pi", opencode: "OpenCode", codex: "Codex" };
+
+export const handoffLabels: Record<Handoff, string> = {
+  patch: "Download verified patch",
+  apply: "Apply patch to source workspace",
+  commit: "Apply patch and commit to base branch",
+  pr: "Open draft pull request",
+};
 
 export const runLabels: Record<RunStatus, string> = {
   queued: "Queued",

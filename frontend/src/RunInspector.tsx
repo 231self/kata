@@ -5,7 +5,8 @@ import {
 } from "lucide-react";
 
 import {
-  api, eventRoute, textValue, type Approval, type Artifact, type RuntimeEvent, type Snapshot,
+  api, eventRoute, handoffLabels, textValue, type Approval, type Artifact, type FeatureProject,
+  type Handoff, type RuntimeEvent, type Snapshot,
   type WorkflowGraph,
 } from "./api";
 import { statusLabels, type NodeState } from "./graph-state";
@@ -49,12 +50,19 @@ function describeEvent(event: RuntimeEvent, graph: WorkflowGraph) {
         detail: textValue(event.data.label) ? `To ${nodeLabel(graph, to)}` : undefined, icon: ArrowDownRight };
     }
     case "approval.requested": return { title: event.node_id === "outcome_review" ? "Outcome review requested" : "Release approval requested", detail: "Waiting for a human decision", icon: LockKeyhole, tone: "warn" };
-    case "approval.approved": return { title: event.node_id === "needs_decision" ? "Acceptance position selected" : event.node_id === "outcome_review" ? "Outcome accepted" : "Release approved", detail: textValue(event.data.actor), icon: Check, tone: "success" };
+    case "approval.approved": return { title: event.node_id === "needs_decision" ? "Acceptance position selected" : event.node_id === "outcome_review" ? "Outcome accepted" : "Release approved", detail: handoffDetail(event), icon: Check, tone: "success" };
     case "approval.rejected": return { title: event.node_id === "needs_decision" ? "Maintainability position selected" : event.node_id === "outcome_review" ? "Outcome declined" : "Release declined", detail: textValue(event.data.actor), icon: X, tone: "failed" };
     case "approval.cancelled": return { title: "Approval cancelled", icon: X };
     case "approval.expired": return { title: "Approval expired", icon: Clock3, tone: "failed" };
     default: return { title: event.kind.replaceAll(".", " "), detail, icon: Circle };
   }
+}
+
+function handoffDetail(event: RuntimeEvent) {
+  const actor = textValue(event.data.actor);
+  const handoff = textValue(event.data.handoff) as Handoff | undefined;
+  const label = handoff && handoff in handoffLabels ? handoffLabels[handoff] : undefined;
+  return [actor, label].filter(Boolean).join(" · ") || undefined;
 }
 
 function TraceFeed({ graph, events }: { graph: WorkflowGraph; events: RuntimeEvent[] }) {
@@ -83,11 +91,12 @@ interface ApprovalFormProps {
   approval: Approval;
   runId: string;
   artifacts: Artifact[];
+  prAvailable: boolean;
   onDecided: () => void;
   onArtifact: (id: string) => void;
 }
 
-function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: ApprovalFormProps) {
+function ApprovalForm({ approval, runId, artifacts, prAvailable, onDecided, onArtifact }: ApprovalFormProps) {
   const outcome = approval.node_id === "outcome_review";
   const adjudication = approval.node_id === "needs_decision";
   const routing = artifacts.find((artifact) => artifact.kind === "feature-review-route" &&
@@ -97,6 +106,7 @@ function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: App
   }> | undefined;
   const [actor, setActor] = useState("");
   const [reason, setReason] = useState("");
+  const [handoff, setHandoff] = useState<Handoff>("patch");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -106,8 +116,10 @@ function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: App
     if (!button || !actor.trim()) return;
     setBusy(true);
     setError(null);
+    const accepting = button.value === "approve";
     try {
-      await api.decide(runId, approval.id, button.value === "approve", actor.trim(), reason.trim());
+      await api.decide(runId, approval.id, accepting, actor.trim(), reason.trim(),
+        outcome && accepting ? handoff : undefined);
       onDecided();
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not record the decision.");
@@ -116,7 +128,7 @@ function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: App
   }
 
   return (
-    <form className="approval-card" onSubmit={submit} data-testid="approval-panel" data-approval-id={approval.id}>
+    <form className="approval-card approval-card--attention" onSubmit={submit} data-testid="approval-panel" data-approval-id={approval.id}>
       <div className="approval-title"><LockKeyhole size={16} /><h3>{adjudication ? "Review decision" : outcome ? "Feature outcome review" : "Release approval"}</h3></div>
       <div className="approval-evidence">
         {approval.artifact_ids.map((id) => (
@@ -136,6 +148,29 @@ function ApprovalForm({ approval, runId, artifacts, onDecided, onArtifact }: App
           </div>
         ))}
       </div>}
+      {outcome && <fieldset className="handoff-choice">
+        <legend>If you accept, hand off the candidate by</legend>
+        <label>
+          <input type="radio" name={`handoff-${approval.id}`} value="patch" checked={handoff === "patch"}
+            onChange={() => setHandoff("patch")} disabled={busy} />
+          <span><strong>{handoffLabels.patch}</strong><small>Leave the source workspace untouched.</small></span>
+        </label>
+        <label>
+          <input type="radio" name={`handoff-${approval.id}`} value="apply" checked={handoff === "apply"}
+            onChange={() => setHandoff("apply")} disabled={busy} />
+          <span><strong>{handoffLabels.apply}</strong><small>Write the verified diff into your local checkout without committing.</small></span>
+        </label>
+        <label>
+          <input type="radio" name={`handoff-${approval.id}`} value="commit" checked={handoff === "commit"}
+            onChange={() => setHandoff("commit")} disabled={busy} />
+          <span><strong>{handoffLabels.commit}</strong><small>Create one local commit on the base branch. Requires a clean checkout on that branch.</small></span>
+        </label>
+        {prAvailable && <label>
+          <input type="radio" name={`handoff-${approval.id}`} value="pr" checked={handoff === "pr"}
+            onChange={() => setHandoff("pr")} disabled={busy} />
+          <span><strong>{handoffLabels.pr}</strong><small>Push the verified branch and open a draft pull request.</small></span>
+        </label>}
+      </fieldset>}
       <label>Reviewer name<input name="reviewer" value={actor} onChange={(event) => setActor(event.target.value)}
         placeholder="Your name" maxLength={100} required /></label>
       <label>Decision note <span>(optional)</span><input name="reason" value={reason}
@@ -185,9 +220,10 @@ function ArtifactDetails({ artifact, artifacts, discarded, onArtifact }: {
 
 type Tab = "Trace" | "Artifacts" | "Approvals";
 
-export function RunInspector({ graph, snapshot, selected, nodeState, nodeControls, inspectionTarget, onClear, onRefresh }: {
+export function RunInspector({ graph, snapshot, projects, selected, nodeState, nodeControls, inspectionTarget, onClear, onRefresh }: {
   graph: WorkflowGraph;
   snapshot?: Snapshot;
+  projects: FeatureProject[];
   selected: string | null;
   nodeState?: NodeState;
   nodeControls?: ReactNode;
@@ -209,6 +245,8 @@ export function RunInspector({ graph, snapshot, selected, nodeState, nodeControl
   const events = (snapshot?.events ?? []).filter((event) => !selected || event.node_id === selected);
   const active = artifacts.find(({ id }) => id === activeArtifact);
   const listedArtifacts = [...artifacts].reverse();
+  const featureProject = snapshot?.run.inputs?._sdlc_feature?.project;
+  const prAvailable = !!featureProject && projects.some(({ id, draft_pr }) => id === featureProject && draft_pr);
 
   useEffect(() => {
     if (selected) setTab("Trace");
@@ -256,6 +294,7 @@ export function RunInspector({ graph, snapshot, selected, nodeState, nodeControl
       <div className="inspector-body" key={tab + (selected ?? "")}>
         {!!snapshot && tab !== "Artifacts" && pending.map((approval) => (
           <ApprovalForm key={approval.id} approval={approval} runId={snapshot.run.id} artifacts={artifacts}
+            prAvailable={prAvailable}
             onArtifact={openArtifact} onDecided={() => {
               setSubmitted((ids) => [...ids, approval.id]);
               onRefresh();
@@ -290,6 +329,8 @@ export function RunInspector({ graph, snapshot, selected, nodeState, nodeControl
               <div className={`trace-icon tone-${decision.status === "approved" ? "success" : "warn"}`}><LockKeyhole size={12} /></div>
               <div><strong>{decision.status === "rejected" ? "Declined" : decision.status}</strong>
                 {decision.actor && <small>{decision.actor}{decision.reason ? ` · ${decision.reason}` : ""}</small>}
+                {decision.status === "approved" && decision.handoff &&
+                  <small>{handoffLabels[decision.handoff]}</small>}
               </div>
               {decision.decided_at && <time dateTime={decision.decided_at}>{timeLabel(decision.decided_at)}</time>}
             </li>)}

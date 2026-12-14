@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useRef, useState } from "react";
 import { api, runnerLabels, type ModelChoice, type Runner, type RunnerOption, type Snapshot } from "./api";
 import { NodeModelConfig, usesRunner } from "./NodeModelConfig";
 
@@ -25,6 +25,12 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const timedOut = last?.data.code === "runner_timeout";
   const step = nodeId ? run.graph.nodes[nodeId]?.label ?? nodeId : null;
   const canRetry = !!previous?.spec && !previous.resume && "review_route" in run.graph.nodes;
+  const terminal = run.error?.match(/^Workflow reached terminal ([a-z_]+)\.$/)?.[1];
+  // Mirrors the server's continuation rules: snapshot stages carry no reusable work,
+  // and a terminal only continues when the stage before it still has evidence to reuse.
+  const canProceed = !!previous?.spec && !previous.resume && "intake" in run.graph.nodes &&
+    (nodeId ? !["intake", "baseline"].includes(nodeId) :
+      !!terminal && ["evidence_failed", "decision_expired", "declined"].includes(terminal));
   const available = runners.some((option) => option.id === runner && option.available);
   const modelBackedFailure = nodeId && usesRunner(run.graph.nodes[nodeId]);
   const modelOverride = modelChoices[runner];
@@ -32,19 +38,21 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const selectedModel = modelOverride === undefined ? originalChoice : modelOverride ?? undefined;
   const timeOptions = [...new Set([600, 1200, 1800, 2700, 3600, ...(timeout ? [timeout] : [])])].sort((a, b) => a - b);
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function submit(mode: "proceed" | "retry") {
     if (!canRetry || !available || busy) return;
     setBusy(true);
     setError(null);
     const overrides = modelBackedFailure && nodeId && modelOverride !== undefined ? { [nodeId]: modelOverride } : {};
-    const key = JSON.stringify([runner, timeout, overrides]);
+    const key = JSON.stringify([mode, runner, timeout, overrides]);
     if (retry.current?.key !== key) retry.current = { key, id: crypto.randomUUID() };
     try {
-      const next = await api.retryFeature(run.id, runner, timeout || null, retry.current.id, overrides);
+      const next = mode === "proceed"
+        ? await api.proceedRun(run.id, runner, timeout || null, retry.current.id, overrides)
+        : await api.retryFeature(run.id, runner, timeout || null, retry.current.id, overrides);
       onRetry(next.id);
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Could not retry the feature.");
+      setError(error instanceof Error ? error.message :
+        mode === "proceed" ? "Could not continue the feature." : "Could not retry the feature.");
     } finally {
       setBusy(false);
     }
@@ -61,7 +69,10 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
       {nodeId && <button className="button" type="button" onClick={() => onInspect(nodeId)}>View failed step</button>}
       {onEdit && <button className="button" type="button" disabled={busy} onClick={onEdit}>Edit requirements</button>}
     </div>
-    {canRetry && <form onSubmit={submit}>
+    {canRetry && <form onSubmit={(event) => {
+      event.preventDefault();
+      void submit(canProceed ? "proceed" : "retry");
+    }}>
       <label>Retry runner<select value={runner} disabled={busy} onChange={(event) => setRunner(event.target.value as Runner)}>
         {!runners.some(({ id }) => id === originalRunner) && <option value={originalRunner}>{runnerLabels[originalRunner]} · unavailable</option>}
         {runners.map((option) => <option key={option.id} value={option.id} disabled={!option.available}>
@@ -72,16 +83,26 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
         <option value={0}>Host default</option>
         {timeOptions.map((seconds) => <option key={seconds} value={seconds}>{seconds % 60 === 0 ? `${seconds / 60} minutes` : `${seconds} seconds`}</option>)}
       </select></label>
-      <button className="button primary" disabled={!available || busy} type="submit">{busy ? "Starting…" : "Retry from start"}</button>
+      <div className="openspec-selection-actions">
+        <button className={canProceed ? "button primary" : "button"} disabled={!canProceed || !available || busy} type="button"
+          onClick={() => void submit("proceed")}>
+          {busy ? "Starting…" : `Proceed from ${step ?? "last step"}`}
+        </button>
+        <button className={canProceed ? "button" : "button primary"} disabled={!available || busy} type="button"
+          onClick={() => void submit("retry")}>
+          {busy ? "Starting…" : "Retry from start"}
+        </button>
+      </div>
+      {!canProceed && <p className="feature-note">This failure can’t be continued from its last step; retry from the start instead.</p>}
       {modelBackedFailure && <div className="retry-model-panel">
         <button className="button" type="button" aria-expanded={showModelPicker} disabled={busy}
           onClick={() => setShowModelPicker((open) => !open)}>{showModelPicker ? "Hide model settings" : "Change model and effort"}</button>
         {selectedModel && <p className="feature-note">{selectedModel.model}{selectedModel.effort ? ` · ${selectedModel.effort}` : ""}</p>}
         {showModelPicker && <NodeModelConfig key={runner} runner={runner} available={available} disabled={busy}
-          choice={selectedModel} hint={`Applies to ${step} in the retry. Other steps keep their original models unless you switch runners.`}
+          choice={selectedModel} hint={`Applies to ${step} in the new run. Other steps keep their original models unless you switch runners.`}
           onChange={(choice) => setModelChoices((current) => ({ ...current, [runner]: choice ?? null }))} />}
       </div>}
-      <p className="feature-note">Creates a new run from the same spec and base commit. Baseline checks run again.</p>
+      <p className="feature-note">Proceed continues at {step ?? "the last step"} and reuses this run’s completed design, code and checks. Retry starts over from the requirements. Both re-verify the base commit and baseline checks.</p>
     </form>}
     {error && <p className="feature-note" role="alert">{error}</p>}
   </section>;

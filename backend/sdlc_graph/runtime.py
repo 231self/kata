@@ -45,6 +45,8 @@ __all__ = [
 _QUEUE_NAME = "sdlc-graph-runs"
 _WORKFLOW_NAME = "sdlc-graph-run"
 _SERIALIZATION = WorkflowSerializationFormat.PORTABLE
+# Reserved input key: completed node outputs carried into a continuation run.
+SEED_INPUT = "_sdlc_seed_outputs"
 _store: RunStore | None = None
 _client: DBOSClient | None = None
 _work_root: Path | None = None
@@ -168,7 +170,13 @@ def start_run(
 
 
 def approve_run(
-    run_id: str, approval_id: str, *, approved: bool, actor: str, reason: str = ""
+    run_id: str,
+    approval_id: str,
+    *,
+    approved: bool,
+    actor: str,
+    reason: str = "",
+    handoff: str | None = None,
 ) -> None:
     assert _client is not None
     client = _client
@@ -186,7 +194,7 @@ def approve_run(
     get_store().decide_approval(
         run_id,
         approval_id,
-        {"approved": approved, "actor": actor, "reason": reason},
+        {"approved": approved, "actor": actor, "reason": reason, "handoff": handoff},
         notify,
     )
 
@@ -277,6 +285,12 @@ class WalkState:
             self.new_artifacts.extend(branch["new_artifacts"])
             joined_frontier.extend(branch["frontier"])
         self.frontier = list(dict.fromkeys(joined_frontier))
+
+
+def _initial_state(inputs: dict) -> WalkState:
+    """Start a continuation run with the source run's completed node outputs."""
+    seeded = inputs.get(SEED_INPUT)
+    return WalkState(deepcopy(seeded) if isinstance(seeded, dict) else {}, [], [])
 
 
 @DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=0.25)
@@ -408,9 +422,13 @@ async def _action_attempt(
             span.set_attribute("workflow.node.status", "stopped")
             return {"stopped": True}
         except Exception as exc:  # noqa: BLE001 - action plug-in boundary
-            # Handler exceptions may include command output or credentials. Project its type only.
+            # Only exceptions that explicitly mark a bounded, redacted message as public
+            # may expose diagnostic detail through the run event.
             span.set_attribute("workflow.node.status", "failed")
-            return {"error": type(exc).__name__}
+            result = {"error": type(exc).__name__}
+            if diagnostic := getattr(exc, "public_message", None):
+                result["detail"] = str(diagnostic)[:10_000]
+            return result
         span.set_attribute("workflow.node.status", "succeeded")
         return payload
 
@@ -470,12 +488,17 @@ async def _run_action(
                     code="runner_timeout",
                 )
             if result["error"] == "HarnessError":
-                raise ExecutionFailure(
-                    f"{node.label} could not finish in the coding runner.",
-                    code="runner_failed",
+                detail = result.get("detail")
+                message = (
+                    f"{node.label} coding runner failed: {detail}"
+                    if detail
+                    else f"{node.label} coding runner failed."
                 )
+                raise ExecutionFailure(message, code="runner_failed")
+            detail = result.get("detail")
+            suffix = f": {detail}" if detail else ""
             raise ExecutionFailure(
-                f"Node {node_id} failed after {attempt} attempt(s) ({result['error']})."
+                f"Node {node_id} failed after {attempt} attempt(s) ({result['error']}){suffix}."
             )
         await _event(
             run_id,
@@ -729,7 +752,7 @@ async def _walk(
 @DBOS.workflow(name=_WORKFLOW_NAME, serialization_type=_SERIALIZATION)
 async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
     graph = WorkflowGraph.model_validate(graph_data)
-    state = WalkState({}, [], [])
+    state = _initial_state(inputs)
     await _started(run_id)
     try:
         result = await _walk(

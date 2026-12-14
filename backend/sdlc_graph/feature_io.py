@@ -12,12 +12,17 @@ from contextlib import suppress
 from pathlib import Path
 from typing import BinaryIO
 
-from .harness import WorktreeHarness
+from .harness import HarnessError, WorktreeHarness
 from .run_stop import StopRequested, check_stop, poll_timeout, wait
 
 
 class FeatureInfrastructureError(RuntimeError):
     """A configured feature tool could not complete its operation."""
+
+    def __init__(self, message: str) -> None:
+        # Fixed operator-facing text; never raw command output or credentials.
+        self.public_message = message
+        super().__init__(message)
 
 
 def resolve_check_image(image: str) -> str:
@@ -298,3 +303,148 @@ def publish_draft(
     if url := find_pr():
         return url
     raise FeatureInfrastructureError("GitHub did not confirm the draft pull request")
+
+
+def _verified_patch(checkout: Path, patch: Path, expected_sha: str) -> None:
+    """Check that the stored patch still matches its digest and fits the checkout."""
+    git = WorktreeHarness._git
+    try:
+        content = patch.read_bytes()
+    except OSError:
+        raise FeatureInfrastructureError(
+            "The verified patch is no longer stored for this run"
+        ) from None
+    if not content or hashlib.sha256(content).hexdigest() != expected_sha:
+        raise FeatureInfrastructureError(
+            "The stored patch does not match the verified candidate"
+        )
+    try:
+        top = git(checkout, "rev-parse", "--show-toplevel")
+    except HarnessError:
+        raise FeatureInfrastructureError(
+            "The source workspace is no longer a Git checkout"
+        ) from None
+    if Path(os.fsdecode(top.strip())).resolve() != checkout.resolve():
+        raise FeatureInfrastructureError(
+            "The source workspace must be the root of its Git checkout"
+        )
+
+
+def _patch_files(checkout: Path, patch: Path) -> list[str]:
+    try:
+        stats = WorktreeHarness._git(
+            checkout, "apply", "--numstat", str(patch)
+        ).decode("utf-8", "replace")
+    except HarnessError:
+        return []
+    files: list[str] = []
+    for line in stats.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) == 3:
+            path = parts[2].strip().strip('"')
+            if path and path not in files:
+                files.append(path)
+    return files
+
+
+def apply_patch(checkout: Path, patch: Path, *, expected_sha: str) -> dict:
+    """Apply the verified candidate patch to the source checkout's working tree.
+
+    The stored patch must still hash to the verified digest and every hunk must
+    apply cleanly on top of the registered checkout; nothing is committed.
+    """
+    git = WorktreeHarness._git
+    _verified_patch(checkout, patch, expected_sha)
+    try:
+        git(checkout, "apply", "--check", "--whitespace=nowarn", str(patch))
+    except HarnessError:
+        raise FeatureInfrastructureError(
+            "The verified patch does not apply cleanly to the source workspace; "
+            "local edits may conflict with it"
+        ) from None
+    files = _patch_files(checkout, patch)
+    try:
+        git(checkout, "apply", "--whitespace=nowarn", str(patch))
+    except HarnessError:
+        raise FeatureInfrastructureError(
+            "The verified patch could not be written into the source workspace"
+        ) from None
+    return {"files": files, "patch_sha256": expected_sha}
+
+
+def apply_and_commit(
+    checkout: Path,
+    patch: Path,
+    *,
+    expected_sha: str,
+    branch: str,
+    candidate_sha: str,
+    title: str,
+    run_id: str,
+) -> dict:
+    """Apply the verified patch and create one local commit on the base branch.
+
+    The checkout must be on the base branch with no modified or staged tracked
+    files. The commit records the verified candidate provenance; untracked files
+    are left alone.
+    """
+    git = WorktreeHarness._git
+    if branch.startswith("jj:"):
+        raise FeatureInfrastructureError(
+            "Apply and commit requires a Git branch as the project base branch"
+        )
+    _verified_patch(checkout, patch, expected_sha)
+    try:
+        current = git(checkout, "symbolic-ref", "--quiet", "--short", "HEAD")
+    except HarnessError:
+        raise FeatureInfrastructureError(
+            "The source workspace has a detached HEAD; check out the base branch first"
+        ) from None
+    if os.fsdecode(current.strip()) != branch:
+        raise FeatureInfrastructureError(
+            f"The source workspace is on a different branch than {branch}; "
+            f"check out {branch} before applying and committing"
+        )
+    try:
+        dirty = git(checkout, "status", "--porcelain", "--untracked-files=no")
+    except HarnessError:
+        raise FeatureInfrastructureError(
+            "Could not inspect the source workspace before applying the patch"
+        ) from None
+    if dirty.strip():
+        raise FeatureInfrastructureError(
+            "Apply and commit requires a clean source workspace; commit, stash, "
+            "or discard tracked local edits first"
+        )
+    try:
+        git(checkout, "apply", "--check", "--whitespace=nowarn", str(patch))
+    except HarnessError:
+        raise FeatureInfrastructureError(
+            "The verified patch does not apply cleanly to the source workspace"
+        ) from None
+    files = _patch_files(checkout, patch)
+    applied = False
+    try:
+        git(checkout, "apply", "--index", "--whitespace=nowarn", str(patch))
+        applied = True
+        message = (
+            f"{title}\n\n"
+            f"Verified candidate: {candidate_sha}\n"
+            f"Feature run: {run_id}\n"
+        )
+        git(checkout, "commit", "-m", message)
+        commit = os.fsdecode(git(checkout, "rev-parse", "HEAD").strip())
+    except HarnessError:
+        if applied:
+            try:
+                git(checkout, "reset", "--hard", "HEAD")
+            except HarnessError:
+                pass
+        raise FeatureInfrastructureError(
+            "Could not commit the verified patch; the source workspace was restored"
+        ) from None
+    return {
+        "files": files,
+        "patch_sha256": expected_sha,
+        "commit_sha": commit,
+    }

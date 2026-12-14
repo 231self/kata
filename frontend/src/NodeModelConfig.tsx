@@ -5,8 +5,9 @@ export function usesRunner(node?: NodeSpec): boolean {
   return node?.kind === "action" && ["feature_plan", "feature_implement", "feature_review", "feature_repair"].includes(node.handler ?? "");
 }
 
-export function NodeModelConfig({ runner, available, choice, onChange, disabled = false, hint = "Applies to this step when you start the feature. An active run can’t be changed." }: {
+export function NodeModelConfig({ runner, available, choice, onChange, disabled = false, hint = "Applies to this step when you start the feature. An active run can’t be changed.", ariaLabel = "Node model settings" }: {
   runner: Runner;
+  ariaLabel?: string;
   available: boolean;
   choice?: ModelChoice;
   disabled?: boolean;
@@ -29,7 +30,7 @@ export function NodeModelConfig({ runner, available, choice, onChange, disabled 
   }, [runner, available, reload]);
 
   const selected = models?.find((item) => item.id === choice?.model);
-  return <section className="node-model-config" aria-label="Node model settings">
+  return <section className="node-model-config" aria-label={ariaLabel}>
     <p>Model for this step · {runnerLabels[runner]}</p>
     {!available ? <p className="feature-note">Select an available runner in Feature delivery.</p> :
       error ? <><p className="feature-note" role="alert">{error}</p><button className="button" type="button" onClick={() => {

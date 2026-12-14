@@ -293,7 +293,8 @@ export function App() {
           }} />}
         {featureWorkflow && launchGraph && !runId && <div hidden={editingFlow}>
           <FeatureIntake projects={featureProjects} runners={runners} runner={featureRunner} onRunner={setFeatureRunner}
-            nodeModels={nodeModels} roots={workspaceRoots} initialDraft={recoveryDraft}
+            nodeModels={nodeModels} onNodeModels={(models) => setModelDrafts((current) => ({ ...current, [modelKey]: models }))}
+            roots={workspaceRoots} initialDraft={recoveryDraft}
             flow={launchGraph} error={featureError} onProject={(project) => {
               setFeatureProjects((items) => [...items.filter(({ id }) => id !== project.id), project]);
             }} onRun={selectRun} />
@@ -329,7 +330,7 @@ export function App() {
                 {current && <span className="footer-count">{current.run.step_count} durable steps</span>}
               </div>
             </section>
-            <RunInspector key={runId ?? "preview"} graph={graph} snapshot={current} selected={selected}
+            <RunInspector key={runId ?? "preview"} graph={graph} snapshot={current} projects={featureProjects} selected={selected}
               nodeState={selected ? state.states[selected] : undefined} inspectionTarget={inspectionTarget} onClear={() => pickNode(null)}
               nodeControls={selected && usesRunner(graph.nodes[selected]) ? (runId ?
                 current && <p className="node-model-readout">{runNodeModel ? `${runNodeModel.model}${runNodeModel.effort ? ` · ${runNodeModel.effort}` : ""}` : "Runner default model"}</p> :

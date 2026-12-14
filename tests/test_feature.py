@@ -9,6 +9,7 @@ import tarfile
 import time
 from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
@@ -16,7 +17,11 @@ from fastapi.testclient import TestClient
 from sdlc_graph import feature, feature_io
 from sdlc_graph.api import app
 from sdlc_graph.feature import (
+    FeatureActions,
+    FeatureProject,
     Plan,
+    _finding_limit,
+    _review_diff_chunks,
 )
 from sdlc_graph.feature_flows import FEATURE_GRAPH
 from sdlc_graph.feature_review import CandidateReview, checklist
@@ -24,6 +29,271 @@ from sdlc_graph.harness import WorktreeHarness
 from sdlc_graph.runners import NativeHarness
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+
+
+def test_review_diff_chunks_cover_large_file_sets(tmp_path, monkeypatch):
+    repo = tmp_path / "features" / "chunk-review" / "repository.git"
+    repo.mkdir(parents=True)
+    git = WorktreeHarness._git
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Review test")
+    git(repo, "config", "user.email", "review@example.invalid")
+    files = repo / "src"
+    files.mkdir()
+    for index in range(43):
+        (files / f"module_{index:02}.ts").write_text(
+            "\n".join(f"export const value_{index}_{line} = {line};" for line in range(45)) + "\n"
+        )
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Base")
+    base = git(repo, "rev-parse", "HEAD").strip().decode()
+    for index in range(43):
+        path = files / f"module_{index:02}.ts"
+        additions = "\n".join(
+            f"export const added_{index}_{line} = {line};" for line in range(35)
+        )
+        path.write_text(path.read_text() + additions + "\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Large candidate")
+    candidate = git(repo, "rev-parse", "HEAD").strip().decode()
+    requests = []
+
+    class FakeRunner:
+        def inspect(self, request, schema):
+            assert schema is CandidateReview
+            requests.append(request)
+            # Every chunk independently finds the same anchor with different
+            # wording; the reviewer must return it once.
+            return CandidateReview.model_validate(
+                {
+                    "findings": [
+                        {
+                            "criterion": "AC-01",
+                            "evidence": {
+                                "path": "src/module_00.ts",
+                                "line": 1,
+                                "quote": "export const value_0_0 = 0;",
+                            },
+                            "requested_outcome": f"Preserve the contract ({len(requests)}).",
+                            "constraint": None,
+                        }
+                    ]
+                }
+            )
+
+    monkeypatch.setattr(FeatureActions, "runner", property(lambda _: FakeRunner()))
+    action = FeatureActions(
+        "chunk-review",
+        "root/acceptance",
+        1,
+        tmp_path,
+        {
+            "base_sha": base,
+            "review_policy": 2,
+            "spec": {"title": "Review", "brief": "Review chunks", "acceptance": ["Check all files"]},
+        },
+        {"implement": {"commit_sha": candidate}},
+    )
+    result = action._structured_review("acceptance")
+    assert len(requests) > 1
+    assert all(len(request.prompt.encode()) < 26_000 for request in requests)
+    assert all("Changed files in the complete candidate" in request.prompt for request in requests)
+    assert result.output["diff_chunks"] == len(requests)
+    assert result.output["status"] == "block"
+    assert len(result.output["findings"]) == 1
+    assert result.output["findings"][0]["evidence"]["line"] == 1
+
+
+def test_review_diff_chunks_cover_large_single_file():
+    lines = [b"diff --git a/file.txt b/file.txt\n", b"index 000..111 100644\n",
+             b"--- a/file.txt\n", b"+++ b/file.txt\n", b"@@ -1 +1 @@\n"]
+    lines.extend(f"+unique-line-{index:05d}-payload\n".encode() for index in range(2000))
+    chunks = _review_diff_chunks(b"".join(lines), limit=1200)
+    assert len(chunks) > 1
+    assert all(len(chunk) <= 1200 for chunk in chunks)
+    joined = b"".join(chunks)
+    for index in (0, 999, 1999):
+        assert f"+unique-line-{index:05d}-payload".encode() in joined
+
+
+def test_review_finding_limit_scales_with_chunked_reviews():
+    # A single-diff review keeps its original budget; chunked reviews scale up,
+    # but stay within what the repair prompt can carry.
+    assert _finding_limit(1) == 12
+    assert _finding_limit(3) == 18
+    assert _finding_limit(8) == 48
+    assert _finding_limit(100) == 48
+
+
+def test_project_policy_accepts_full_repository_scope(tmp_path):
+    project = FeatureProject.model_validate(
+        {
+            "name": "Stratus",
+            "checkout": tmp_path,
+            "base_branch": "jj:@-",
+            "allowed_paths": ["*"],
+            "check_image": "python:3.12-alpine",
+            "checks": [{"name": "Smoke", "argv": ["true"]}],
+        }
+    )
+    assert project.allowed_paths == ["*"]
+
+
+def _source_checkout_with_candidate(tmp_path: Path) -> tuple[Path, Path, str]:
+    source = tmp_path / "source"
+    source.mkdir()
+    git = WorktreeHarness._git
+    git(source, "init", "-b", "main")
+    (source / "modules").mkdir()
+    (source / "modules" / "example.py").write_text("VALUE = 1\n")
+    (source / "notes.txt").write_text("keep me\n")
+    git(source, "add", ".")
+    git(source, "commit", "-m", "Base")
+    target = source / "modules" / "example.py"
+    target.write_text("VALUE = 2\n")
+    content = git(source, "diff", "--binary", "--no-ext-diff")
+    target.write_text("VALUE = 1\n")
+    # The patch lives outside the checkout so applying it adds no stray files.
+    patch = tmp_path / "candidate.patch"
+    patch.write_bytes(content)
+    return source, patch, hashlib.sha256(content).hexdigest()
+
+
+def test_apply_patch_lands_the_verified_diff_on_the_source_workspace(tmp_path):
+    source, patch, digest = _source_checkout_with_candidate(tmp_path)
+    git = WorktreeHarness._git
+    base = git(source, "rev-parse", "HEAD").strip()
+    # An unrelated local edit must survive the handoff.
+    (source / "notes.txt").write_text("local edit\n")
+    applied = feature_io.apply_patch(source, patch, expected_sha=digest)
+    assert applied == {"files": ["modules/example.py"], "patch_sha256": digest}
+    assert (source / "modules" / "example.py").read_text() == "VALUE = 2\n"
+    assert (source / "notes.txt").read_text() == "local edit\n"
+    status = git(source, "status", "--porcelain").decode().splitlines()
+    assert status == [" M modules/example.py", " M notes.txt"]
+    assert git(source, "rev-parse", "HEAD").strip() == base
+
+
+def test_apply_patch_refuses_conflicting_local_edits(tmp_path):
+    source, patch, digest = _source_checkout_with_candidate(tmp_path)
+    (source / "modules" / "example.py").write_text("VALUE = 99\n")
+    with pytest.raises(
+        feature_io.FeatureInfrastructureError, match="does not apply cleanly"
+    ):
+        feature_io.apply_patch(source, patch, expected_sha=digest)
+    assert (source / "modules" / "example.py").read_text() == "VALUE = 99\n"
+
+
+def test_apply_patch_validates_the_patch_and_checkout(tmp_path):
+    source, patch, digest = _source_checkout_with_candidate(tmp_path)
+    with pytest.raises(
+        feature_io.FeatureInfrastructureError, match="no longer stored"
+    ):
+        feature_io.apply_patch(source, tmp_path / "missing.patch", expected_sha=digest)
+    with pytest.raises(
+        feature_io.FeatureInfrastructureError, match="does not match"
+    ):
+        feature_io.apply_patch(source, patch, expected_sha="0" * 64)
+    with pytest.raises(
+        feature_io.FeatureInfrastructureError, match="root of its Git checkout"
+    ):
+        feature_io.apply_patch(source / "modules", patch, expected_sha=digest)
+    assert (source / "modules" / "example.py").read_text() == "VALUE = 1\n"
+
+
+def test_apply_and_commit_creates_a_local_commit_on_the_base_branch(tmp_path):
+    source, patch, digest = _source_checkout_with_candidate(tmp_path)
+    git = WorktreeHarness._git
+    base = git(source, "rev-parse", "HEAD").strip().decode()
+    (source / "untracked.txt").write_text("leave me\n")
+    committed = feature_io.apply_and_commit(
+        source,
+        patch,
+        expected_sha=digest,
+        branch="main",
+        candidate_sha="c" * 40,
+        title="Set the example target",
+        run_id="run-1",
+    )
+    assert committed["files"] == ["modules/example.py"]
+    assert committed["patch_sha256"] == digest
+    assert committed["commit_sha"] != base
+    assert git(source, "rev-parse", "HEAD").strip().decode() == committed["commit_sha"]
+    assert git(source, "rev-parse", "HEAD^").strip().decode() == base
+    assert (source / "modules" / "example.py").read_text() == "VALUE = 2\n"
+    assert (source / "notes.txt").read_text() == "keep me\n"
+    assert (source / "untracked.txt").read_text() == "leave me\n"
+    assert git(source, "status", "--porcelain").decode().splitlines() == [
+        "?? untracked.txt"
+    ]
+    message = git(source, "log", "-1", "--format=%B").decode()
+    assert "Set the example target" in message
+    assert f"Verified candidate: {'c' * 40}" in message
+    assert "Feature run: run-1" in message
+
+
+def test_apply_and_commit_refuses_dirty_or_wrong_branch(tmp_path):
+    source, patch, digest = _source_checkout_with_candidate(tmp_path)
+    git = WorktreeHarness._git
+    base = git(source, "rev-parse", "HEAD").strip().decode()
+    (source / "modules" / "example.py").write_text("VALUE = 99\n")
+    options = {
+        "expected_sha": digest,
+        "candidate_sha": "c" * 40,
+        "title": "Set the example target",
+        "run_id": "run-1",
+    }
+    with pytest.raises(
+        feature_io.FeatureInfrastructureError, match="requires a clean source"
+    ):
+        feature_io.apply_and_commit(source, patch, branch="main", **options)
+    assert (source / "modules" / "example.py").read_text() == "VALUE = 99\n"
+    assert git(source, "rev-parse", "HEAD").strip().decode() == base
+
+    git(source, "checkout", "--", "modules/example.py")
+    git(source, "checkout", "-b", "feature")
+    with pytest.raises(
+        feature_io.FeatureInfrastructureError, match="different branch than main"
+    ):
+        feature_io.apply_and_commit(source, patch, branch="main", **options)
+    git(source, "checkout", "--detach")
+    with pytest.raises(
+        feature_io.FeatureInfrastructureError, match="detached HEAD"
+    ):
+        feature_io.apply_and_commit(source, patch, branch="main", **options)
+    with pytest.raises(
+        feature_io.FeatureInfrastructureError, match="requires a Git branch"
+    ):
+        feature_io.apply_and_commit(source, patch, branch="jj:@-", **options)
+    assert git(source, "rev-parse", "HEAD").strip().decode() == base
+
+
+def test_apply_and_commit_restores_checkout_when_commit_fails(tmp_path, monkeypatch):
+    source, patch, digest = _source_checkout_with_candidate(tmp_path)
+    real = WorktreeHarness._git
+    base = real(source, "rev-parse", "HEAD").strip().decode()
+
+    def git(repo, *args, **kwargs):
+        if args and args[0] == "commit":
+            raise feature.HarnessError("commit failed")
+        return real(repo, *args, **kwargs)
+
+    monkeypatch.setattr(WorktreeHarness, "_git", staticmethod(git))
+    with pytest.raises(
+        feature_io.FeatureInfrastructureError, match="source workspace was restored"
+    ):
+        feature_io.apply_and_commit(
+            source,
+            patch,
+            expected_sha=digest,
+            branch="main",
+            candidate_sha="c" * 40,
+            title="Set the example target",
+            run_id="run-1",
+        )
+    assert (source / "modules" / "example.py").read_text() == "VALUE = 1\n"
+    assert real(source, "status", "--porcelain") == b""
+    assert real(source, "rev-parse", "HEAD").strip().decode() == base
 
 
 def test_unregistered_feature_is_unavailable(monkeypatch):
@@ -54,7 +324,15 @@ def _wait_for(client, run_id, status):
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "scenario",
-    ["repair", "disagreement", "evidence", "check_infrastructure", "source_changed"],
+    [
+        "repair",
+        "disagreement",
+        "evidence",
+        "check_infrastructure",
+        "source_changed",
+        "apply_handoff",
+        "commit_handoff",
+    ],
 )
 def test_feature_review_routing(monkeypatch, tmp_path, database_url, scenario):
     source = tmp_path / "source"
@@ -126,7 +404,11 @@ def test_feature_review_routing(monkeypatch, tmp_path, database_url, scenario):
             finding["requested_outcome"] = (
                 "Keep the comment" if acceptance else "Omit the comment"
             )
-        elif not (scenario == "repair" and acceptance and "#" not in code):
+        elif not (
+            scenario in {"repair", "apply_handoff", "commit_handoff"}
+            and acceptance
+            and "#" not in code
+        ):
             if scenario == "disagreement":
                 assert (
                     '"version": 2' in request.prompt
@@ -140,7 +422,11 @@ def test_feature_review_routing(monkeypatch, tmp_path, database_url, scenario):
             feedback = request.prompt.partition(
                 "Fix these findings on the current candidate: "
             )[2]
-            content = "VALUE = 0\n" if scenario == "repair" else "VALUE = 2\n"
+            content = (
+                "VALUE = 0\n"
+                if scenario in {"repair", "apply_handoff", "commit_handoff"}
+                else "VALUE = 2\n"
+            )
             if "Acceptance suite" in feedback:
                 content = "VALUE = 2\n"
             if "explanatory comment" in feedback:
@@ -248,6 +534,35 @@ def test_feature_review_routing(monkeypatch, tmp_path, database_url, scenario):
             assert "package" not in failed["result"]["outputs"]
             assert client.get(f"{base_path}/feature-patch").status_code == 404
             if scenario == "check_infrastructure":
+                # Continue from the failing gate instead of redoing the whole run.
+                proceed = client.post(
+                    f"{base_path}/proceed",
+                    json={"request_id": str(uuid4()), "runner": "pi"},
+                )
+                assert proceed.status_code == 202, proceed.text
+                continued_id = proceed.json()["id"]
+                assert continued_id != run_id
+                continued = _wait_for(client, continued_id, "failed")
+                assert "evidence_failed" in continued["error"]
+                assert set(continued["inputs"]["_sdlc_seed_outputs"]) == {
+                    "plan",
+                    "implement",
+                    "checks",
+                }
+                assert (
+                    continued["result"]["outputs"]["implement"]["commit_sha"]
+                    == failed["result"]["outputs"]["implement"]["commit_sha"]
+                )
+                continued_events = client.get(
+                    f"/api/runs/{continued_id}/events"
+                ).json()
+                started = {
+                    event["node_id"]
+                    for event in continued_events
+                    if event["kind"] == "node.started"
+                }
+                assert "checks" in started
+                assert "plan" not in started and "implement" not in started
                 return
             candidate = failed["result"]["outputs"]["implement"]["commit_sha"]
             digest = checklist(request["spec"]["acceptance"])["digest"]
@@ -413,11 +728,36 @@ def test_feature_review_routing(monkeypatch, tmp_path, database_url, scenario):
         (approval,) = client.get(f"{base_path}/approvals").json()
         assert approval["artifact_ids"] == [handoff["id"]]
         assert approval["node_id"] == "outcome_review"
+        assert approval["handoff"] is None
+        if scenario in {"apply_handoff", "commit_handoff"}:
+            # The patch can only land where the source checkout is clean.
+            git(source, "checkout", "--", "modules/example.py")
+            decision = {
+                "approved": True,
+                "actor": "Fixture reviewer",
+                "handoff": "apply" if scenario == "apply_handoff" else "commit",
+            }
+        else:
+            # A handoff the project policy cannot honor is rejected before recording.
+            unavailable = client.post(
+                f"{base_path}/approvals/{approval['id']}",
+                json={"approved": True, "actor": "Fixture reviewer", "handoff": "pr"},
+            )
+            assert unavailable.status_code == 409
+            decision = {"approved": True, "actor": "Fixture reviewer"}
         accepted = client.post(
-            f"{base_path}/approvals/{approval['id']}",
-            json={"approved": True, "actor": "Fixture reviewer"},
+            f"{base_path}/approvals/{approval['id']}", json=decision
         )
         assert accepted.status_code == 202
+        if scenario in {"apply_handoff", "commit_handoff"}:
+            [recorded] = [
+                row
+                for row in client.get(f"{base_path}/approvals").json()
+                if row["id"] == approval["id"]
+            ]
+            assert recorded["handoff"] == (
+                "apply" if scenario == "apply_handoff" else "commit"
+            )
         _wait_for(client, run_id, "succeeded")
         (outcome,) = [
             artifact
@@ -426,9 +766,48 @@ def test_feature_review_routing(monkeypatch, tmp_path, database_url, scenario):
         ]
         assert outcome["data"]["commit_sha"] == candidate["data"]["commit_sha"]
         assert outcome["data"]["approval_id"] == approval["id"]
+        assert outcome["data"]["handoff"] == (
+            "apply"
+            if scenario == "apply_handoff"
+            else "commit"
+            if scenario == "commit_handoff"
+            else "patch"
+        )
+        assert outcome["uri"].endswith("/feature-patch")
+        if scenario == "apply_handoff":
+            assert outcome["data"]["applied"] == {
+                "files": ["modules/example.py"],
+                "patch_sha256": candidate["data"]["patch_sha256"],
+            }
+        if scenario == "commit_handoff":
+            committed = outcome["data"]["committed"]
+            assert committed["files"] == ["modules/example.py"]
+            assert committed["patch_sha256"] == candidate["data"]["patch_sha256"]
+            assert committed["commit_sha"] != base
+            assert (
+                git(source, "rev-parse", "HEAD").strip().decode()
+                == committed["commit_sha"]
+            )
 
+    if scenario == "commit_handoff":
+        # The approved patch is committed on the base branch with a clean tree.
+        assert git(source, "rev-parse", "HEAD").strip().decode() != base
+        assert (source / "modules" / "example.py").read_text() == (
+            "# Required feature value\nVALUE = 2\n"
+        )
+        assert git(source, "status", "--porcelain") == b""
+        return
     assert git(source, "rev-parse", "HEAD").strip() == base
-    assert (source / "modules" / "example.py").read_text() == "VALUE = 99\n"
+    if scenario == "apply_handoff":
+        # The approved patch landed in the source checkout without a commit.
+        assert (source / "modules" / "example.py").read_text() == (
+            "# Required feature value\nVALUE = 2\n"
+        )
+        assert git(source, "status", "--porcelain").decode().splitlines() == [
+            " M modules/example.py"
+        ]
+    else:
+        assert (source / "modules" / "example.py").read_text() == "VALUE = 99\n"
 
 
 def test_check_container_uses_no_candidate_host_mounts(monkeypatch, tmp_path):

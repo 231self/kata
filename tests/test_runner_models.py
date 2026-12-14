@@ -7,7 +7,9 @@ import pytest
 from fastapi.testclient import TestClient
 from sdlc_graph import api, runner_models, runtime
 from sdlc_graph.feature import FeatureActions
+from sdlc_graph.feature_review import CandidateReview
 from sdlc_graph.graph import load_graph
+from sdlc_graph.harness import RunnerProcessError
 from sdlc_graph.runner_models import ModelOption
 from sdlc_graph.runners import NativeHarness
 
@@ -57,9 +59,15 @@ def test_model_and_effort_reach_selected_nodes_cli(
     if runner == "codex":
         override._execute(tmp_path, "sample", sandbox="read-only")
     else:
-        override._execute(tmp_path, "sample", "none")
+        override._execute(tmp_path, "sample", "none", operation_id="run/plan/attempt-1")
     args = captured.read_text().splitlines()
     assert any(args[i : i + len(selector)] == selector for i in range(len(args)))
+    if runner != "codex":
+        assert "--session" in args
+        if runner == "pi":
+            assert "--session-dir" in args
+            assert args[args.index("--mode") + 1] == "text"
+            assert "--no-session" not in args
     default = FeatureActions(
         "test", "root/3:implement", 1, tmp_path, request, {}
     ).runner
@@ -67,6 +75,76 @@ def test_model_and_effort_reach_selected_nodes_cli(
         assert default.model is None
     else:
         assert default.choice is None
+
+
+def test_native_runner_discards_write_mode_event_output(tmp_path, monkeypatch):
+    cli = tmp_path / "runner-chatty"
+    cli.write_text("#!/bin/sh\nhead -c 9000000 /dev/zero\n")
+    cli.chmod(0o700)
+    monkeypatch.setenv("SDLC_PI_EXECUTABLE", str(cli))
+    harness = NativeHarness("pi", tmp_path, tmp_path, 10)
+    assert harness._execute(
+        tmp_path, "sample", "write", operation_id="run/implement/attempt-1"
+    ) == ""
+
+
+def test_native_runner_retries_a_transient_failure_once(tmp_path, monkeypatch):
+    counter = tmp_path / "attempts"
+    cli = tmp_path / "runner-flaky"
+    cli.write_text(
+        "#!/bin/sh\n"
+        f"n=$(cat {shlex.quote(str(counter))} 2>/dev/null || echo 0)\n"
+        f"echo $((n+1)) > {shlex.quote(str(counter))}\n"
+        "if [ \"$n\" -eq 0 ]; then echo 'provider hiccup' >&2; exit 7; fi\n"
+        "echo recovered\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setenv("SDLC_PI_EXECUTABLE", str(cli))
+    harness = NativeHarness("pi", tmp_path, tmp_path, 10)
+    reply = harness._execute(
+        tmp_path, "sample", "none", operation_id="run/x/attempt-1"
+    )
+    assert reply == "recovered"
+    assert counter.read_text().strip() == "2"
+
+
+def test_structured_runner_retries_malformed_output(tmp_path, monkeypatch):
+    counter = tmp_path / "structured-attempts"
+    cli = tmp_path / "runner-malformed"
+    cli.write_text(
+        "#!/bin/sh\n"
+        f"n=$(cat {shlex.quote(str(counter))} 2>/dev/null || echo 0)\n"
+        f"echo $((n+1)) > {shlex.quote(str(counter))}\n"
+        "if [ \"$n\" -eq 0 ]; then echo 'not json'; else echo '{\"findings\":[]}'; fi\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setenv("SDLC_PI_EXECUTABLE", str(cli))
+    harness = NativeHarness("pi", tmp_path, tmp_path, 10)
+    review = harness._structured(
+        tmp_path,
+        "Review the candidate",
+        CandidateReview,
+        "none",
+        operation_id="run/review/attempt-1",
+    )
+    assert review.findings == []
+    assert counter.read_text().strip() == "2"
+
+
+def test_native_runner_surfaces_bounded_redacted_stderr(tmp_path, monkeypatch):
+    cli = tmp_path / "runner-fails"
+    cli.write_text(
+        "#!/bin/sh\nprintf '%s\\n' 'provider unavailable; Bearer secret-token' >&2\nexit 7\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setenv("SDLC_PI_EXECUTABLE", str(cli))
+    harness = NativeHarness("pi", tmp_path, tmp_path, 10)
+    with pytest.raises(RunnerProcessError) as failure:
+        harness._execute(tmp_path, "sample", "none", operation_id="run/implement/attempt-1")
+    assert "status 7" in failure.value.public_message
+    assert "provider unavailable" in failure.value.public_message
+    assert "Bearer [REDACTED]" in failure.value.public_message
+    assert "secret-token" not in failure.value.public_message
 
 
 def test_opencode_waits_for_configured_provider_after_builtin_models(

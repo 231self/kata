@@ -42,6 +42,10 @@ from .feature import (
 from .feature_flows import (
     FEATURE_GRAPH,
     FLOW_PREFIX,
+    continuation_missing,
+    continuation_seed,
+    proceed_entry,
+    proceed_flow,
     resume_flow,
     validate_feature_flow,
 )
@@ -109,6 +113,7 @@ class ApprovalRequest(Payload):
     approved: bool = Field(strict=True)
     actor: str = Field(min_length=1, max_length=100)
     reason: str = Field(default="", max_length=1000)
+    handoff: Literal["patch", "apply", "commit", "pr"] | None = None
 
 
 class FeedbackRequest(Payload):
@@ -147,6 +152,15 @@ class FeatureRetryRequest(Payload):
 class FeatureResumeRequest(Payload):
     candidate: str = Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
     checklist_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class FeatureProceedRequest(Payload):
+    request_id: UUID
+    runner: RunnerName = DEFAULT_RUNNER
+    timeout_seconds: int | None = Field(default=None, ge=60, le=3600)
+    node_models: dict[Identifier, ModelChoice | None] = Field(
+        default_factory=dict, max_length=32
+    )
 
 
 class WorkspaceRequest(Payload):
@@ -666,6 +680,137 @@ def retry_feature(run_id: UUID, payload: FeatureRetryRequest) -> dict[str, str]:
     }
 
 
+@app.post("/api/runs/{run_id}/proceed", status_code=202)
+def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, str]:
+    """Continue a failed run from the stage that stopped it, reusing its outputs."""
+    source = require_run(run_id)
+    snapshot = source.get("inputs", {}).get(FEATURE_INPUT)
+    template = WorkflowGraph.model_validate(source["graph"])
+    if (
+        source["mode"] != "feature"
+        or source["status"] != "failed"
+        or not snapshot
+        or "resume" in snapshot
+        or "intake" not in template.nodes
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Only a failed feature run with its original input can continue from its last step.",
+        )
+    events = runtime.get_store().get_events(str(run_id))
+    failed = next(
+        (event for event in reversed(events) if event.get("kind") == "node.failed"),
+        None,
+    )
+    error = source.get("error") or ""
+    terminal = (
+        error.removeprefix("Workflow reached terminal ").rstrip(".")
+        if failed is None and error.startswith("Workflow reached terminal ")
+        else None
+    )
+    outputs = (source.get("result") or {}).get("outputs") or {}
+    entry = proceed_entry(
+        failed_node=failed.get("node_id") if failed else None,
+        terminal=terminal,
+        nodes=template.nodes,
+        outputs=outputs,
+    )
+    if entry is None:
+        raise HTTPException(
+            status_code=409,
+            detail="This run did not stop at a stage that can be continued. Retry from the start instead.",
+        )
+    proceed_id = str(
+        uuid5(NAMESPACE_URL, f"sdlc/{run_id}/proceed/{payload.request_id}")
+    )
+    if runtime.get_store().get_run(proceed_id) is not None:
+        return {"id": proceed_id}
+    if missing := continuation_missing(entry, outputs):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This run is missing the completed "
+                f"{', '.join(missing)} evidence needed to continue. "
+                "Retry from the start instead."
+            ),
+        )
+    _require_runner(payload.runner)
+    spec = FeatureSpec.model_validate(snapshot["spec"])
+    try:
+        request = intake(snapshot["project"], spec, payload.runner)
+    except (KeyError, HarnessError, FeatureConfigurationError):
+        raise HTTPException(
+            status_code=409,
+            detail="The original workspace or its base branch is unavailable. Edit the requirements to choose a workspace.",
+        ) from None
+    if any(
+        snapshot.get(key) != request[key]
+        for key in ("base_sha", "project_fingerprint")
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The base commit or workspace policy changed. Edit the requirements to start from the current baseline.",
+        )
+    workflow = proceed_flow(template, entry)
+    choices = (
+        dict(snapshot.get("node_models", {}))
+        if payload.runner == snapshot.get("runner", "codex")
+        else {}
+    )
+    for node_id, choice in payload.node_models.items():
+        node = workflow.nodes.get(node_id)
+        if node is None or node.handler not in MODEL_HANDLERS:
+            raise HTTPException(
+                status_code=422, detail=f"Node {node_id} does not use a feature model."
+            )
+        if choice is None:
+            choices.pop(node_id, None)
+        else:
+            choices[node_id] = choice.model_dump()
+    # Stages the continuation skips keep their snapshot choices only when they remain.
+    choices = {
+        node_id: choice
+        for node_id, choice in choices.items()
+        if node_id in workflow.nodes
+        and workflow.nodes[node_id].handler in MODEL_HANDLERS
+    }
+    if choices:
+        options = FeatureRequest(
+            project=snapshot["project"],
+            spec=spec,
+            runner=payload.runner,
+            node_models=choices,
+        )
+        _verify_node_models(workflow, options)
+        request["node_models"] = choices
+    if "openspec_source" in snapshot:
+        request["openspec_source"] = snapshot["openspec_source"]
+    if payload.timeout_seconds is not None:
+        request["runner_timeout_seconds"] = payload.timeout_seconds
+    candidate = next(
+        (
+            outputs[key]["commit_sha"]
+            for key in ("repair", "implement")
+            if isinstance(outputs.get(key), dict)
+            and isinstance(outputs[key].get("commit_sha"), str)
+        ),
+        None,
+    )
+    request.update(
+        review_policy=REVIEW_POLICY,
+        proceed={"source_run": str(run_id), "candidate": candidate},
+    )
+    seed = continuation_seed(outputs)
+    return {
+        "id": runtime.start_run(
+            workflow,
+            mode="feature",
+            inputs={FEATURE_INPUT: request, runtime.SEED_INPUT: seed},
+            run_id=proceed_id,
+        )
+    }
+
+
 @app.post("/api/runs/{run_id}/resume-integration", status_code=202)
 def resume_integration(run_id: UUID, payload: FeatureResumeRequest) -> dict[str, str]:
     source = require_run(run_id)
@@ -841,6 +986,8 @@ def approvals(run_id: UUID):
 
 @app.post("/api/runs/{run_id}/approvals/{approval_id}", status_code=202)
 def decide(run_id: UUID, approval_id: str, payload: ApprovalRequest) -> dict[str, str]:
+    if payload.handoff is not None:
+        _validate_handoff(str(run_id), approval_id, payload.handoff)
     try:
         runtime.approve_run(str(run_id), approval_id, **payload.model_dump())
     except KeyError as exc:
@@ -848,6 +995,47 @@ def decide(run_id: UUID, approval_id: str, payload: ApprovalRequest) -> dict[str
     except runtime.ApprovalConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"status": "recorded"}
+
+
+def _validate_handoff(run_id: str, approval_id: str, handoff: str) -> None:
+    """Reject a handoff the feature outcome review cannot honor before recording it."""
+    store = runtime.get_store()
+    approval = next(
+        (
+            row
+            for row in store.list_approvals(run_id)
+            if row["id"] == approval_id
+        ),
+        None,
+    )
+    if approval is None:
+        raise HTTPException(status_code=404, detail="Unknown approval")
+    if approval["node_id"] != "outcome_review":
+        raise HTTPException(
+            status_code=409,
+            detail="A handoff selection applies only to the feature outcome review",
+        )
+    run = store.get_run(run_id) or {}
+    feature_input = (run.get("inputs") or {}).get(FEATURE_INPUT) or {}
+    try:
+        project = projects().get(feature_input.get("project"))
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    if project is None:
+        raise HTTPException(
+            status_code=409,
+            detail="The source workspace for this run is no longer registered",
+        )
+    if handoff == "pr" and not project.github_repo:
+        raise HTTPException(
+            status_code=409,
+            detail="This project has no configured GitHub repository for a draft pull request",
+        )
+    if handoff == "commit" and project.base_branch.startswith("jj:"):
+        raise HTTPException(
+            status_code=409,
+            detail="Apply and commit requires a Git branch as the project base branch",
+        )
 
 
 @app.get("/api/runs/{run_id}/feedback")

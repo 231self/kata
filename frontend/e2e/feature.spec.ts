@@ -29,6 +29,8 @@ test("offers a slower retry or restores the saved requirements after a runner ti
   await page.goto(`/?run=${id}`);
   const panel = page.getByRole("region", { name: "Recover failed feature" });
   await expect(panel.getByText("Pi reached its time limit.", { exact: false })).toBeVisible();
+  await expect(panel.getByRole("button", { name: /^Proceed from / })).toBeEnabled();
+  await expect(panel.getByRole("button", { name: "Retry from start" })).toBeEnabled();
   const canvas = page.getByTestId("workflow-graph");
   const connections = canvas.locator(".react-flow__edge-path");
   await expect(connections).toHaveCount(graph.edges.length);
@@ -174,6 +176,20 @@ test("imports the chosen requirement and submits the clicked node’s model and 
   await expect(intake.getByText("Empty selection returns a header", { exact: false })).toBeVisible();
   await intake.getByRole("checkbox", { name: /CSV export/ }).check();
   await expect(intake.getByRole("checkbox", { name: /PDF export/ })).not.toBeChecked();
+  for (const role of ["Planner", "Implementer", "Acceptance reviewer", "Maintainability reviewer", "Repair agent"]) {
+    await expect(intake.getByRole("region", { name: `${role} model settings` })).toBeVisible();
+  }
+  const plannerRole = intake.getByRole("region", { name: "Planner model settings" });
+  await plannerRole.getByRole("combobox", { name: "Model", exact: true }).selectOption("test-provider/example");
+  await plannerRole.getByRole("combobox", { name: "Reasoning effort" }).selectOption("high");
+  await intake.getByRole("region", { name: "Implementer model settings" })
+    .getByRole("combobox", { name: "Model", exact: true }).selectOption("test-provider/example");
+  await intake.getByRole("region", { name: "Acceptance reviewer model settings" })
+    .getByRole("combobox", { name: "Model", exact: true }).selectOption("test-provider/example");
+  await intake.getByRole("region", { name: "Maintainability reviewer model settings" })
+    .getByRole("combobox", { name: "Model", exact: true }).selectOption("test-provider/example");
+  await intake.getByRole("region", { name: "Repair agent model settings" })
+    .getByRole("combobox", { name: "Model", exact: true }).selectOption("test-provider/example");
   await page.getByTestId("graph-node-plan").click();
   const modelPanel = page.getByRole("region", { name: "Node model settings" });
   await modelPanel.getByRole("combobox", { name: "Model", exact: true }).selectOption("test-provider/example");
@@ -183,7 +199,13 @@ test("imports the chosen requirement and submits the clicked node’s model and 
   expect((await submitted).postDataJSON()).toMatchObject({
     project: "invoices", runner: "pi", flow_id: "feature-bootstrap",
     openspec: { change: "export-invoices", digest, requirements: [1] },
-    node_models: { plan: { model: "test-provider/example", effort: "high" } },
+    node_models: {
+      plan: { model: "test-provider/example", effort: "high" },
+      implement: { model: "test-provider/example", effort: null },
+      acceptance: { model: "test-provider/example", effort: null },
+      maintainability: { model: "test-provider/example", effort: null },
+      repair: { model: "test-provider/example", effort: null },
+    },
   });
 });
 
