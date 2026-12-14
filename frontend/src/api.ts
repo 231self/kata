@@ -4,10 +4,14 @@ export type RunStatus = "queued" | "running" | "needs_decision" | "waiting_appro
 export type NodeKind = "action" | "fork" | "join" | "approval" | "terminal";
 
 export interface FeatureProject { id: string; name: string; draft_pr: boolean }
+export interface WorkspaceDirectory { path: string; parent: string | null; folders: string[]; is_checkout: boolean; limited: boolean }
 export type Runner = "pi" | "opencode" | "codex";
 export interface RunnerOption { id: Runner; name: string; available: boolean }
 export interface SpecMessage { role: "user" | "assistant"; text: string }
 export interface FeatureSpec { title: string; brief: string; acceptance: string[] }
+export interface OpenSpecRequirement { id: number; path: string; operation: string; name: string; markdown: string }
+export interface OpenSpecChange { digest: string; requirements: OpenSpecRequirement[] }
+export interface OpenSpecSelection { change: string; digest: string; requirements: number[]; markdown?: string }
 
 export interface NodeSpec {
   kind: NodeKind;
@@ -106,9 +110,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-function post<T>(path: string, payload: unknown) {
+function post<T>(path: string, payload: unknown, signal?: AbortSignal) {
   return request<T>(path, {
     method: "POST",
+    signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -123,10 +128,17 @@ export const api = {
   featureRunners: (signal: AbortSignal) => request<{ default: Runner; runners: RunnerOption[] }>("/feature-runners", { signal }),
   workspaceConfig: (signal: AbortSignal) => request<{ roots: string[] }>("/feature-workspaces/config", { signal }),
   addWorkspace: (name: string, path: string) => post<FeatureProject>("/feature-workspaces", { name, path }),
+  browseWorkspace: (path: string, signal: AbortSignal) =>
+    request<WorkspaceDirectory>("/feature-workspaces/directories?" + new URLSearchParams({ path }), { signal }),
   draftSpec: (runner: Runner, messages: SpecMessage[], current_spec: FeatureSpec | null) =>
     post<{ reply: string; spec: FeatureSpec | null }>("/feature-spec/draft", { runner, messages, current_spec }),
-  startFeature: (project: string, spec: FeatureSpec, runner: Runner, flow: WorkflowGraph) =>
-    post<{ id: string }>("/features", { project, spec, runner, flow_id: flow.id, flow_version: flow.version }),
+  previewOpenSpec: (markdown: string, signal?: AbortSignal) => post<OpenSpecChange>("/feature-spec/openspec-preview", { markdown }, signal),
+  openSpecChanges: (project: string, signal: AbortSignal) =>
+    request<{ changes: string[] }>(`/feature-projects/${encodeURIComponent(project)}/openspec`, { signal }),
+  openSpecChange: (project: string, change: string, signal: AbortSignal) =>
+    request<OpenSpecChange>(`/feature-projects/${encodeURIComponent(project)}/openspec/${encodeURIComponent(change)}`, { signal }),
+  startFeature: (project: string, source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }, runner: Runner, flow: WorkflowGraph) =>
+    post<{ id: string }>("/features", { project, ...source, runner, flow_id: flow.id, flow_version: flow.version }),
   previewFlow: (graph: unknown) => post<WorkflowGraph>("/feature-flows/validate", graph),
   saveFlow: (graph: unknown, expected_version: number) =>
     post<WorkflowGraph>("/feature-flows", { graph, expected_version }),
