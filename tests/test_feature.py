@@ -461,6 +461,11 @@ def test_check_container_uses_no_candidate_host_mounts(monkeypatch, tmp_path):
         and "--privileged" not in command
         and "--volume" not in command
     )
+    assert command[command.index("--user") + 1] == "65534:65534"
+    assert "HOME=/check-home" in command
+    for path in ("/workspace", "/check-home"):
+        mount = next(arg for arg in command if arg.startswith(f"{path}:"))
+        assert {"mode=0700", "uid=65534", "gid=65534", "nodev"} <= set(mount.split(","))
     assert command[-3:] == ["python", "-m", "unittest"]
 
 

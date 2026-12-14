@@ -77,11 +77,19 @@ The registered checkout supplies the committed source. The lab leaves local edit
 
 ## Author and launch
 
-1. In **Workflow**, select **Feature delivery**. Click **Add workspace** and enter the root directory of your local Git checkout. A saved workspace can be selected on later runs.
+1. In **Workflow**, select **Feature delivery**. Click **Add workspace → Browse project folders** and select the root of your Git checkout, or enter its full path. The browser lists folders only under the configured workspace roots on the API host. Click **Use workspace** to register the checkout for this and future runs.
 2. Use **Create flow** to fork the built-in workflow. Set step and repair budgets, choose whether to repair or stop after checks or review, and preview the graph. The JSON editor also exposes node settings, conditional failure routes, and the approval timeout. Save a version and select it when launching. Required verification stages and outcome approval stay on the path to acceptance. Existing runs keep the exact graph revision they started with.
-3. Select **Pi**, **OpenCode**, or **Codex**. Describe the change in chat, answer follow-up questions, and edit the resulting requirements. You can also fill in the brief and acceptance criteria directly. **Start feature** submits the specification and begins durable execution.
+3. Select **Pi**, **OpenCode**, or **Codex**. Draft the change in chat, enter a brief and acceptance criteria directly, or choose **Import OpenSpec change**. **Start feature** submits the selected scope and begins durable execution.
 4. Follow the graph and execution evidence. Open **Implementation design and plan** in the artifact inspector to download the OpenSpec change with the proposal, requirements delta, design, and tasks. Extract it at a project root to use the files with OpenSpec. [OpenSpec project](https://github.com/Fission-AI/OpenSpec)
 5. When the run reaches **Feature outcome review**, inspect the patch or draft PR, checks, and reviewer findings, then accept or decline the outcome.
+
+### Deliver part of an existing OpenSpec change
+
+Click **Import OpenSpec change**. Upload or paste the capability’s `spec.md`, then click **Preview requirements**. You can do this before registering a workspace; starting delivery still requires a registered Git checkout. The Markdown input accepts a standalone spec or change delta up to 32 KiB. The dashboard saves one uploaded or pasted draft and its requirement selection in this browser. Return to **Feature delivery** to restore it, or click **Clear saved draft** to delete it.
+
+With a workspace selected, you can also choose **From workspace** and pick an active change from that checkout’s `openspec/changes/` or `docs/openspec/changes/` directory. The picker reads delta requirements under `specs/<capability>/spec.md`, including uncommitted documents. Either way, expand **View requirement** to see its text and scenarios. Check only the requirements you want to deliver, or use **Select all** for a small change.
+
+Each run takes up to 12 requirements and 8,000 characters of assembled scope. The run snapshots the selected requirement blocks, including their scenarios, and records the source change and selection. Unselected requirements and the proposal, design, and task files are not imported. The lab generates a new plan and does not update or archive the source change. The code baseline still comes from the configured committed base branch. If the requirements change before launch, reload and confirm the selection again.
 
 ## Review disagreements and checkpoint recovery
 

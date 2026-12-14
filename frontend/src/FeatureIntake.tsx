@@ -1,6 +1,9 @@
 import { useState, type FormEvent } from "react";
 import { FolderPlus, Play, Send } from "lucide-react";
-import { api, type FeatureProject, type FeatureSpec, type Runner, type RunnerOption, type SpecMessage, type WorkflowGraph } from "./api";
+import { api, type FeatureProject, type FeatureSpec, type OpenSpecSelection, type Runner, type RunnerOption, type SpecMessage, type WorkflowGraph } from "./api";
+import { OpenSpecImport } from "./OpenSpecImport";
+import { WorkspaceBrowser } from "./WorkspaceBrowser";
+import { readOpenSpecDraft } from "./openSpecDraft";
 
 export function FeatureIntake({ projects, runners, roots, flow, error, onProject, onRun }: {
   projects: FeatureProject[];
@@ -21,6 +24,7 @@ export function FeatureIntake({ projects, runners, roots, flow, error, onProject
   const [busy, setBusy] = useState<"launch" | "draft" | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [addingWorkspace, setAddingWorkspace] = useState(false);
+  const [importing, setImporting] = useState(() => !!readOpenSpecDraft().markdown);
   const selected = projects.find(({ id }) => id === projectId) ?? projects[0];
   const runnable = runners.some(({ id, available }) => id === runner && available);
   const acceptance = criteria.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -50,13 +54,12 @@ export function FeatureIntake({ projects, runners, roots, flow, error, onProject
     }
   }
 
-  async function launch(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!selected || busy || !runnable || !validSpec) return;
+  async function launch(source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }) {
+    if (!selected || busy || !runnable) return;
     setBusy("launch");
     setFailure(null);
     try {
-      onRun((await api.startFeature(selected.id, spec, runner, flow)).id);
+      onRun((await api.startFeature(selected.id, source, runner, flow)).id);
     } catch (error) {
       setFailure(error instanceof Error ? error.message : "Could not start the feature.");
     } finally {
@@ -68,17 +71,27 @@ export function FeatureIntake({ projects, runners, roots, flow, error, onProject
     <section className="feature-intake" aria-labelledby="feature-spec-title">
       <div className="feature-heading">
         <h2 id="feature-spec-title">OpenSpec change</h2>
-        {roots.length > 0 && <button className="button quiet-button" type="button" onClick={() => setAddingWorkspace(!addingWorkspace)}>
-          <FolderPlus size={16} />{addingWorkspace ? "Close workspace form" : "Add workspace"}
-        </button>}
+        <div className="openspec-selection-actions">
+          <button className="button quiet-button" type="button" disabled={!!busy} onClick={() => {
+            setFailure(null);
+            setImporting(!importing);
+          }}>{importing ? "Write requirements instead" : "Import OpenSpec change"}</button>
+          <button className="button quiet-button" type="button" disabled={!!busy} aria-expanded={addingWorkspace}
+            onClick={() => setAddingWorkspace(!addingWorkspace)}>
+            <FolderPlus size={16} />{addingWorkspace ? "Close workspace form" : "Add workspace"}
+          </button>
+        </div>
       </div>
-      {error && <p role="alert">{error}</p>}
-      {addingWorkspace && <WorkspaceForm roots={roots} onSaved={(project) => {
+      {error && <p className="feature-note" role="alert">{error}</p>}
+      {addingWorkspace && (roots.length ? <WorkspaceForm roots={roots} onSaved={(project) => {
         onProject(project);
         setProjectId(project.id);
         setAddingWorkspace(false);
-      }} />}
-      {!selected && !error && <p>{roots.length ? "Add the root directory of a local Git checkout." : "Register a project or enable browser workspace registration on the API host."}</p>}
+      }} /> : <section className="workspace-registration" aria-label="Add workspace">
+        <button className="button quiet-button" type="button" disabled aria-describedby="workspace-browser-blocker">Browse project folders</button>
+        <p id="workspace-browser-blocker" className="feature-note">No folders are approved for browsing. On the API host, set <code>SDLC_FEATURE_WORKSPACE_ROOTS</code> to the allowed parent folder and <code>SDLC_FEATURE_WORKSPACE_POLICY</code> to its verification policy file, then restart the API.</p>
+      </section>)}
+      {!selected && !error && !addingWorkspace && <p className="feature-note">Open Add workspace to choose a target Git checkout or see why browsing is unavailable.</p>}
       <div className="feature-config">
         {selected && <label>Project<select value={selected.id} disabled={!!busy} onChange={(event) => setProjectId(event.target.value)}>
           {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
@@ -89,8 +102,12 @@ export function FeatureIntake({ projects, runners, roots, flow, error, onProject
           </option>) : <option value="pi">Pi</option>}
         </select></label>
       </div>
-      {runners.length > 0 && !runnable && <p className="quiet">Install or select an available runner on the API host.</p>}
-      <div className="spec-workspace">
+      {runners.length > 0 && !runnable && <p className="feature-note">Install or select an available runner on the API host.</p>}
+      {importing ? <OpenSpecImport project={selected?.id} busy={!!busy}
+        launchBlocker={!selected ? (roots.length ? "Use Add workspace to select the Git checkout to change. Your requirement selection will be kept." :
+          "No delivery workspace is configured. Open Add workspace to see how to enable the folder browser.") :
+          !runnable ? "Select an available runner to start delivery." : null}
+        onLaunch={(openspec) => void launch({ openspec })} /> : <div className="spec-workspace">
         <form className="spec-chat" onSubmit={draft}>
           <h3>Draft with chat</h3>
           {messages.length > 0 && <ol className="spec-messages" aria-live="polite">
@@ -104,7 +121,10 @@ export function FeatureIntake({ projects, runners, roots, flow, error, onProject
             <Send size={15} />{busy === "draft" ? "Drafting…" : "Send prompt"}
           </button>
         </form>
-        <form onSubmit={launch}>
+        <form onSubmit={(event) => {
+          event.preventDefault();
+          if (validSpec) void launch({ spec });
+        }}>
           <h3>Edit requirements</h3>
           <fieldset disabled={!!busy}>
             <label>Title<input required maxLength={120} value={title} onChange={(event) => setTitle(event.target.value)} /></label>
@@ -120,8 +140,8 @@ export function FeatureIntake({ projects, runners, roots, flow, error, onProject
             </div>
           </fieldset>
         </form>
-      </div>
-      {failure && <p role="alert">{failure}</p>}
+      </div>}
+      {failure && <p className="feature-note" role="alert">{failure}</p>}
     </section>
   );
 }
@@ -129,6 +149,7 @@ export function FeatureIntake({ projects, runners, roots, flow, error, onProject
 function WorkspaceForm({ roots, onSaved }: { roots: string[]; onSaved: (project: FeatureProject) => void }) {
   const [name, setName] = useState("");
   const [path, setPath] = useState("");
+  const [browsing, setBrowsing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -146,13 +167,20 @@ function WorkspaceForm({ roots, onSaved }: { roots: string[]; onSaved: (project:
   }
 
   return <form className="workspace-registration" onSubmit={save}>
-    <p>Choose a Git checkout under {roots.join(" or ")} on the API host.</p>
+    <p className="feature-note">Choose a Git checkout under {roots.join(" or ")} on the API host.</p>
     <label>Workspace name<input value={name} onChange={(event) => setName(event.target.value)} maxLength={100} required /></label>
     <label>Root directory<input value={path} onChange={(event) => setPath(event.target.value)}
       maxLength={1024} placeholder={roots[0] + "/project"} required /></label>
+    <button type="button" className="button quiet-button" aria-expanded={browsing} disabled={busy}
+      onClick={() => setBrowsing(!browsing)}>{browsing ? "Close folder browser" : "Browse project folders"}</button>
+    {browsing && <WorkspaceBrowser roots={roots} disabled={busy} onSelect={(selected) => {
+      setPath(selected);
+      if (!name.trim()) setName(selected.split("/").at(-1)?.slice(0, 100) || "Workspace");
+      setBrowsing(false);
+    }} />}
     <button type="submit" className="button primary" disabled={busy || !name.trim() || !path.trim()}>
       {busy ? "Adding…" : "Use workspace"}
     </button>
-    {error && <p role="alert">{error}</p>}
+    {error && <p className="feature-note" role="alert">{error}</p>}
   </form>;
 }

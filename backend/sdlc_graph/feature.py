@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -190,6 +191,72 @@ def workspace_settings() -> tuple[tuple[Path, ...], dict] | None:
         ) from None
 
 
+class WorkspaceDirectory(BaseModel):
+    path: str
+    parent: str | None
+    folders: list[str]
+    is_checkout: bool
+    limited: bool
+
+
+def browse_workspace(location: str, roots: tuple[Path, ...]) -> WorkspaceDirectory:
+    path = Path(location)
+    root = max(
+        (root for root in roots if path.is_relative_to(root)),
+        key=lambda root: len(root.parts),
+        default=None,
+    )
+    if root is None or any(
+        part.startswith(".") for part in path.relative_to(root).parts
+    ):
+        raise FeatureConfigurationError(
+            "Choose a visible directory inside an approved workspace root."
+        )
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(root, flags)
+        try:
+            for part in path.relative_to(root).parts:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            try:
+                git = os.stat(".git", dir_fd=fd, follow_symlinks=False).st_mode
+                is_checkout = stat.S_ISDIR(git) or stat.S_ISREG(git)
+            except FileNotFoundError:
+                is_checkout = False
+            folders: list[str] = []
+            limited = False
+            with os.scandir(fd) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 2000 or len(folders) >= 200:
+                        limited = True
+                        break
+                    # Skip hidden folders, links, and names that cannot be sent as UTF-8.
+                    if (
+                        not entry.name.startswith(".")
+                        and entry.is_dir(follow_symlinks=False)
+                        and not any(
+                            0xD800 <= ord(char) <= 0xDFFF for char in entry.name
+                        )
+                    ):
+                        folders.append(entry.name)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise FeatureConfigurationError(
+            "Could not open that workspace directory. Folder links are not followed."
+        ) from None
+    return WorkspaceDirectory(
+        path=str(path),
+        parent=str(path.parent) if path != root else None,
+        folders=sorted(folders, key=str.casefold),
+        is_checkout=is_checkout,
+        limited=limited,
+    )
+
+
 def workspace_project(
     name: str, location: str, settings: tuple[tuple[Path, ...], dict]
 ) -> FeatureProject:
@@ -331,6 +398,11 @@ def prepare_resume(
     return {
         **request,
         "review_policy": REVIEW_POLICY,
+        **(
+            {"openspec_source": snapshot["openspec_source"]}
+            if "openspec_source" in snapshot
+            else {}
+        ),
         "resume": {
             "run_id": source_id,
             "candidate": candidate,
@@ -501,6 +573,11 @@ class FeatureActions:
                     else {}
                 ),
                 **self.spec.model_dump(),
+                **(
+                    {"openspec_source": self.request["openspec_source"]}
+                    if "openspec_source" in self.request
+                    else {}
+                ),
                 "openspec": spec_documents(
                     self.spec.title, self.spec.brief, self.spec.acceptance
                 ),
@@ -770,6 +847,8 @@ class FeatureActions:
                 "Return an empty list only if the candidate satisfies your independent review.\n"
                 + json.dumps(agreed, ensure_ascii=False)
             )
+            if "openspec_source" in self.request:
+                prompt += "\n\n" + self._spec_context()
             if len(patch) <= 26_000:
                 prompt += "\n\nCandidate diff:\n" + patch.decode(
                     "utf-8", errors="replace"

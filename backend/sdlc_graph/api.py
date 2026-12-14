@@ -14,7 +14,14 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import runtime
@@ -24,7 +31,9 @@ from .feature import (
     FeatureConfigurationError,
     FeatureSpec,
     ProjectId,
+    WorkspaceDirectory,
     add_workspace,
+    browse_workspace,
     intake,
     prepare_resume,
     projects,
@@ -41,6 +50,18 @@ from .feature_review import REVIEW_POLICY, checklist
 from .graph import Identifier, WorkflowGraph
 from .harness import HarnessError
 from .openspec import change_archive
+from .openspec_import import (
+    Change,
+    MarkdownInput,
+    OpenSpecError,
+    OpenSpecNotFound,
+    OpenSpecStale,
+    Selection,
+    delivery_spec,
+    list_changes,
+    parse_markdown,
+    read_change,
+)
 from .planner import PLANNER_INPUT, OmlxSettings, PlannerConfigurationError, PlannerName
 from .runners import DEFAULT_RUNNER, RunnerName, available, catalog, runner_for
 from .telemetry import configure_tracing, tracer
@@ -90,10 +111,17 @@ class FeedbackRequest(Payload):
 
 class FeatureRequest(Payload):
     project: ProjectId
-    spec: FeatureSpec
+    spec: FeatureSpec | None = None
+    openspec: Selection | None = None
     runner: RunnerName = DEFAULT_RUNNER
     flow_id: Identifier = FEATURE_GRAPH
     flow_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def one_source(self):
+        if (self.spec is None) == (self.openspec is None):
+            raise ValueError("Supply either a feature spec or an OpenSpec selection")
+        return self
 
 
 class FeatureResumeRequest(Payload):
@@ -273,6 +301,24 @@ def feature_workspace_config():
     return {"roots": [str(root) for root in settings[0]] if settings else []}
 
 
+@app.get("/api/feature-workspaces/directories")
+def feature_workspace_directories(
+    path: Annotated[str, Query(min_length=1, max_length=1024)],
+) -> WorkspaceDirectory:
+    try:
+        settings = workspace_settings()
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    if not settings:
+        raise HTTPException(
+            status_code=409, detail="Workspace registration is disabled on the host"
+        )
+    try:
+        return browse_workspace(path, settings[0])
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
 @app.post("/api/feature-workspaces", status_code=201)
 def register_feature_workspace(payload: WorkspaceRequest):
     try:
@@ -378,6 +424,47 @@ def feature_projects():
         raise HTTPException(status_code=503, detail=str(exc)) from None
 
 
+def _openspec_checkout(project: ProjectId) -> Path:
+    try:
+        return projects()[project].checkout
+    except KeyError:
+        raise HTTPException(
+            status_code=404, detail="Unknown or disabled feature project"
+        ) from None
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.get("/api/feature-projects/{project}/openspec")
+def feature_openspec_changes(project: ProjectId) -> dict[str, list[str]]:
+    try:
+        return {"changes": list_changes(_openspec_checkout(project))}
+    except OpenSpecError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+def _read_openspec(project: ProjectId, change: str) -> Change:
+    try:
+        return read_change(_openspec_checkout(project), change)
+    except OpenSpecNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except OpenSpecError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@app.get("/api/feature-projects/{project}/openspec/{change}")
+def feature_openspec_change(project: ProjectId, change: str) -> Change:
+    return _read_openspec(project, change)
+
+
+@app.post("/api/feature-spec/openspec-preview")
+def preview_openspec(payload: MarkdownInput) -> Change:
+    try:
+        return parse_markdown(payload.markdown)
+    except OpenSpecError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
 @app.post("/api/features", status_code=202)
 def start_feature(payload: FeatureRequest) -> dict[str, str]:
     if payload.flow_id != FEATURE_GRAPH and not payload.flow_id.startswith(FLOW_PREFIX):
@@ -393,11 +480,30 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
             detail="Use the revised Feature delivery flow for new runs.",
         )
     _require_runner(payload.runner)
+    spec = payload.spec
+    source = payload.openspec
+    if source is not None:
+        try:
+            change = (
+                parse_markdown(source.markdown)
+                if source.markdown is not None
+                else _read_openspec(payload.project, source.change)
+            )
+            spec = FeatureSpec.model_validate(delivery_spec(change, source))
+        except OpenSpecStale as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except OpenSpecError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+    assert spec is not None  # The request requires exactly one source.
     try:
         request = {
-            **intake(payload.project, payload.spec, payload.runner),
+            **intake(payload.project, spec, payload.runner),
             "review_policy": REVIEW_POLICY,
         }
+        if source is not None:
+            request["openspec_source"] = source.model_dump(exclude={"markdown"})
+            if source.markdown is not None:
+                request["openspec_source"]["origin"] = "provided_markdown"
     except KeyError as exc:
         raise HTTPException(
             status_code=404, detail="Unknown or disabled feature project"
