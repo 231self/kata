@@ -111,6 +111,60 @@ test("blinks for intervention and sends the chosen handoff with the acceptance",
   await expect(page.getByText("Apply patch to source workspace")).toBeVisible();
 });
 
+test("downloads the verified patch after acceptance and keeps a fallback link", async ({ page }) => {
+  const outcome = await mockOutcomeReview(page, false, "patch");
+  const path = `/api/runs/${run}/feature-patch`;
+  const filename = `feature-${run}.patch`;
+  await page.route(`**${path}`, (route) => {
+    expect(outcome.decided).toBe(true);
+    return route.fulfill({
+      contentType: "application/octet-stream",
+      headers: { "Content-Disposition": `attachment; filename="${filename}"` },
+      body: "diff --git a/example.txt b/example.txt\n",
+    });
+  });
+  await page.goto(`/?run=${run}`);
+  await page.getByRole("button", { name: /^Approvals/ }).click();
+  await page.getByLabel("Reviewer name").fill("Ada");
+  const downloadStarted = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Accept outcome" }).click();
+  const download = await downloadStarted;
+  expect(download.suggestedFilename()).toBe(filename);
+  expect(await download.failure()).toBeNull();
+  await expect(page.getByRole("link", { name: "Download verified patch" })).toHaveAttribute("href", path);
+});
+
+test("preserves the accepted decision and offers a retry when the patch cannot be fetched", async ({ page }) => {
+  await mockOutcomeReview(page, false, "patch");
+  const path = `/api/runs/${run}/feature-patch`;
+  await page.route(`**${path}`, (route) => route.fulfill({ status: 404 }));
+  await page.goto(`/?run=${run}`);
+  await page.getByRole("button", { name: /^Approvals/ }).click();
+  await page.getByLabel("Reviewer name").fill("Ada");
+  await page.getByRole("button", { name: "Accept outcome" }).click();
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("Approval was recorded, but the download could not start.");
+  await expect(alert.getByRole("link", { name: /Try downloading/ })).toHaveAttribute("href", path);
+  await expect(page.getByTestId("approval-panel")).toHaveCount(0);
+});
+
+test("does not download a patch when acceptance is rejected by the API", async ({ page }) => {
+  await mockOutcomeReview(page, false, "patch");
+  await page.route(`**/api/runs/${run}/approvals/${approvalId}`, (route) =>
+    route.fulfill({ status: 409, json: { detail: "Approval is no longer pending." } }));
+  let downloads = 0;
+  await page.route(`**/api/runs/${run}/feature-patch`, (route) => {
+    downloads++;
+    return route.abort();
+  });
+  await page.goto(`/?run=${run}`);
+  await page.getByRole("button", { name: /^Approvals/ }).click();
+  await page.getByLabel("Reviewer name").fill("Ada");
+  await page.getByRole("button", { name: "Accept outcome" }).click();
+  await expect(page.getByRole("alert")).toHaveText("Approval is no longer pending.");
+  expect(downloads).toBe(0);
+});
+
 test("hides the draft pull request handoff when the project has no repository", async ({ page }) => {
   await mockOutcomeReview(page, false);
   await page.goto(`/?run=${run}`);

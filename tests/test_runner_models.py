@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from sdlc_graph import api, runner_models, runtime
-from sdlc_graph.feature import FeatureActions
+from sdlc_graph.feature import FeatureActions, Plan
 from sdlc_graph.feature_review import CandidateReview
 from sdlc_graph.graph import load_graph
 from sdlc_graph.harness import RunnerAuthenticationError, RunnerProcessError
@@ -207,6 +207,25 @@ def test_structured_runner_retries_malformed_output(tmp_path, monkeypatch):
     )
     assert review.findings == []
     assert counter.read_text().strip() == "2"
+
+
+@pytest.mark.parametrize(("field", "invalid"), [("tasks", " " * 4), ("verification", "x" * 501)])
+def test_claude_retries_invalid_plan_items_with_schema_feedback(tmp_path, monkeypatch, field, invalid):
+    captured = []
+    valid = {"summary": "Small plan", "tasks": ["Implement one change"], "verification": ["Test the change"]}
+
+    def execute(_cwd, prompt, _access, *, operation_id, schema):
+        captured.append((prompt, operation_id))
+        items = json.loads(schema)["properties"][field]["items"]
+        assert items["minLength"] == 1 and items["maxLength"] == 500
+        return json.dumps({**valid, field: [invalid]} if len(captured) == 1 else valid)
+
+    runner = NativeHarness("claude", tmp_path, tmp_path, 10)
+    monkeypatch.setattr(runner, "_execute", execute)
+    assert runner._structured(tmp_path, "Plan this change", Plan, "read", operation_id="plan").model_dump() == valid
+    assert captured[0] == ("Plan this change", "plan")
+    assert f"check {field}" in captured[1][0]
+    assert captured[1][1] == "plan/attempt-2"
 
 
 def test_native_runner_surfaces_bounded_redacted_stderr(tmp_path, monkeypatch):
