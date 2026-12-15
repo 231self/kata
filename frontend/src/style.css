@@ -372,6 +372,8 @@ select {
 .feature-intake .quiet-button:hover:not(:disabled) { background: #f4f7fa; }
 .feature-config, .spec-workspace, .workspace-registration { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; margin-top: 14px; }
 .feature-config { max-width: 640px; }
+.run-location { overflow-wrap: anywhere; }
+.run-location .feature-note { margin-top: 0; }
 .spec-workspace > form { display: flex; flex-direction: column; align-items: stretch; gap: 10px; min-width: 0; }
 .spec-workspace .spec-chat { background: #f6f8fb; border-radius: 8px; padding: 14px; align-self: start; }
 .openspec-import { margin-top: 14px; }

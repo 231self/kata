@@ -478,6 +478,10 @@ def test_feature_review_routing(monkeypatch, tmp_path, database_url, scenario):
         assert registered.status_code == 201, registered.text
         project = registered.json()
         assert project in client.get("/api/feature-projects").json()
+        location = client.get(f"/api/feature-projects/{project['id']}/run-options").json()
+        assert location["base_ref"] == "main"
+        assert location["default_run_in"] == "managed"
+        assert location["options"] == [{"id": "managed", "name": "Kata-managed worktree", "directory": None}]
 
         graph = client.get(f"/api/graphs/{FEATURE_GRAPH}").json()
         graph["id"] = "feature-flow-repair-test"
@@ -520,7 +524,11 @@ def test_feature_review_routing(monkeypatch, tmp_path, database_url, scenario):
                 ],
             },
         }
-        response = client.post("/api/features", json=request)
+        assert client.post("/api/features", json={**request, "expected_base_sha": "0" * 40}).status_code == 409
+        assert client.post("/api/features", json={**request, "run_in": "/unapproved"}).status_code == 422
+        response = client.post("/api/features", json={
+            **request, "run_in": "managed", "expected_base_sha": location["base_sha"],
+        })
         assert response.status_code == 202, response.text
         run_id = response.json()["id"]
         base_path = f"/api/runs/{run_id}"

@@ -481,13 +481,18 @@ async def _run_action(
         await _check_stop(run_id)
         if "error" not in result:
             break
+        if result["error"] == "RunnerAuthenticationError":
+            raise ExecutionFailure(
+                result.get("detail") or "The runner could not authenticate on the Kata host.",
+                code="runner_auth",
+            )
         if attempt == node.max_attempts:
             if result["error"] == "RunnerTimeout":
                 raise ExecutionFailure(
                     f"{node.label} reached the runner’s time limit.",
                     code="runner_timeout",
                 )
-            if result["error"] == "HarnessError":
+            if result["error"] in {"HarnessError", "RunnerProcessError"}:
                 detail = result.get("detail")
                 message = (
                     f"{node.label} coding runner failed: {detail}"

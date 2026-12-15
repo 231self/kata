@@ -28,7 +28,7 @@ export function App() {
   const [modelDrafts, setModelDrafts] = useState<Record<string, NodeModels>>({});
   const [runAction, setRunAction] = useState<"stop" | "discard" | null>(null);
   const [keptRun, setKeptRun] = useState<string | null>(null);
-  const [recoveryDraft, setRecoveryDraft] = useState<{ project: string; spec: FeatureSpec }>();
+  const [recoveryDraft, setRecoveryDraft] = useState<{ project: string; spec: FeatureSpec; runIn?: string }>();
   const [workspaceRoots, setWorkspaceRoots] = useState<string[]>([]);
   const [editingFlow, setEditingFlow] = useState(false);
   const [flowPreview, setFlowPreview] = useState<WorkflowGraph>();
@@ -283,7 +283,8 @@ export function App() {
               ),
             }));
             selectRun(null);
-            setRecoveryDraft({ project: failedInput.project, spec: failedInput.spec });
+            setRecoveryDraft({ project: failedInput.project, spec: failedInput.spec,
+              runIn: failedInput.run_in ?? (failedInput.workspace_dir ? "configured" : "managed") });
           } : undefined} />}
         {status === "stopped" && <section className="stop-run-panel" aria-label="Stopped run changes">
           {discarded ? <p role="status">This run’s local changes were deleted. Run history was kept.</p> : keptRun === runId ?

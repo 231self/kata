@@ -9,7 +9,7 @@ from sdlc_graph import api, runner_models, runtime
 from sdlc_graph.feature import FeatureActions
 from sdlc_graph.feature_review import CandidateReview
 from sdlc_graph.graph import load_graph
-from sdlc_graph.harness import RunnerProcessError
+from sdlc_graph.harness import RunnerAuthenticationError, RunnerProcessError
 from sdlc_graph.runner_models import ModelOption
 from sdlc_graph.runners import NativeHarness
 
@@ -125,6 +125,26 @@ def test_claude_parses_and_validates_the_structured_result(tmp_path, monkeypatch
     assert NativeHarness._claude_result('{"type":"result","result":"{}"}') == ""
     with pytest.raises(RunnerProcessError):
         NativeHarness._claude_result('{"type":"result","is_error":true}')
+
+
+@pytest.mark.parametrize("access", ["read", "write"])
+def test_claude_login_error_is_actionable_and_does_not_expose_raw_output(tmp_path, monkeypatch, access):
+    cli = tmp_path / "fake-claude"
+    trace = tmp_path / "calls"
+    cli.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$USER\" >> {shlex.quote(str(trace))}\n"
+        "printf '%s\\n' '{\"type\":\"result\",\"is_error\":true,"
+        "\"result\":\"Not logged in; private provider payload\"}'\nexit 1\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setenv("SDLC_CLAUDE_EXECUTABLE", str(cli))
+    monkeypatch.setenv("USER", "test-operator")
+    runner = NativeHarness("claude", tmp_path, tmp_path / "worktrees", 10)
+    with pytest.raises(RunnerAuthenticationError, match="claude auth login") as failed:
+        runner._execute(tmp_path, "Example", access)
+    assert "private provider payload" not in failed.value.public_message
+    assert trace.read_text().splitlines() == ["test-operator"]
 
 
 def test_claude_model_catalog_lists_aliases_and_configured_model(monkeypatch):
@@ -266,7 +286,7 @@ def test_feature_only_accepts_model_backed_steps_and_advertised_efforts(monkeypa
         ],
     )
     monkeypatch.setattr(runtime, "get_graph", lambda _: graph)
-    monkeypatch.setattr(api, "intake", lambda *_: {})
+    monkeypatch.setattr(api, "intake", lambda *_, **_options: {})
     monkeypatch.setattr(
         runtime,
         "start_run",

@@ -48,6 +48,10 @@ class RunnerProcessError(HarnessError):
         super().__init__(self.public_message)
 
 
+class RunnerAuthenticationError(RunnerProcessError):
+    """The runner could not use credentials on the host."""
+
+
 class OperationConflictError(HarnessError):
     """A completed operation was requested with different inputs."""
 

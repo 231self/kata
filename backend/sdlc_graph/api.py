@@ -37,6 +37,8 @@ from .feature import (
     intake,
     prepare_resume,
     projects,
+    run_options,
+    snapshotted_run_in,
     workspace_settings,
 )
 from .feature_flows import (
@@ -129,6 +131,8 @@ class FeatureRequest(Payload):
     runner: RunnerName = DEFAULT_RUNNER
     flow_id: Identifier = FEATURE_GRAPH
     flow_version: int | None = Field(default=None, ge=1)
+    run_in: ProjectId | None = None
+    expected_base_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
     node_models: dict[Identifier, ModelChoice] = Field(
         default_factory=dict, max_length=32
     )
@@ -582,6 +586,16 @@ def feature_projects():
         raise HTTPException(status_code=503, detail=str(exc)) from None
 
 
+@app.get("/api/feature-projects/{project}/run-options")
+def feature_run_options(project: ProjectId) -> dict:
+    try:
+        return run_options(project)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Unknown or disabled feature project") from None
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
 def _openspec_checkout(project: ProjectId) -> Path:
     try:
         return projects()[project].checkout
@@ -656,9 +670,14 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
     assert spec is not None  # The request requires exactly one source.
     try:
         request = {
-            **intake(payload.project, spec, payload.runner),
+            **intake(payload.project, spec, payload.runner, run_in=payload.run_in),
             "review_policy": REVIEW_POLICY,
         }
+        if payload.expected_base_sha is not None and payload.expected_base_sha != request["base_sha"]:
+            raise HTTPException(
+                status_code=409,
+                detail="The base commit changed. Refresh the run options and confirm the new base before starting.",
+            )
         if payload.node_models:
             request["node_models"] = {
                 node: choice.model_dump()
@@ -721,7 +740,9 @@ def retry_feature(run_id: UUID, payload: FeatureRetryRequest) -> dict[str, str]:
     _require_runner(payload.runner)
     spec = FeatureSpec.model_validate(previous["spec"])
     try:
-        request = intake(previous["project"], spec, payload.runner)
+        request = intake(
+            previous["project"], spec, payload.runner, run_in=snapshotted_run_in(previous)
+        )
     except (KeyError, HarnessError, FeatureConfigurationError):
         raise HTTPException(
             status_code=409,
@@ -827,7 +848,9 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
     _require_runner(payload.runner)
     spec = FeatureSpec.model_validate(snapshot["spec"])
     try:
-        request = intake(snapshot["project"], spec, payload.runner)
+        request = intake(
+            snapshot["project"], spec, payload.runner, run_in=snapshotted_run_in(snapshot)
+        )
     except (KeyError, HarnessError, FeatureConfigurationError):
         raise HTTPException(
             status_code=409,

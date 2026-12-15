@@ -151,6 +151,7 @@ def _failed_source(
                 "project": "example",
                 "spec": spec,
                 "runner": "pi",
+                "workspace_dir": "/approved/existing-workspace",
                 "node_models": {"plan": choice, "implement": choice},
             }
         },
@@ -199,11 +200,12 @@ def _patch(monkeypatch, holder, captured, base):
     monkeypatch.setattr(
         api,
         "intake",
-        lambda project, spec, runner: {
+        lambda project, spec, runner, *, run_in: {
             **base,
             "project": project,
             "spec": spec.model_dump(),
             "runner": runner,
+            "run_in": run_in,
         },
     )
 
@@ -243,6 +245,7 @@ def test_proceed_continues_from_the_failed_stage_with_completed_outputs(
             "candidate": "c" * 40,
         }
         assert request["review_policy"] == 2
+        assert request["run_in"] == "configured"
         assert request["node_models"] == {"implement": choice}
         # The failed stage's earlier visits and the skipped planning stage are
         # reused; snapshot stages run again in this run.

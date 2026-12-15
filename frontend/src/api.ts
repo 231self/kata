@@ -5,6 +5,12 @@ export type RunStatus = "queued" | "running" | "needs_decision" | "waiting_appro
 export type NodeKind = "action" | "fork" | "join" | "approval" | "terminal";
 
 export interface FeatureProject { id: string; name: string; draft_pr: boolean }
+export interface FeatureRunOptions {
+  base_ref: string;
+  base_sha: string;
+  default_run_in: string;
+  options: { id: string; name: string; directory: string | null }[];
+}
 export interface WorkspaceDirectory { path: string; parent: string | null; folders: string[]; is_checkout: boolean; limited: boolean }
 export type Runner = "pi" | "opencode" | "codex" | "claude";
 export interface RunnerOption { id: Runner; name: string; available: boolean }
@@ -17,6 +23,8 @@ export interface FeatureInput {
   runner?: Runner;
   node_models?: NodeModels;
   project?: string;
+  run_in?: string;
+  workspace_dir?: string;
   spec?: FeatureSpec;
   runner_timeout_seconds?: number;
   resume?: unknown;
@@ -181,6 +189,8 @@ export const api = {
   config: (signal: AbortSignal) => request<{ modes: Mode[]; planners?: Planner[] }>("/config", { signal }),
   start: (graph_id: string, mode: Mode, planner: Planner) => post<{ id: string }>("/runs", { graph_id, mode, planner }),
   featureProjects: (signal: AbortSignal) => request<FeatureProject[]>("/feature-projects", { signal }),
+  featureRunOptions: (project: string, signal: AbortSignal) =>
+    request<FeatureRunOptions>(`/feature-projects/${encodeURIComponent(project)}/run-options`, { signal }),
   featureRunners: (signal: AbortSignal) => request<{ default: Runner; runners: RunnerOption[] }>("/feature-runners", { signal }),
   runnerModels: (runner: Runner, signal: AbortSignal) => request<ModelOption[]>(`/feature-runners/${runner}/models`, { signal }),
   workspaceConfig: (signal: AbortSignal) => request<{ roots: string[] }>("/feature-workspaces/config", { signal }),
@@ -194,8 +204,10 @@ export const api = {
     request<{ changes: string[] }>(`/feature-projects/${encodeURIComponent(project)}/openspec`, { signal }),
   openSpecChange: (project: string, change: string, signal: AbortSignal) =>
     request<OpenSpecChange>(`/feature-projects/${encodeURIComponent(project)}/openspec/${encodeURIComponent(change)}`, { signal }),
-  startFeature: (project: string, source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }, runner: Runner, flow: WorkflowGraph, nodeModels: NodeModels) =>
+  startFeature: (project: string, source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }, runner: Runner, flow: WorkflowGraph,
+    nodeModels: NodeModels, runIn: string, expectedBaseSha: string) =>
     post<{ id: string }>("/features", { project, ...source, runner, flow_id: flow.id, flow_version: flow.version,
+      run_in: runIn, expected_base_sha: expectedBaseSha,
       ...(Object.keys(nodeModels).length ? { node_models: nodeModels } : {}) }),
   retryFeature: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string, node_models: Record<string, ModelChoice | null>) =>
     post<{ id: string }>(`/runs/${run}/retry-feature`, { runner, timeout_seconds, request_id, node_models }),
