@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { FolderPlus, Play, Send } from "lucide-react";
-import { api, type FeatureProject, type FeatureSpec, type NodeModels, type OpenSpecSelection, type Runner, type RunnerOption, type SpecMessage, type WorkflowGraph } from "./api";
+import { api, type FeatureProject, type FeatureRunOptions, type FeatureSpec, type NodeModels, type OpenSpecSelection, type Runner, type RunnerOption, type SpecMessage, type WorkflowGraph } from "./api";
 import { OpenSpecImport } from "./OpenSpecImport";
 import { WorkspaceBrowser } from "./WorkspaceBrowser";
 import { NodeModelConfig } from "./NodeModelConfig";
@@ -16,7 +16,7 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
   roots: string[];
   flow: WorkflowGraph;
   error: string | null;
-  initialDraft?: { project: string; spec: FeatureSpec };
+  initialDraft?: { project: string; spec: FeatureSpec; runIn?: string };
   onProject: (project: FeatureProject) => void;
   onRun: (id: string) => void;
 }) {
@@ -31,6 +31,29 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
   const [addingWorkspace, setAddingWorkspace] = useState(false);
   const [importing, setImporting] = useState(() => !initialDraft && !!readOpenSpecDraft().markdown);
   const selected = projectId ? projects.find(({ id }) => id === projectId) : projects[0];
+  const selectedId = selected?.id;
+  const [runSelections, setRunSelections] = useState<Record<string, string>>(() =>
+    initialDraft?.runIn ? { [initialDraft.project]: initialDraft.runIn } : {});
+  const [loaded, setLoaded] = useState<{ project: string; options?: FeatureRunOptions; error?: string }>();
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    if (!selectedId) return;
+    const controller = new AbortController();
+    api.featureRunOptions(selectedId, controller.signal).then(
+      (options) => { if (!controller.signal.aborted) setLoaded({ project: selectedId, options }); },
+      (error) => {
+        if (!controller.signal.aborted) setLoaded({ project: selectedId,
+          error: error instanceof Error ? error.message : "Could not load run options." });
+      },
+    );
+    return () => controller.abort();
+  }, [selectedId, refresh]);
+  const current = loaded?.project === selectedId ? loaded : undefined;
+  const runOptions = current?.options;
+  const preferred = selectedId ? runSelections[selectedId] : undefined;
+  const runOption = runOptions?.options.find(({ id }) => id === (preferred ?? runOptions.default_run_in));
+  const workspaceBlocker = !runOption ? (current?.error ?? (runOptions ? "Choose an available run workspace." : "Loading run options…")) :
+    runOption.directory && runner === "codex" ? "Codex needs a Kata-managed worktree. Change Run in or select another runner." : null;
   const runnable = runners.some(({ id, available }) => id === runner && available);
   const acceptance = criteria.split("\n").map((line) => line.trim()).filter(Boolean);
   const validSpec = title.trim() && brief.trim() && acceptance.length > 0 &&
@@ -60,11 +83,11 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
   }
 
   async function launch(source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }) {
-    if (!selected || busy || !runnable) return;
+    if (!selected || busy || !runnable || !runOptions || !runOption || workspaceBlocker) return;
     setBusy("launch");
     setFailure(null);
     try {
-      onRun((await api.startFeature(selected.id, source, runner, flow, nodeModels)).id);
+      onRun((await api.startFeature(selected.id, source, runner, flow, nodeModels, runOption.id, runOptions.base_sha)).id);
     } catch (error) {
       setFailure(error instanceof Error ? error.message : "Could not start the feature.");
     } finally {
@@ -109,13 +132,28 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
             {option.name}{option.available ? "" : " · unavailable"}
           </option>) : <option value="pi">Pi</option>}
         </select></label>
+        {selected && <label>Run in<select aria-label="Run in" value={runOption?.id ?? ""}
+          disabled={!!busy || !runOptions} onChange={(event) => {
+            const value = event.target.value;
+            setRunSelections((choices) => ({ ...choices, [selected.id]: value }));
+          }}>
+          {!runOption && <option value="">{current?.error ? "Unavailable" : runOptions ? "Choose a workspace" : "Loading…"}</option>}
+          {runOptions?.options.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        </select></label>}
+        {selected && <div className="run-location">
+          {runOptions && <p className="feature-note">Base: <code>{runOptions.base_ref}</code> · <code title={runOptions.base_sha}>{runOptions.base_sha.slice(0, 12)}</code></p>}
+          {runOption?.directory && <p className="feature-note">Directory: <code>{runOption.directory}</code></p>}
+          {workspaceBlocker && <p className="feature-note" role={current?.error ? "alert" : "status"}>{workspaceBlocker}</p>}
+          {(current?.error || runOptions) && <button className="button quiet-button" type="button" disabled={!!busy}
+            onClick={() => { setLoaded(undefined); setFailure(null); setRefresh((value) => value + 1); }}>Refresh run options</button>}
+        </div>}
       </div>
       {runners.length > 0 && !runnable && <p className="feature-note">Install or select an available runner on the API host.</p>}
       <FeatureRoleModels flow={flow} runner={runner} available={runnable} nodeModels={nodeModels} onChange={onNodeModels} />
       {importing ? <OpenSpecImport project={selected?.id} busy={!!busy}
         launchBlocker={!selected ? (roots.length ? "Use Add workspace to select the Git checkout to change. Your requirement selection will be kept." :
           "No delivery workspace is configured. Open Add workspace to see how to enable the folder browser.") :
-          !runnable ? "Select an available runner to start delivery." : null}
+          !runnable ? "Select an available runner to start delivery." : workspaceBlocker}
         onLaunch={(openspec) => void launch({ openspec })} /> : <div className="spec-workspace">
         <form className="spec-chat" onSubmit={draft}>
           <h3>Draft with chat</h3>
@@ -143,7 +181,7 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
               value={criteria} onChange={(event) => setCriteria(event.target.value)} /></label>
             <div className="feature-intake-actions">
               {selected && <span>{selected.draft_pr ? "Handoff via draft pull request" : "Handoff via verified patch"}</span>}
-              <button className="button primary" type="submit" disabled={!selected || !runnable || !validSpec}>
+              <button className="button primary" type="submit" disabled={!selected || !runnable || !validSpec || !!workspaceBlocker}>
                 <Play size={15} fill="currentColor" />{busy === "launch" ? "Starting…" : "Start feature"}
               </button>
             </div>

@@ -9,6 +9,8 @@ from sdlc_graph.feature import (
     FeatureConfigurationError,
     FeatureSpec,
     intake,
+    run_options,
+    snapshotted_run_in,
 )
 from sdlc_graph.harness import (
     CodingRequest,
@@ -66,6 +68,9 @@ def test_existing_workspace_policy_reaches_feature_runner(workspace, tmp_path, m
         "checks": [{"name": "Check", "argv": ["true"]}],
         "workspace_dir": str(existing.directory),
         "jj_workspace": existing.jj_name,
+        "run_workspaces": {"approved-alternate": {
+            "workspace_dir": str(existing.directory), "jj_workspace": existing.jj_name, "name": "Alternate"
+        }},
     }
     settings.write_text(json.dumps({"test": policy}))
     monkeypatch.setenv("SDLC_FEATURE_PROJECTS", str(settings))
@@ -74,6 +79,21 @@ def test_existing_workspace_policy_reaches_feature_runner(workspace, tmp_path, m
     assert request["base_sha"] == base
     assert request["workspace_dir"] == str(existing.directory)
     assert FeatureActions("run", "plan", 1, tmp_path, request, {}).runner.worktrees.existing == existing
+    options = run_options("test")
+    assert options["base_sha"] == base
+    assert options["base_ref"] == "workflow-base"
+    assert options["default_run_in"] == "configured"
+    assert [option["id"] for option in options["options"]] == ["managed", "configured", "approved-alternate"]
+    alternate = intake("test", spec, "claude", run_in="approved-alternate")
+    assert snapshotted_run_in(alternate) == "approved-alternate"
+    assert FeatureActions("run", "plan", 1, tmp_path, alternate, {}).runner.worktrees.existing == existing
+    managed = intake("test", spec, "codex", run_in="managed")
+    assert managed["base_sha"] == base
+    assert "workspace_dir" not in managed
+    assert snapshotted_run_in(managed) == "managed"
+    assert snapshotted_run_in({"workspace_dir": str(existing.directory)}) == "configured"
+    with pytest.raises(FeatureConfigurationError, match="no longer configured"):
+        intake("test", spec, "pi", run_in="unapproved")
     with pytest.raises(FeatureConfigurationError, match="Pi, OpenCode, or Claude Code"):
         intake("test", spec, "codex")
     policy["jj_workspace"] = "different-name"

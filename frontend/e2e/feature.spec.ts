@@ -1,5 +1,11 @@
 import { expect, test } from "@playwright/test";
 
+const baseSha = "1234abcd".repeat(5);
+const runOptions = {
+  base_ref: "main", base_sha: baseSha, default_run_in: "managed",
+  options: [{ id: "managed", name: "Kata-managed worktree", directory: null }],
+};
+
 test("offers a slower retry or restores the saved requirements after a runner timeout", async ({ page }) => {
   const graph = await (await page.request.get("/api/graphs/feature-bootstrap")).json();
   const id = "8fef762a-8db0-4d06-8cba-4fcf0d5375af";
@@ -68,6 +74,27 @@ test("offers a slower retry or restores the saved requirements after a runner ti
   await expect(intake.getByLabel("Feature brief")).toHaveValue("Export invoices");
   await expect(intake.getByLabel(/Acceptance criteria/)).toHaveValue("Only selected rows");
   await expect(intake.getByRole("combobox", { name: "Project", exact: true })).toHaveValue(project.id);
+});
+
+test("shows an actionable runner failure without opening technical details", async ({ page }) => {
+  const graph = await (await page.request.get("/api/graphs/feature-bootstrap")).json();
+  const id = "34f8a342-ce34-440a-882a-9a6a4fd811ce";
+  const now = new Date().toISOString();
+  const reason = "Claude Code could not authenticate on the Kata host. Run `claude auth login`.";
+  await page.route(`**/api/runs/${id}`, (route) => route.fulfill({ json: {
+    id, graph, graph_id: graph.id, graph_version: graph.version, mode: "feature", status: "failed", step_count: 3,
+    error: reason, created_at: now, updated_at: now,
+    inputs: { _sdlc_feature: { runner: "claude", spec: { title: "Example", brief: "Example", acceptance: ["Example"] } } },
+  } }));
+  await page.route(`**/api/runs/${id}/events`, (route) => route.fulfill({ json: [
+    { id: 1, node_id: "plan", step_id: "plan-1", kind: "node.failed", data: { code: "runner_auth", error: reason }, created_at: now },
+  ] }));
+  await page.route(`**/api/runs/${id}/approvals`, (route) => route.fulfill({ json: [] }));
+  await page.route(`**/api/runs/${id}/artifacts`, (route) => route.fulfill({ json: [] }));
+  await page.goto(`/?run=${id}`);
+  const panel = page.getByRole("region", { name: "Recover failed feature" });
+  await expect(panel.getByText(/Claude Code could not authenticate.*claude auth login/)).toBeVisible();
+  await expect(panel.getByText(/Fix the runner’s sign-in on the host/)).toBeVisible();
 });
 
 test("browses and registers a Git project folder", async ({ page }) => {
@@ -150,6 +177,7 @@ test("imports the chosen requirement and submits the clicked node’s model and 
   await page.route("**/api/feature-runners", (route) => route.fulfill({
     json: { default: "pi", runners: [{ id: "pi", name: "Pi", available: true }] },
   }));
+  await page.route("**/api/feature-projects/invoices/run-options", (route) => route.fulfill({ json: runOptions }));
   await page.route("**/api/feature-projects/invoices/openspec", (route) => route.fulfill({
     json: { changes: ["export-invoices"] },
   }));
@@ -198,6 +226,7 @@ test("imports the chosen requirement and submits the clicked node’s model and 
   await start.click();
   expect((await submitted).postDataJSON()).toMatchObject({
     project: "invoices", runner: "pi", flow_id: "feature-bootstrap",
+    run_in: "managed", expected_base_sha: baseSha,
     openspec: { change: "export-invoices", digest, requirements: [1] },
     node_models: {
       plan: { model: "test-provider/example", effort: "high" },
@@ -213,6 +242,10 @@ test("authors an OpenSpec change, saves a flow, registers a workspace, and choos
   const workspace = { id: "workspace-invoices", name: "Invoices", draft_pr: false };
   const flowId = "feature-flow-browser-" + Date.now();
   await page.route("**/api/feature-projects", (route) => route.fulfill({ json: [] }));
+  await page.route(`**/api/feature-projects/${workspace.id}/run-options`, (route) => route.fulfill({ json: {
+    ...runOptions, base_ref: "invoice-staging",
+    options: [...runOptions.options, { id: "staging", name: "Staging workspace", directory: "/projects/invoices-staging" }],
+  } }));
   await page.route("**/api/feature-runners", (route) => route.fulfill({
     json: { default: "pi", runners: [
       { id: "pi", name: "Pi", available: true },
@@ -267,6 +300,12 @@ test("authors an OpenSpec change, saves a flow, registers a workspace, and choos
   await expect(form.getByLabel("Title", { exact: true })).toHaveValue("Export invoices");
   await form.getByLabel(/Acceptance criteria/).fill("One row per invoice\nIncludes totals\nEmpty selections return only a header");
   await form.getByLabel("Runner", { exact: true }).selectOption("opencode");
+  const runIn = form.getByLabel("Run in", { exact: true });
+  await expect(runIn).toHaveValue("managed");
+  await runIn.selectOption("staging");
+  await expect(form.getByText("/projects/invoices-staging", { exact: true })).toBeVisible();
+  await expect(form.getByText("invoice-staging", { exact: true })).toBeVisible();
+  await expect(form.getByText(baseSha.slice(0, 12), { exact: true })).toBeVisible();
 
   const submitted = page.waitForRequest((request) =>
     request.method() === "POST" && new URL(request.url()).pathname === "/api/features");
@@ -274,6 +313,8 @@ test("authors an OpenSpec change, saves a flow, registers a workspace, and choos
   expect((await submitted).postDataJSON()).toEqual({
     project: workspace.id,
     runner: "opencode",
+    run_in: "staging",
+    expected_base_sha: baseSha,
     flow_id: flowId,
     flow_version: 1,
     spec: {

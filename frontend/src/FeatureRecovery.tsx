@@ -20,9 +20,11 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const [error, setError] = useState<string | null>(null);
   const retry = useRef<{ key: string; id: string } | null>(null);
   const failures = events.filter(({ kind }) => kind === "node.failed").reverse();
-  const last = failures.find(({ data }) => data.code === "runner_timeout" || data.code === "runner_failed") ?? failures[0];
+  const last = failures.find(({ data }) => ["runner_timeout", "runner_failed", "runner_auth"].includes(String(data.code))) ?? failures[0];
   const nodeId = last?.node_id;
   const timedOut = last?.data.code === "runner_timeout";
+  const authenticationFailed = last?.data.code === "runner_auth";
+  const reason = typeof last?.data.error === "string" ? last.data.error : run.error;
   const step = nodeId ? run.graph.nodes[nodeId]?.label ?? nodeId : null;
   const canRetry = !!previous?.spec && !previous.resume && "review_route" in run.graph.nodes;
   const terminal = run.error?.match(/^Workflow reached terminal ([a-z_]+)\.$/)?.[1];
@@ -61,9 +63,11 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   return <section className="feature-recovery" aria-label="Recover failed feature">
     <div>
       <h2>{step ? `${step} didn’t finish` : "Feature run failed"}</h2>
+      {reason && <p className="feature-note"><strong>Reason:</strong> {reason}</p>}
       <p className="feature-note">{timedOut ? `${runnerLabels[originalRunner]} reached its time limit. Allow more time, try another runner, or narrow the requirements.` :
-        "Inspect the failed step first. You can retry with more time or a different runner, or edit the saved requirements before starting again."}</p>
-      {run.error && <details className="feature-note"><summary>Technical details</summary><p>{run.error}</p></details>}
+        authenticationFailed ? "Fix the runner’s sign-in on the host, or select a different runner before continuing." :
+        "You can inspect the failed step, retry with another runner, or edit the saved requirements."}</p>
+      {run.error && run.error !== reason && <details className="feature-note"><summary>Technical details</summary><p>{run.error}</p></details>}
     </div>
     <div className="openspec-selection-actions">
       {nodeId && <button className="button" type="button" onClick={() => onInspect(nodeId)}>View failed step</button>}

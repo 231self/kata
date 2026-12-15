@@ -39,7 +39,13 @@ from .feature_review import (
     locate_evidence,
     route_reviews,
 )
-from .harness import CodingRequest, ExistingWorkspace, HarnessError, WorktreeHarness
+from .harness import (
+    CodingRequest,
+    ExistingWorkspace,
+    HarnessError,
+    RunnerAuthenticationError,
+    WorktreeHarness,
+)
 from .models import ActionResult, ArtifactDraft
 from .openspec import design_documents, spec_documents
 from .runner_models import ModelChoice
@@ -47,6 +53,9 @@ from .runners import DEFAULT_RUNNER, RunnerName, runner_for
 
 FEATURE_INPUT = "_sdlc_feature"
 ProjectId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,63}$")]
+RUN_IN_MANAGED = "managed"
+RUN_IN_CONFIGURED = "configured"
+JJWorkspaceName = Annotated[str, StringConstraints(min_length=1, max_length=120, pattern=r"^[^\r\n]+$")]
 _REVIEW_DIFF_CHUNK_BYTES = 18_000
 
 
@@ -156,6 +165,19 @@ class ProjectCheck(FeatureModel):
     timeout: int = Field(default=90, ge=1, le=600)
 
 
+class RunWorkspace(FeatureModel):
+    workspace_dir: Path
+    jj_workspace: JJWorkspaceName | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @field_validator("workspace_dir")
+    @classmethod
+    def absolute_directory(cls, path: Path) -> Path:
+        if not path.is_absolute():
+            raise ValueError("Workspace directory must be an absolute local path")
+        return path.resolve()
+
+
 class FeatureProject(FeatureModel):
     name: str = Field(min_length=1, max_length=100)
     checkout: Path
@@ -173,7 +195,8 @@ class FeatureProject(FeatureModel):
     )
 
     workspace_dir: Path | None = None
-    jj_workspace: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"^[^\r\n]+$")
+    jj_workspace: JJWorkspaceName | None = None
+    run_workspaces: dict[ProjectId, RunWorkspace] = Field(default_factory=dict, max_length=24)
 
     @field_validator("checkout", "workspace_dir")
     @classmethod
@@ -211,16 +234,36 @@ class FeatureProject(FeatureModel):
     def workspace_configuration(self):
         if self.jj_workspace is not None and self.workspace_dir is None:
             raise ValueError("jj_workspace requires workspace_dir")
+        if {RUN_IN_MANAGED, RUN_IN_CONFIGURED}.intersection(self.run_workspaces):
+            raise ValueError("managed and configured are reserved workspace IDs")
         return self
 
-    def existing_workspace(self) -> ExistingWorkspace | None:
-        if self.workspace_dir is None:
+    @property
+    def default_run_in(self) -> str:
+        return RUN_IN_CONFIGURED if self.workspace_dir is not None else RUN_IN_MANAGED
+
+    def run_workspace_options(self) -> dict[str, RunWorkspace]:
+        options = dict(self.run_workspaces)
+        if self.workspace_dir is not None:
+            options = {
+                RUN_IN_CONFIGURED: RunWorkspace(
+                    workspace_dir=self.workspace_dir, jj_workspace=self.jj_workspace
+                ),
+                **options,
+            }
+        return options
+
+    def existing_workspace(self, run_in: str) -> ExistingWorkspace | None:
+        if run_in == RUN_IN_MANAGED:
             return None
-        return ExistingWorkspace(self.checkout, self.workspace_dir, self.jj_workspace)
+        option = self.run_workspace_options().get(run_in)
+        if option is None:
+            raise FeatureConfigurationError("The selected run workspace is no longer configured")
+        return ExistingWorkspace(self.checkout, option.workspace_dir, option.jj_workspace)
 
     def fingerprint(self) -> str:
-        # Keep the policy digest of existing runs unchanged when no workspace is configured.
-        exclude = {key for key in ("workspace_dir", "jj_workspace") if getattr(self, key) is None}
+        # Preserve policy digests from before the selector for unmodified projects.
+        exclude = {key for key in ("workspace_dir", "jj_workspace", "run_workspaces") if not getattr(self, key)}
         return hashlib.sha256(self.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
@@ -438,13 +481,41 @@ def add_workspace(name: str, location: str) -> dict:
     )
 
 
+def run_options(project_id: str) -> dict:
+    project = projects()[project_id]
+    return {
+        "base_ref": project.base_branch,
+        "base_sha": _project_base(project),
+        "default_run_in": project.default_run_in,
+        "options": [
+            {"id": RUN_IN_MANAGED, "name": "Kata-managed worktree", "directory": None},
+            *(
+                {
+                    "id": key,
+                    "name": option.name or option.jj_workspace or option.workspace_dir.name,
+                    "directory": str(option.workspace_dir),
+                }
+                for key, option in project.run_workspace_options().items()
+            ),
+        ],
+    }
+
+
+def snapshotted_run_in(snapshot: dict) -> str:
+    return snapshot.get("run_in") or (
+        RUN_IN_CONFIGURED if "workspace_dir" in snapshot else RUN_IN_MANAGED
+    )
+
+
 def intake(
-    project_id: str, spec: FeatureSpec, runner: RunnerName = DEFAULT_RUNNER
+    project_id: str, spec: FeatureSpec, runner: RunnerName = DEFAULT_RUNNER,
+    *, run_in: str | None = None,
 ) -> dict:
     project = projects().get(project_id)
     if project is None:
         raise KeyError(project_id)
-    if (existing := project.existing_workspace()) is not None:
+    selected = run_in or project.default_run_in
+    if (existing := project.existing_workspace(selected)) is not None:
         if runner == "codex":
             raise FeatureConfigurationError("Use Pi, OpenCode, or Claude Code for an existing workspace")
         try:
@@ -456,6 +527,7 @@ def intake(
         "project": project_id,
         "spec": spec.model_dump(),
         "runner": runner,
+        "run_in": selected,
         "base_sha": base,
         "project_fingerprint": project.fingerprint(),
         **(
@@ -471,7 +543,10 @@ def prepare_resume(
 ) -> dict:
     """Accept only a sealed, reviewed candidate from this exact project snapshot."""
     spec = FeatureSpec.model_validate(snapshot["spec"])
-    request = intake(snapshot["project"], spec, snapshot.get("runner", "codex"))
+    request = intake(
+        snapshot["project"], spec, snapshot.get("runner", "codex"),
+        run_in=snapshotted_run_in(snapshot),
+    )
     if any(
         request[key] != snapshot.get(key) for key in ("base_sha", "project_fingerprint")
     ):
@@ -622,7 +697,10 @@ class FeatureActions:
             if override is not None
             else None,
             timeout_seconds=self.request.get("runner_timeout_seconds"),
-            existing=self.policy.existing_workspace() if "workspace_dir" in self.request else None,
+            existing=(
+                self.policy.existing_workspace(snapshotted_run_in(self.request))
+                if snapshotted_run_in(self.request) != RUN_IN_MANAGED else None
+            ),
         )
 
     def _operation(self) -> str:
@@ -772,7 +850,10 @@ class FeatureActions:
     def restore_checkpoint(self) -> ActionResult:
         resume = self.request["resume"]
         candidate = resume["candidate"]
-        current = intake(self.request["project"], self.spec, self.request["runner"])
+        current = intake(
+            self.request["project"], self.spec, self.request["runner"],
+            run_in=snapshotted_run_in(self.request),
+        )
         if any(
             current[key] != self.request[key]
             for key in ("base_sha", "project_fingerprint")
@@ -1106,6 +1187,8 @@ class FeatureActions:
                 diff_chunks=len(chunks),
                 **review.model_dump(),
             )
+        except RunnerAuthenticationError:
+            raise
         except (HarnessError, ValueError) as exc:
             reason = (
                 str(exc)

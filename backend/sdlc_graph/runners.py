@@ -24,6 +24,7 @@ from .harness import (
     CodingResult,
     ExistingWorkspace,
     HarnessError,
+    RunnerAuthenticationError,
     RunnerProcessError,
     RunnerTimeout,
     WorktreeHarness,
@@ -57,7 +58,8 @@ _BASE_ENV = (
     "PI_CODING_AGENT_DIR",
 )
 _CLAUDE_ENV = (
-    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    # Claude's local credential lookup uses USER in addition to HOME.
+    "PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
     "XDG_CACHE_HOME", "XDG_STATE_HOME", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
 )
@@ -266,7 +268,8 @@ class NativeHarness:
                     error = f"{_LABELS[self.name]} did not complete the request"
                     try:
                         with (
-                            (output.open("wb") if access != "write" else open(os.devnull, "wb")) as stream,
+                            (output.open("wb") if access != "write" or self.name == "claude"
+                             else open(os.devnull, "wb")) as stream,
                             stderr_path.open("wb") as stderr_stream,
                             subprocess.Popen(
                                 command,
@@ -286,6 +289,10 @@ class NativeHarness:
                                 job.wait()
                                 raise
                         if exit_code:
+                            if self.name == "claude":
+                                # Claude reports CLI errors in the final stdout JSON, not stderr.
+                                with output.open("rb") as stream:
+                                    self._claude_result(stream.read(65_537).decode("utf-8", errors="replace"))
                             raise RunnerProcessError(
                                 f"{_LABELS[self.name]} exited with status {exit_code}",
                                 _stderr_diagnostic(stderr_path),
@@ -300,7 +307,7 @@ class NativeHarness:
                         ) from None
                     except (OSError, ValueError):
                         raise HarnessError(error) from None
-            except RunnerTimeout:
+            except (RunnerAuthenticationError, RunnerTimeout):
                 raise
             except HarnessError:
                 if attempt == 2:
@@ -353,7 +360,7 @@ class NativeHarness:
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
             "--no-session-persistence", "--disable-slash-commands", "--permission-mode", "dontAsk",
             "--permission-prompts", "none", "--tools", ",".join(tools),
-            "--output-format", "json" if schema is not None else "text",
+            "--output-format", "json",
         ]
         if tools:
             # Read rules also cover Glob and Grep; Edit rules cover writes.
@@ -380,7 +387,18 @@ class NativeHarness:
         if not isinstance(envelope, dict) or envelope.get("type") != "result":
             return ""
         if envelope.get("is_error") is True:
-            raise RunnerProcessError("Claude Code did not complete the structured request")
+            # The envelope can also contain model output and project data. Expose
+            # fixed messages rather than returning the provider's raw stdout.
+            result = envelope.get("result")
+            if isinstance(result, str) and re.search(
+                r"not logged in|invalid api key|authentication_error|authentication failed|oauth token has expired",
+                result, re.IGNORECASE,
+            ):
+                raise RunnerAuthenticationError(
+                    "Claude Code could not authenticate on the Kata host. Run `claude auth login` "
+                    "as the account running Kata, then continue the run."
+                )
+            raise RunnerProcessError("Claude Code reported an error without a recognized diagnostic")
         result = envelope.get("structured_output")
         return json.dumps(result) if isinstance(result, dict) else ""
 

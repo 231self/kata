@@ -29,6 +29,7 @@ def test_retry_reuses_the_feature_snapshot_without_reusing_approvals(
         "project": "example",
         "spec": spec,
         "runner": "pi",
+        "run_in": "approved-alternate",
         "node_models": {"implement": choice},
     }
     source = {
@@ -63,11 +64,12 @@ def test_retry_reuses_the_feature_snapshot_without_reusing_approvals(
     monkeypatch.setattr(
         api,
         "intake",
-        lambda project, spec, runner: {
+        lambda project, spec, runner, *, run_in: {
             **base,
             "project": project,
             "spec": spec.model_dump(),
             "runner": runner,
+            "run_in": run_in,
         },
     )
     url = f"/api/runs/{source_id}/retry-feature"
@@ -83,6 +85,7 @@ def test_retry_reuses_the_feature_snapshot_without_reusing_approvals(
         assert request["retry_of"] == source_id and request["node_models"] == {
             "implement": choice
         }
+        assert request["run_in"] == "approved-alternate"
         assert "approval_id" not in request
         runner = runner_for(
             "pi", tmp_path, tmp_path, timeout_seconds=request["runner_timeout_seconds"]

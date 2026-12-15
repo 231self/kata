@@ -82,7 +82,9 @@ The registered checkout supplies the committed source. The lab leaves local edit
 
 In a project entry in `SDLC_FEATURE_PROJECTS`, set `workspace_dir` to the absolute path of a dedicated, existing workspace from that same repository. For a jj workspace, also set `jj_workspace` to its exact name (`jj workspace list`). For a regular linked Git worktree, omit `jj_workspace`. Omit both fields to keep the default disposable Git worktrees.
 
-For example, add these fields to the Data Platform project entry alongside its existing `checkout` and check settings:
+The **Run in** selector shows **Kata-managed worktree** and any existing workspaces approved for the selected project. It shows the base ref and pinned commit separately from the execution directory. A registered directory is not a different source base: both choices use the project's configured base. Retry and Proceed keep the original run's choice.
+
+For example, add these fields to the Data Platform project entry alongside its existing `checkout` and check settings. This is the default choice for the project, but the operator can choose a Kata-managed worktree for a specific run:
 
 ```json
 {
@@ -90,6 +92,8 @@ For example, add these fields to the Data Platform project entry alongside its e
   "jj_workspace": "data-platform-kata"
 }
 ```
+
+To offer multiple approved directories, add a `run_workspaces` object keyed by workspace ID. Each entry accepts `workspace_dir`, optional `jj_workspace`, and an optional display `name`. The browser sends an ID, not an arbitrary path. If only `run_workspaces` is set, new runs default to a Kata-managed worktree.
 
 Use Pi, OpenCode, or Claude Code. The workspace must be separate from the source checkout and non-sparse. Reusable workspaces do not support submodules, tracked edits, or non-ignored untracked files. Git-ignored files such as virtualenvs and caches are allowed in a user-provided workspace. Kata temporarily moves them into a private `.kata-ignored-*` folder next to the workspace and restores them after each runner call. If the host is terminated abruptly, inspect that folder and restore any parked files before retrying.
 
