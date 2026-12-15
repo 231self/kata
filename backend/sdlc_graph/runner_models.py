@@ -25,6 +25,7 @@ MODEL_HANDLERS = frozenset(
     {"feature_plan", "feature_implement", "feature_review", "feature_repair"}
 )
 PI_EFFORTS = ["off", "minimal", "low", "medium", "high"]
+CLAUDE_EFFORTS = ["low", "medium", "high"]
 MAX_OUTPUT = 2 * 1024 * 1024
 TTL_SECONDS = 60
 
@@ -249,8 +250,24 @@ def _codex(command: str, cwd: Path, env: dict[str, str]) -> list[ModelOption]:
     return []
 
 
+def _claude() -> list[ModelOption]:
+    # Claude Code resolves aliases at runtime and does not expose a model-list CLI.
+    options = [
+        ModelOption(id="sonnet", label="Sonnet", efforts=CLAUDE_EFFORTS),
+        ModelOption(id="opus", label="Opus", efforts=CLAUDE_EFFORTS),
+        ModelOption(id="haiku", label="Haiku", efforts=[]),
+    ]
+    configured = os.getenv("SDLC_CLAUDE_MODEL")
+    if configured not in {item.id for item in options} and (option := _option(configured, configured, [])):
+        options.append(option)
+    return options
+
+
 def model_catalog(runner: str) -> list[ModelOption]:
     from .runners import _BASE_ENV, NativeHarness, executable
+
+    if runner == "claude":
+        return _claude()
 
     with _lock:
         cached = _cache.get(runner)

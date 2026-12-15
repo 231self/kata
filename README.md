@@ -3,7 +3,7 @@
 [![CI](https://github.com/231self/sdlc-graph-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/231self/sdlc-graph-lab/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Kata is a browser app for taking a feature from a human-written spec to a verified candidate in an existing Git repository. Pi is the default runner, and OpenCode or Codex can be selected per run. DBOS checkpoints each run in SQLite by default, while the React Flow dashboard shows the graph, verification evidence, and human decisions.
+Kata is a browser app for taking a feature from a human-written spec to a verified candidate in an existing Git repository. Pi is the default runner, and OpenCode, Codex, or Claude Code can be selected per feature run. DBOS checkpoints each run in SQLite by default, while the React Flow dashboard shows the graph, verification evidence, and human decisions.
 
 [Deliver a feature](#deliver-a-feature) · [Run the deterministic demo](#run-the-deterministic-demo) · [Agent setup prompt](#agent-setup-prompt) · [Architecture](#architecture)
 
@@ -68,7 +68,7 @@ In a second terminal, run `npm run dev --prefix frontend` and open the URL print
 
 1. Select **Feature delivery** in **Workflow**, click **Add workspace**, and enter the root directory of your local Git checkout. The app uses the committed base branch and preserves any local edits.
 2. Use the built-in flow or click **Create flow** to change failure routes and budgets. Preview the graph and save a revision. Each run keeps the flow version it started with, including its required verification and approval stages.
-3. Select **Pi**, **OpenCode**, or **Codex**. Describe the feature in chat or enter the requirements directly. Edit the acceptance criteria and click **Start feature**.
+3. Select **Pi**, **OpenCode**, **Codex**, or **Claude Code**. Describe the feature in chat or enter the requirements directly. Edit the acceptance criteria and click **Start feature**.
 4. Follow the run in the graph. Download the OpenSpec proposal, requirements delta, design, and tasks from the **Implementation design and plan** artifact.
 5. At **Feature outcome review**, inspect the checks, reviewer findings, and verified patch, then accept or decline the outcome. Accepting asks how the candidate should be handed off: **Download verified patch**, **Apply patch to source workspace** (written into the registered checkout without committing; conflicting local edits block it), **Apply patch and commit to base branch** (one local commit on the base branch; requires a clean checkout on that branch), or **Open draft pull request** for projects with `github_repo` configured. A pending decision pulses in the run status, the Approvals badge, and the review card until someone intervenes. Merge and deployment follow the repository's release process.
 
@@ -113,7 +113,7 @@ Copy this prompt to a coding agent running on the machine where you want to use 
 ```text
 Set up and run Kata from this checkout. Read README.md and
 docs/features.md first. Check which of Docker with Compose, uv, Node,
-Pi, OpenCode, Codex, and oMLX are available and whether an instance is
+Pi, OpenCode, Codex, Claude Code, and oMLX are available and whether an instance is
 already running. Then ask me the questions relevant to my setup in one
 short message. Skip any choice I have already made.
 
@@ -125,8 +125,8 @@ short message. Skip any choice I have already made.
 3. Demo planner, if running the demo: Keep deterministic planning or use
    MagenticBrain through oMLX? If I choose MagenticBrain, ask for the
    reachable /v1 endpoint and model ID, or verify the ones already set.
-4. Feature runner, if delivering features: Pi (default), OpenCode, or
-   Codex? Ask which configured provider/model to use when it is unclear.
+4. Feature runner, if delivering features: Pi (default), OpenCode,
+   Codex, or Claude Code? Ask which configured provider/model to use when it is unclear.
    For a custom OpenCode provider such as oMLX, use a host-side provider
    config. Ask me to configure any missing credentials locally.
 5. Project, if delivering features: Confirm the absolute checkout path,
@@ -191,7 +191,7 @@ flowchart LR
     DSL[Built-in YAML and saved feature flows] --> Runtime
     Runtime --> DB[(SQLite or PostgreSQL)]
     Runtime --> Actions[Action and reviewer registry]
-    Actions --> Harness[Deterministic, Pi, OpenCode, and Codex harnesses]
+    Actions --> Harness[Deterministic, Pi, OpenCode, Codex, and Claude Code harnesses]
     Harness --> Git[(Git commits and worktrees)]
     Runtime --> OTLP[OpenTelemetry exporter]
     OTLP -.-> Langfuse[Optional Langfuse project]
