@@ -74,7 +74,7 @@ def test_existing_workspace_policy_reaches_feature_runner(workspace, tmp_path, m
     assert request["base_sha"] == base
     assert request["workspace_dir"] == str(existing.directory)
     assert FeatureActions("run", "plan", 1, tmp_path, request, {}).runner.worktrees.existing == existing
-    with pytest.raises(FeatureConfigurationError, match="Select Pi or OpenCode"):
+    with pytest.raises(FeatureConfigurationError, match="Pi, OpenCode, or Claude Code"):
         intake("test", spec, "codex")
     policy["jj_workspace"] = "different-name"
     settings.write_text(json.dumps({"test": policy}))

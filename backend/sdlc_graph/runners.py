@@ -31,12 +31,12 @@ from .harness import (
 from .run_stop import wait
 from .runner_models import ModelChoice
 
-RunnerName = Literal["pi", "opencode", "codex"]
-NativeRunner = Literal["pi", "opencode"]
+RunnerName = Literal["pi", "opencode", "codex", "claude"]
+NativeRunner = Literal["pi", "opencode", "claude"]
 Access = Literal["none", "read", "write"]
-RUNNER_NAMES: tuple[RunnerName, ...] = ("pi", "opencode", "codex")
+RUNNER_NAMES: tuple[RunnerName, ...] = ("pi", "opencode", "codex", "claude")
 DEFAULT_RUNNER: RunnerName = "pi"
-_LABELS = {"pi": "Pi", "opencode": "OpenCode", "codex": "Codex"}
+_LABELS = {"pi": "Pi", "opencode": "OpenCode", "codex": "Codex", "claude": "Claude Code"}
 _BASE_ENV = (
     "PATH",
     "HOME",
@@ -55,6 +55,11 @@ _BASE_ENV = (
     "CODEX_API_KEY",
     "OPENCODE_API_KEY",
     "PI_CODING_AGENT_DIR",
+)
+_CLAUDE_ENV = (
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    "XDG_CACHE_HOME", "XDG_STATE_HOME", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
 )
 
 
@@ -96,7 +101,7 @@ def runner_for(
         raise HarnessError(f"Invalid {_LABELS[name]} timeout configuration") from None
     if name == "codex":
         if existing is not None:
-            raise HarnessError("Select Pi or OpenCode for an existing workspace")
+            raise HarnessError("Use Pi, OpenCode, or Claude Code for an existing workspace")
         return CodexHarness(
             repo,
             workspaces,
@@ -179,15 +184,17 @@ class NativeHarness:
         structure = json.dumps(schema.model_json_schema(), ensure_ascii=False)
         # Structured output is model-generated; retry a malformed reply once.
         for attempt in (1, 2):
-            reply = self._execute(
-                cwd,
-                f"{prompt}\n\nReturn one JSON object matching this schema, with no prose "
-                f"outside the object:\n{structure}",
-                access,
-                operation_id=(
-                    operation_id if attempt == 1 else f"{operation_id}/attempt-{attempt}"
-                ),
-            ).strip()
+            operation = operation_id if attempt == 1 else f"{operation_id}/attempt-{attempt}"
+            if self.name == "claude":
+                reply = self._execute(cwd, prompt, access, operation_id=operation, schema=structure)
+            else:
+                reply = self._execute(
+                    cwd,
+                    f"{prompt}\n\nReturn one JSON object matching this schema, with no prose "
+                    f"outside the object:\n{structure}",
+                    access,
+                    operation_id=operation,
+                ).strip()
             if reply.startswith("```") and reply.endswith("```"):
                 reply = reply.partition("\n")[2].removesuffix("```").strip()
             try:
@@ -201,9 +208,11 @@ class NativeHarness:
                     ) from None
 
     def _execute(
-        self, cwd: Path, prompt: str, access: Access, *, operation_id: str | None = None
+        self, cwd: Path, prompt: str, access: Access, *, operation_id: str | None = None,
+        schema: str | None = None,
     ) -> str:
-        env = {key: os.environ[key] for key in _BASE_ENV if key in os.environ}
+        keys = _CLAUDE_ENV if self.name == "claude" else _BASE_ENV
+        env = {key: os.environ[key] for key in keys if key in os.environ}
         choice = self.choice
         model = choice.model if choice else os.getenv(f"SDLC_{self.name.upper()}_MODEL")
         run_root = self.worktrees.workspace_dir.parent
@@ -212,7 +221,8 @@ class NativeHarness:
             if operation_id
             else Path.cwd() / ".sdlc" / "runner-sessions"
         )
-        session_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.name != "claude":
+            session_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         operation_key = operation_id or str(uuid.uuid4())
         if self.name == "opencode":
             opencode_data = session_root / "opencode-data"
@@ -237,10 +247,15 @@ class NativeHarness:
                     else:
                         if access != "none":
                             self._check_worktree_links(cwd)
-                        command = self._opencode(access, config, env, runner_session)
+                        command = (
+                            self._claude(access, schema) if self.name == "claude"
+                            else self._opencode(access, config, env, runner_session)
+                        )
                     if choice and choice.effort:
                         if self.name == "pi":
                             command.extend(("--thinking", choice.effort))
+                        elif self.name == "claude":
+                            command.extend(("--effort", choice.effort))
                         else:
                             model = f"{choice.model}#{choice.effort}"
                     if model:
@@ -275,7 +290,10 @@ class NativeHarness:
                                 f"{_LABELS[self.name]} exited with status {exit_code}",
                                 _stderr_diagnostic(stderr_path),
                             )
-                        return self._reply(output, error) if access != "write" else ""
+                        if access == "write":
+                            return ""
+                        reply = self._reply(output, error)
+                        return self._claude_result(reply) if schema is not None else reply
                     except subprocess.TimeoutExpired:
                         raise RunnerTimeout(
                             f"{_LABELS[self.name]} exceeded its time budget"
@@ -322,6 +340,51 @@ class NativeHarness:
         ]
 
     @staticmethod
+    def _claude(access: Access, schema: str | None) -> list[str]:
+        tools = {
+            "none": (),
+            "read": ("Read", "Glob", "Grep"),
+            "write": ("Read", "Glob", "Grep", "Edit", "Write"),
+        }[access]
+        # Restricted mode scopes file tools to the checkout. Safe mode also
+        # disables hooks, plugins, and auto-discovered project instructions.
+        command = [
+            executable("claude"), "--print", "--restricted", "--safe-mode",
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--no-session-persistence", "--disable-slash-commands", "--permission-mode", "dontAsk",
+            "--permission-prompts", "none", "--tools", ",".join(tools),
+            "--output-format", "json" if schema is not None else "text",
+        ]
+        if tools:
+            # Read rules also cover Glob and Grep; Edit rules cover writes.
+            file_actions = ("Read", "Edit") if access == "write" else ("Read",)
+            deny = [
+                f"{tool}({path})"
+                for tool in file_actions
+                for name in (".git", ".jj", ".[gG][iI][tT]", ".[jJ][jJ]")
+                for path in (f"./{name}", f"./{name}/**", f"./**/{name}", f"./**/{name}/**")
+            ]
+            command.extend(("--allowedTools", ",".join(tools), "--settings", json.dumps({
+                "permissions": {"deny": deny},
+            })))
+        if schema is not None:
+            command.extend(("--json-schema", schema))
+        return command
+
+    @staticmethod
+    def _claude_result(reply: str) -> str:
+        try:
+            envelope = json.loads(reply)
+        except ValueError:
+            return ""
+        if not isinstance(envelope, dict) or envelope.get("type") != "result":
+            return ""
+        if envelope.get("is_error") is True:
+            raise RunnerProcessError("Claude Code did not complete the structured request")
+        result = envelope.get("structured_output")
+        return json.dumps(result) if isinstance(result, dict) else ""
+
+    @staticmethod
     def _check_worktree_links(root: Path) -> None:
         for directory, folders, files in os.walk(root, followlinks=False):
             for name in (*folders, *files):
@@ -331,13 +394,13 @@ class NativeHarness:
                         resolved = path.resolve()
                     except (OSError, RuntimeError):
                         raise HarnessError(
-                            "OpenCode checkout contains an unreadable link"
+                            "The runner checkout contains an unreadable link"
                         ) from None
                     if not resolved.is_relative_to(root) or {".git", ".jj"}.intersection(
                         item.lower() for item in resolved.relative_to(root).parts
                     ):
                         raise HarnessError(
-                            "OpenCode checkout contains a link outside project files"
+                            "The runner checkout contains a link outside project files"
                         )
 
     @staticmethod

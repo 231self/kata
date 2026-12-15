@@ -446,7 +446,7 @@ def intake(
         raise KeyError(project_id)
     if (existing := project.existing_workspace()) is not None:
         if runner == "codex":
-            raise FeatureConfigurationError("Select Pi or OpenCode for an existing workspace")
+            raise FeatureConfigurationError("Use Pi, OpenCode, or Claude Code for an existing workspace")
         try:
             existing.locate()
         except HarnessError as exc:

@@ -30,6 +30,12 @@ from sdlc_graph.runners import NativeHarness
             ["--model", "provider/example#medium"],
         ),
         (
+            "claude",
+            "sonnet",
+            "high",
+            ["--effort", "high", "--model", "sonnet"],
+        ),
+        (
             "codex",
             "example",
             "high",
@@ -62,7 +68,9 @@ def test_model_and_effort_reach_selected_nodes_cli(
         override._execute(tmp_path, "sample", "none", operation_id="run/plan/attempt-1")
     args = captured.read_text().splitlines()
     assert any(args[i : i + len(selector)] == selector for i in range(len(args)))
-    if runner != "codex":
+    if runner == "claude":
+        assert "--no-session-persistence" in args
+    elif runner != "codex":
         assert "--session" in args
         if runner == "pi":
             assert "--session-dir" in args
@@ -75,6 +83,56 @@ def test_model_and_effort_reach_selected_nodes_cli(
         assert default.model is None
     else:
         assert default.choice is None
+
+
+@pytest.mark.parametrize(
+    ("access", "tools"),
+    [("none", ""), ("read", "Read,Glob,Grep"), ("write", "Read,Glob,Grep,Edit,Write")],
+)
+def test_claude_limits_tools_and_disables_external_context(access, tools):
+    args = NativeHarness._claude(access, None)
+    for flag in ("--restricted", "--safe-mode", "--strict-mcp-config", "--no-session-persistence"):
+        assert flag in args
+    assert "--dangerously-skip-permissions" not in args
+    assert "--worktree" not in args
+    assert args[args.index("--tools") + 1] == tools
+    assert args[args.index("--permission-mode") + 1] == "dontAsk"
+    assert json.loads(args[args.index("--mcp-config") + 1]) == {"mcpServers": {}}
+    if tools:
+        settings = json.loads(args[args.index("--settings") + 1])
+        for tool in (("Read", "Edit") if access == "write" else ("Read",)):
+            assert f"{tool}(./.git/**)" in settings["permissions"]["deny"]
+            assert f"{tool}(./.jj/**)" in settings["permissions"]["deny"]
+
+
+def test_claude_parses_and_validates_the_structured_result(tmp_path, monkeypatch):
+    cli = tmp_path / "fake-claude"
+    captured = tmp_path / "arguments"
+    envelope = {"type": "result", "is_error": False, "structured_output": {"findings": []}}
+    cli.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(captured))}\n"
+        f"printf '%s\\n' {shlex.quote(json.dumps(envelope))}\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setenv("SDLC_CLAUDE_EXECUTABLE", str(cli))
+    runner = NativeHarness("claude", tmp_path, tmp_path / "worktrees", 10)
+    assert runner.draft("Test draft", CandidateReview).findings == []
+    args = captured.read_text().splitlines()
+    assert args[args.index("--output-format") + 1] == "json"
+    assert json.loads(args[args.index("--json-schema") + 1]) == CandidateReview.model_json_schema()
+    assert args[-2:] == ["--", "Test draft"]
+    assert not (tmp_path / "runner-sessions").exists()
+    assert NativeHarness._claude_result('{"type":"result","result":"{}"}') == ""
+    with pytest.raises(RunnerProcessError):
+        NativeHarness._claude_result('{"type":"result","is_error":true}')
+
+
+def test_claude_model_catalog_lists_aliases_and_configured_model(monkeypatch):
+    monkeypatch.setenv("SDLC_CLAUDE_MODEL", "claude-configured-model")
+    options = {option.id: option for option in runner_models.model_catalog("claude")}
+    assert set(options) == {"sonnet", "opus", "haiku", "claude-configured-model"}
+    assert options["sonnet"].efforts == ["low", "medium", "high"]
+    assert options["haiku"].efforts == []
 
 
 def test_native_runner_discards_write_mode_event_output(tmp_path, monkeypatch):

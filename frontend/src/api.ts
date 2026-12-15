@@ -6,7 +6,7 @@ export type NodeKind = "action" | "fork" | "join" | "approval" | "terminal";
 
 export interface FeatureProject { id: string; name: string; draft_pr: boolean }
 export interface WorkspaceDirectory { path: string; parent: string | null; folders: string[]; is_checkout: boolean; limited: boolean }
-export type Runner = "pi" | "opencode" | "codex";
+export type Runner = "pi" | "opencode" | "codex" | "claude";
 export interface RunnerOption { id: Runner; name: string; available: boolean }
 export interface ModelOption { id: string; label: string; efforts: string[] }
 export interface ModelChoice { model: string; effort: string | null }
@@ -224,7 +224,7 @@ export const api = {
 export const isFeatureFlow = (graph: WorkflowGraph | undefined) =>
   graph?.id === "feature-bootstrap" || !!graph?.id.startsWith("feature-flow-");
 
-export const runnerLabels: Record<Runner, string> = { pi: "Pi", opencode: "OpenCode", codex: "Codex" };
+export const runnerLabels: Record<Runner, string> = { pi: "Pi", opencode: "OpenCode", codex: "Codex", claude: "Claude Code" };
 
 export const handoffLabels: Record<Handoff, string> = {
   patch: "Download verified patch",
