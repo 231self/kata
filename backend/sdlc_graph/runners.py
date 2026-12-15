@@ -16,7 +16,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from .harness import (
     CodexHarness,
@@ -185,14 +185,16 @@ class NativeHarness:
     ) -> Result:
         structure = json.dumps(schema.model_json_schema(), ensure_ascii=False)
         # Structured output is model-generated; retry a malformed reply once.
+        feedback = ""
         for attempt in (1, 2):
             operation = operation_id if attempt == 1 else f"{operation_id}/attempt-{attempt}"
+            attempt_prompt = prompt + feedback
             if self.name == "claude":
-                reply = self._execute(cwd, prompt, access, operation_id=operation, schema=structure)
+                reply = self._execute(cwd, attempt_prompt, access, operation_id=operation, schema=structure)
             else:
                 reply = self._execute(
                     cwd,
-                    f"{prompt}\n\nReturn one JSON object matching this schema, with no prose "
+                    f"{attempt_prompt}\n\nReturn one JSON object matching this schema, with no prose "
                     f"outside the object:\n{structure}",
                     access,
                     operation_id=operation,
@@ -203,11 +205,22 @@ class NativeHarness:
                 if len(reply.encode()) > 65_536:
                     raise ValueError
                 return schema.model_validate_json(reply)
-            except ValueError:
+            except ValueError as exc:
+                # Field names from the schema are safe to surface; model values aren't.
+                fields = sorted({
+                    loc[0] for error in exc.errors(include_input=False, include_context=False, include_url=False)
+                    if (loc := error["loc"]) and loc[0] in schema.model_fields
+                }) if isinstance(exc, ValidationError) else []
+                constraint = f" (check {', '.join(fields)})" if fields else ""
                 if attempt == 2:
-                    raise HarnessError(
-                        f"{_LABELS[self.name]} returned an invalid structured result"
+                    raise RunnerProcessError(
+                        f"{_LABELS[self.name]} returned an invalid {schema.__name__} response after two attempts{constraint}."
                     ) from None
+                feedback = (
+                    f"\n\nThe previous response did not match the required schema{constraint}. "
+                    "Check the item counts and length limits before answering again."
+                )
+        raise AssertionError("structured runner exhausted its attempts without a result")
 
     def _execute(
         self, cwd: Path, prompt: str, access: Access, *, operation_id: str | None = None,
