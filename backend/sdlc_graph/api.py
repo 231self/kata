@@ -672,7 +672,9 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
         raise HTTPException(
             status_code=404, detail="Unknown or disabled feature project"
         ) from exc
-    except (FeatureConfigurationError, HarnessError):
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except HarnessError:
         raise HTTPException(
             status_code=503,
             detail="The feature project or its base branch is unavailable",

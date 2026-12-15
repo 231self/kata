@@ -20,6 +20,7 @@ from pydantic import (
     StringConstraints,
     TypeAdapter,
     field_validator,
+    model_validator,
 )
 
 from .feature_io import (
@@ -38,7 +39,7 @@ from .feature_review import (
     locate_evidence,
     route_reviews,
 )
-from .harness import CodingRequest, HarnessError, WorktreeHarness
+from .harness import CodingRequest, ExistingWorkspace, HarnessError, WorktreeHarness
 from .models import ActionResult, ArtifactDraft
 from .openspec import design_documents, spec_documents
 from .runner_models import ModelChoice
@@ -171,9 +172,14 @@ class FeatureProject(FeatureModel):
         default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$"
     )
 
-    @field_validator("checkout")
+    workspace_dir: Path | None = None
+    jj_workspace: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"^[^\r\n]+$")
+
+    @field_validator("checkout", "workspace_dir")
     @classmethod
-    def absolute_checkout(cls, path: Path) -> Path:
+    def absolute_checkout(cls, path: Path | None) -> Path | None:
+        if path is None:
+            return None
         if not path.is_absolute():
             raise ValueError("Project checkout must be an absolute local path")
         return path.resolve()
@@ -201,8 +207,21 @@ class FeatureProject(FeatureModel):
             normalized.append(str(path))
         return normalized
 
+    @model_validator(mode="after")
+    def workspace_configuration(self):
+        if self.jj_workspace is not None and self.workspace_dir is None:
+            raise ValueError("jj_workspace requires workspace_dir")
+        return self
+
+    def existing_workspace(self) -> ExistingWorkspace | None:
+        if self.workspace_dir is None:
+            return None
+        return ExistingWorkspace(self.checkout, self.workspace_dir, self.jj_workspace)
+
     def fingerprint(self) -> str:
-        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+        # Keep the policy digest of existing runs unchanged when no workspace is configured.
+        exclude = {key for key in ("workspace_dir", "jj_workspace") if getattr(self, key) is None}
+        return hashlib.sha256(self.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
 class Plan(FeatureModel):
@@ -425,6 +444,13 @@ def intake(
     project = projects().get(project_id)
     if project is None:
         raise KeyError(project_id)
+    if (existing := project.existing_workspace()) is not None:
+        if runner == "codex":
+            raise FeatureConfigurationError("Select Pi or OpenCode for an existing workspace")
+        try:
+            existing.locate()
+        except HarnessError as exc:
+            raise FeatureConfigurationError(str(exc)) from None
     base = _project_base(project)
     return {
         "project": project_id,
@@ -432,6 +458,11 @@ def intake(
         "runner": runner,
         "base_sha": base,
         "project_fingerprint": project.fingerprint(),
+        **(
+            {"workspace_dir": str(existing.directory), "jj_workspace": existing.jj_name}
+            if existing is not None
+            else {}
+        ),
     }
 
 
@@ -591,6 +622,7 @@ class FeatureActions:
             if override is not None
             else None,
             timeout_seconds=self.request.get("runner_timeout_seconds"),
+            existing=self.policy.existing_workspace() if "workspace_dir" in self.request else None,
         )
 
     def _operation(self) -> str:

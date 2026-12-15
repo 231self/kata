@@ -22,6 +22,7 @@ from .harness import (
     CodexHarness,
     CodingRequest,
     CodingResult,
+    ExistingWorkspace,
     HarnessError,
     RunnerProcessError,
     RunnerTimeout,
@@ -81,6 +82,7 @@ def runner_for(
     *,
     choice: ModelChoice | None = None,
     timeout_seconds: int | None = None,
+    existing: ExistingWorkspace | None = None,
 ) -> CodexHarness | NativeHarness:
     try:
         timeout = float(
@@ -93,6 +95,8 @@ def runner_for(
     except ValueError:
         raise HarnessError(f"Invalid {_LABELS[name]} timeout configuration") from None
     if name == "codex":
+        if existing is not None:
+            raise HarnessError("Select Pi or OpenCode for an existing workspace")
         return CodexHarness(
             repo,
             workspaces,
@@ -102,7 +106,7 @@ def runner_for(
             model=choice.model if choice else os.getenv("SDLC_CODEX_MODEL"),
             effort=choice.effort if choice else None,
         )
-    return NativeHarness(name, repo, workspaces, timeout, choice=choice)
+    return NativeHarness(name, repo, workspaces, timeout, choice=choice, existing=existing)
 
 
 def _stderr_diagnostic(path: Path) -> str | None:
@@ -131,9 +135,10 @@ class NativeHarness:
         timeout: float,
         *,
         choice: ModelChoice | None = None,
+        existing: ExistingWorkspace | None = None,
     ):
         self.name = name
-        self.worktrees = WorktreeHarness(repo, workspaces)
+        self.worktrees = WorktreeHarness(repo, workspaces, existing=existing)
         self.timeout = timeout
         self.choice = choice
 
@@ -156,7 +161,7 @@ class NativeHarness:
     ) -> Result:
         base = self.worktrees._resolve(request.base_ref or "HEAD")
         key = hashlib.sha256(request.operation_id.encode()).hexdigest()
-        with self.worktrees._checkout(base, key) as checkout:
+        with self.worktrees._checkout(base, key) as (checkout, _):
             return self._structured(
                 checkout, request.prompt, schema, "read", operation_id=request.operation_id
             )
@@ -328,9 +333,9 @@ class NativeHarness:
                         raise HarnessError(
                             "OpenCode checkout contains an unreadable link"
                         ) from None
-                    if not resolved.is_relative_to(root) or ".git" in {
+                    if not resolved.is_relative_to(root) or {".git", ".jj"}.intersection(
                         item.lower() for item in resolved.relative_to(root).parts
-                    }:
+                    ):
                         raise HarnessError(
                             "OpenCode checkout contains a link outside project files"
                         )
@@ -351,7 +356,8 @@ class NativeHarness:
             *(
                 {"action": tool, "resource": resource, "effect": "deny"}
                 for tool in allowed
-                for resource in (".git", ".git/**", "**/.git", "**/.git/**")
+                for metadata in (".[gG][iI][tT]", ".[jJ][jJ]")
+                for resource in (metadata, f"{metadata}/**", f"**/{metadata}", f"**/{metadata}/**")
             ),
         ]
         settings: dict = {}

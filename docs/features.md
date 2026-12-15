@@ -77,6 +77,23 @@ For project-specific checks or draft PR publication, set `SDLC_FEATURE_PROJECTS`
 
 The registered checkout supplies the committed source. The lab leaves local edits and project branches alone. It keeps run worktrees and candidate commits in private run storage. An accepted outcome records the human decision and the chosen handoff: a patch download, an application of the patch to the registered checkout (clean, uncommitted), an application and one local commit on the base branch (requires a clean checkout on that branch; refuses a mismatched branch or dirty tracked files), or the draft pull request. The repository's release process handles merge and deployment.
 
+### Reuse an existing Git or jj workspace
+
+In a project entry in `SDLC_FEATURE_PROJECTS`, set `workspace_dir` to the absolute path of a dedicated, existing workspace from that same repository. For a jj workspace, also set `jj_workspace` to its exact name (`jj workspace list`). For a regular linked Git worktree, omit `jj_workspace`. Omit both fields to keep the default disposable Git worktrees.
+
+For example, add these fields to the Data Platform project entry alongside its existing `checkout` and check settings:
+
+```json
+{
+  "workspace_dir": "/absolute/path/to/data-platform-kata",
+  "jj_workspace": "data-platform-kata"
+}
+```
+
+Use Pi or OpenCode. The workspace must be separate from the source checkout and non-sparse. Reusable workspaces do not support submodules, tracked edits, or non-ignored untracked files. Git-ignored files such as virtualenvs and caches are allowed in a user-provided workspace. Kata temporarily moves them into a private `.kata-ignored-*` folder next to the workspace and restores them after each runner call. If the host is terminated abruptly, inspect that folder and restore any parked files before retrying.
+
+Do not edit the directory or run Git/jj in it while Kata is using it. Kata serializes runner access, temporarily loads the pinned base or candidate, and restores the original files without switching the workspace’s Git branch or jj revision. It creates no additional checkout or jj workspace. Candidate commits and checks still use private run storage, and outcome approval still controls handoff to the source checkout. Unfinished edits in a reusable workspace are not retained on stop. Kata-generated worktrees still start without local files.
+
 ## Author and launch
 
 1. In **Workflow**, select **Feature delivery**. Click **Add workspace → Browse project folders** and select the root of your Git checkout, or enter its full path. The browser lists folders only under the configured workspace roots on the API host. Click **Use workspace** to register the checkout for this and future runs.
