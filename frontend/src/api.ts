@@ -70,6 +70,47 @@ export interface Run extends RunSummary {
   error: string | null;
 }
 
+export interface HistoryApproval {
+  id: string;
+  node_id: string;
+  status: Approval["status"];
+  actor: string | null;
+  reason: string | null;
+  handoff?: Handoff | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export interface RunLineage {
+  kind: "proceed" | "retry" | "resume";
+  source_run: string;
+}
+
+export interface RunHistoryEntry {
+  id: string;
+  graph_id: string;
+  graph_name: string | null;
+  graph_version: number;
+  mode: Mode | "feature";
+  status: RunStatus;
+  step_count: number;
+  created_at: string;
+  updated_at: string;
+  error: string | null;
+  project: { id: string; name: string } | null;
+  title: string | null;
+  runner: Runner | null;
+  planner_model: string | null;
+  node_models: NodeModels;
+  base_sha: string | null;
+  acceptance_count: number;
+  openspec_change: string | null;
+  lineage: RunLineage | null;
+  handoff: Handoff | null;
+  approvals: HistoryApproval[];
+  artifact_count: number;
+}
+
 export interface RuntimeEvent {
   id: number;
   kind: string;
@@ -135,6 +176,8 @@ function post<T>(path: string, payload: unknown, signal?: AbortSignal) {
 export const api = {
   graphs: (signal: AbortSignal) => request<WorkflowGraph[]>("/graphs", { signal }),
   runs: (signal?: AbortSignal) => request<RunSummary[]>("/runs", { signal }),
+  runHistory: (signal?: AbortSignal, limit = 200) =>
+    request<RunHistoryEntry[]>(`/runs/history?limit=${limit}`, { signal }),
   config: (signal: AbortSignal) => request<{ modes: Mode[]; planners?: Planner[] }>("/config", { signal }),
   start: (graph_id: string, mode: Mode, planner: Planner) => post<{ id: string }>("/runs", { graph_id, mode, planner }),
   featureProjects: (signal: AbortSignal) => request<FeatureProject[]>("/feature-projects", { signal }),

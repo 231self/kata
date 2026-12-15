@@ -321,3 +321,97 @@ def test_demo_converges_and_releases_only_when_approved(
             artifact["kind"] != "release"
             for artifact in _get(client, f"{denied_path}/artifacts")
         )
+
+
+def test_run_history_reports_feature_context_and_lineage(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from sdlc_graph import api as api_module
+    from sdlc_graph import runtime
+
+    created = datetime(2026, 12, 14, 22, 24, tzinfo=UTC)
+    row = {
+        "id": "d56cf3d9-4262-5b6a-bd17-f36f4a41a66f",
+        "graph_id": "feature-bootstrap",
+        "graph_name": "Feature continuation from Independent review",
+        "graph_version": 2,
+        "mode": "feature",
+        "status": "succeeded",
+        "step_count": 12,
+        "created_at": created,
+        "updated_at": created,
+        "error": None,
+        "inputs": {
+            "_sdlc_feature": {
+                "project": "workspace-stratus",
+                "spec": {
+                    "title": "build-stratus-edge-suite",
+                    "brief": "Deliver the selected requirements.",
+                    "acceptance": ["AC-01", "AC-02"],
+                },
+                "runner": "pi",
+                "base_sha": "56191bbf" + "0" * 32,
+                "node_models": {"repair": {"model": "provider/model", "effort": None}},
+                "openspec_source": {
+                    "change": "build-stratus-edge-suite",
+                    "digest": "abc",
+                    "requirements": [1],
+                },
+                "proceed": {
+                    "source_run": "cc77df83-cf21-5d91-b37c-1e7e25e70013",
+                    "candidate": "3e737efe",
+                },
+            }
+        },
+        "approvals": [
+            {
+                "id": "approval-1",
+                "node_id": "outcome_review",
+                "status": "approved",
+                "actor": "Ada",
+                "reason": "Green",
+                "handoff": "apply",
+                "created_at": created,
+                "decided_at": created,
+            }
+        ],
+        "artifact_count": 39,
+    }
+
+    class Store:
+        def list_run_history(self, limit: int):
+            assert limit == 5
+            return [row]
+
+    monkeypatch.setattr(runtime, "get_store", lambda: Store())
+    monkeypatch.setattr(
+        api_module,
+        "projects",
+        lambda: {"workspace-stratus": SimpleNamespace(name="Stratus")},
+    )
+    client = TestClient(app, base_url="http://127.0.0.1")
+    try:
+        assert client.get("/api/runs/history?limit=0").status_code == 422
+        response = client.get("/api/runs/history?limit=5")
+    finally:
+        client.close()
+    assert response.status_code == 200
+    [entry] = response.json()
+    assert entry["id"] == row["id"]
+    assert entry["project"] == {"id": "workspace-stratus", "name": "Stratus"}
+    assert entry["title"] == "build-stratus-edge-suite"
+    assert entry["runner"] == "pi"
+    assert entry["node_models"] == {"repair": {"model": "provider/model", "effort": None}}
+    assert entry["base_sha"].startswith("56191bbf")
+    assert entry["acceptance_count"] == 2
+    assert entry["openspec_change"] == "build-stratus-edge-suite"
+    assert entry["lineage"] == {
+        "kind": "proceed",
+        "source_run": "cc77df83-cf21-5d91-b37c-1e7e25e70013",
+    }
+    assert entry["handoff"] == "apply"
+    assert entry["artifact_count"] == 39
+    assert entry["approvals"][0]["actor"] == "Ada"
+    assert entry["approvals"][0]["handoff"] == "apply"
+    assert "inputs" not in entry

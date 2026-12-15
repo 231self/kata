@@ -1,23 +1,20 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  ArrowUpRight, Box, CircleHelp, GitBranch, Layers2, LockKeyhole, Play, RotateCcw, Square, Workflow,
+  ArrowUpRight, Box, CircleHelp, GitBranch, History as HistoryIcon, Layers2, LockKeyhole, Play, RotateCcw, Square, Workflow,
 } from "lucide-react";
 
-import { api, isFeatureFlow, runnerLabels, runLabels, type FeatureProject, type FeatureSpec, type Mode, type NodeModels, type Planner, type Runner, type RunnerOption, type RunSummary, type Snapshot, type WorkflowGraph } from "./api";
+import { api, isFeatureFlow, runnerLabels, runLabels, type FeatureProject, type FeatureSpec, type Mode, type NodeModels, type Planner, type Runner, type RunnerOption, type RunHistoryEntry, type RunSummary, type Snapshot, type WorkflowGraph } from "./api";
 import { FeatureIntake } from "./FeatureIntake";
 import { FeatureRecovery } from "./FeatureRecovery";
 import { FlowEditor } from "./FlowEditor";
 import { summarizeGraph } from "./graph-state";
+import { RunHistory } from "./RunHistory";
 import { RunInspector } from "./RunInspector";
 import { NodeModelConfig, usesRunner } from "./NodeModelConfig";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
 const initialRun = new URLSearchParams(window.location.search).get("run");
 const refreshMilliseconds = 850;
-
-function formatRun(run: RunSummary) {
-  return `${run.id.slice(0, 8)} · ${runLabels[run.status]}`;
-}
 
 export function App() {
   const [graphs, setGraphs] = useState<WorkflowGraph[]>([]);
@@ -38,6 +35,9 @@ export function App() {
   const [featureError, setFeatureError] = useState<string | null>(null);
   const [graphId, setGraphId] = useState("");
   const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [history, setHistory] = useState<RunHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [runId, setRunId] = useState<string | null>(initialRun);
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [selected, setSelected] = useState<string | null>(null);
@@ -83,6 +83,23 @@ export function App() {
     else url.searchParams.delete("run");
     window.history.replaceState(null, "", url);
   }, [runId]);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const controller = new AbortController();
+    setHistoryLoading(true);
+    api.runHistory(controller.signal)
+      .then((entries) => {
+        if (controller.signal.aborted) return;
+        setHistory(entries);
+        setNetworkError(null);
+      })
+      .catch((error: Error) => {
+        if (!controller.signal.aborted) setNetworkError(error.message);
+      })
+      .finally(() => { if (!controller.signal.aborted) setHistoryLoading(false); });
+    return () => controller.abort();
+  }, [historyOpen, reload, refresh, snapshot?.run.updated_at]);
 
   useEffect(() => {
     if (!runId) return;
@@ -137,6 +154,7 @@ export function App() {
     pickNode(null);
     setActionError(null);
     setRecoveryDraft(undefined);
+    setHistoryOpen(false);
     setRunId(id);
   }
 
@@ -219,13 +237,10 @@ export function App() {
             }}>
               {graphs.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
             </select></label>}
-            {runs.length > 0 && <label><span>Run history</span>
-              <select value={runId ?? ""} onChange={(event) => selectRun(event.target.value || null)}>
-                <option value="">Graph preview</option>
-                {runId && !runs.some(({ id }) => id === runId) && <option value={runId}>{runId.slice(0, 8)} · Loading</option>}
-                {runs.map((run) => <option key={run.id} value={run.id}>{formatRun(run)}</option>)}
-              </select>
-            </label>}
+            {runs.length > 0 && <button className="button history-button" type="button"
+              aria-haspopup="dialog" onClick={() => setHistoryOpen(true)}>
+              <HistoryIcon size={15} />Run history <span className="history-count">{runs.length}</span>
+            </button>}
             {!featureWorkflow && modes.length > 1 && <label><span>Harness</span><select value={mode}
               onChange={(event) => setMode(event.target.value as Mode)}>
               {modes.map((option) => <option key={option}>{option}</option>)}
@@ -346,6 +361,9 @@ export function App() {
           </div>
         </> : <section className="page-empty"><Workflow size={30} /><h2>{loaded ? "No workflow available" : "Loading workflows…"}</h2></section>}
       </main>
+      {historyOpen && <RunHistory entries={history} loading={historyLoading} currentRunId={runId}
+        onSelect={selectRun} onClose={() => setHistoryOpen(false)}
+        onRefresh={() => setRefresh((value) => value + 1)} />}
     </>
   );
 }

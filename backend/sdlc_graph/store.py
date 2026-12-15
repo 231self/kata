@@ -541,6 +541,43 @@ class RunStore:
         )
         return self._list(query)
 
+    def list_run_history(self, limit: int = 100) -> list[dict]:
+        """Recent runs with their approvals and artifact counts for history views."""
+        columns = _public_table_columns(runs, "graph")
+        with self.engine.connect() as conn:
+            rows = [
+                dict(row)
+                for row in conn.execute(
+                    select(*columns)
+                    .order_by(runs.c.created_at.desc(), runs.c.id)
+                    .limit(limit)
+                ).mappings()
+            ]
+            if not rows:
+                return []
+            ids = [row["id"] for row in rows]
+            approval_columns = _public_table_columns(approvals, "workflow_id")
+            grouped: dict[str, list[dict]] = {}
+            for row in conn.execute(
+                select(*approval_columns)
+                .where(approvals.c.run_id.in_(ids))
+                .order_by(approvals.c.created_at, approvals.c.id)
+            ).mappings():
+                item = dict(row)
+                grouped.setdefault(item.pop("run_id"), []).append(item)
+            counts = dict(
+                conn.execute(
+                    select(artifacts.c.run_id, func.count())
+                    .where(artifacts.c.run_id.in_(ids))
+                    .group_by(artifacts.c.run_id)
+                ).all()
+            )
+        for row in rows:
+            row.pop("result", None)
+            row["approvals"] = grouped.get(row["id"], [])
+            row["artifact_count"] = counts.get(row["id"], 0)
+        return rows
+
     def get_events(self, run_id: str) -> list[dict]:
         columns = _public_table_columns(events, "event_key")
         return self._list(

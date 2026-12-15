@@ -72,6 +72,8 @@ In a second terminal, run `npm run dev --prefix frontend` and open the URL print
 4. Follow the run in the graph. Download the OpenSpec proposal, requirements delta, design, and tasks from the **Implementation design and plan** artifact.
 5. At **Feature outcome review**, inspect the checks, reviewer findings, and verified patch, then accept or decline the outcome. Accepting asks how the candidate should be handed off: **Download verified patch**, **Apply patch to source workspace** (written into the registered checkout without committing; conflicting local edits block it), **Apply patch and commit to base branch** (one local commit on the base branch; requires a clean checkout on that branch), or **Open draft pull request** for projects with `github_repo` configured. A pending decision pulses in the run status, the Approvals badge, and the review card until someone intervenes. Merge and deployment follow the repository's release process.
 
+**Run history** (top right) opens a filterable timeline of every past run instead of a short dropdown. Group by day, search across run ids, features, projects, reviewers, and errors, and filter by status, project, or workflow. Expand **Details** on a run for its workflow and mode, created and last-updated timestamps with duration, step and artifact counts, project and pinned base commit, OpenSpec change and acceptance count, per-step model overrides, provenance lineage (continued, retried, or checkpointed from another run), the full error, and every approval with actor, reason, handoff choice, and timestamps.
+
 For model configuration, project-specific checks, and optional draft pull requests, see the [feature delivery guide](docs/features.md).
 
 ## Run the deterministic demo

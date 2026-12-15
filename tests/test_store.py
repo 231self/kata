@@ -41,3 +41,49 @@ def test_initialize_adds_the_approval_handoff_column(tmp_path):
         assert "handoff" in columns
     finally:
         store.close()
+
+
+def test_list_run_history_groups_approvals_and_artifact_counts(tmp_path):
+    from sdlc_graph.store import artifacts
+
+    store = RunStore(f"sqlite:///{tmp_path / 'history.sqlite3'}")
+    store.initialize()
+    try:
+        graph = {"id": "feature-bootstrap", "name": "Feature delivery", "version": 2}
+        store.create_run("run-1", graph, "feature", {}, lambda conn, inputs: None)
+        assert store.request_approval(
+            "run-1", "approval-1", "outcome_review", "outcome_review-1", "workflow-1", [], 60
+        )
+        store.decide_approval(
+            "run-1",
+            "approval-1",
+            {"approved": True, "actor": "Ada", "reason": "Verified", "handoff": "commit"},
+            lambda conn, workflow_id, message: None,
+        )
+        with store.engine.begin() as conn:
+            conn.execute(
+                artifacts.insert().values(
+                    id="artifact-1",
+                    run_id="run-1",
+                    node_id="package",
+                    step_id="package-1",
+                    kind="feature-outcome",
+                    name="Feature outcome accepted",
+                    data={},
+                    uri=None,
+                    parent_ids=[],
+                )
+            )
+
+        [entry] = store.list_run_history()
+        assert entry["id"] == "run-1"
+        assert entry["artifact_count"] == 1
+        assert "result" not in entry
+        assert "inputs" in entry
+        [approval] = entry["approvals"]
+        assert approval["status"] == "approved"
+        assert approval["actor"] == "Ada"
+        assert approval["handoff"] == "commit"
+        assert "workflow_id" not in approval
+    finally:
+        store.close()

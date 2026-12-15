@@ -281,6 +281,94 @@ def runs(limit: Annotated[int, Query(ge=1, le=100)] = 50):
     return runtime.get_store().list_runs(limit=limit)
 
 
+def _history_entry(row: dict, names: dict[str, str]) -> dict:
+    """Shape a run row into a compact, navigable history entry."""
+    inputs = row.get("inputs") if isinstance(row.get("inputs"), dict) else {}
+    feature = inputs.get(FEATURE_INPUT)
+    feature = feature if isinstance(feature, dict) else {}
+    spec = feature.get("spec") if isinstance(feature.get("spec"), dict) else {}
+    project_id = feature.get("project") if isinstance(feature.get("project"), str) else None
+    planner = inputs.get(PLANNER_INPUT)
+    planner_model = (
+        planner.get("model") if isinstance(planner, dict) else None
+    )
+    lineage = None
+    proceed = feature.get("proceed")
+    if isinstance(proceed, dict) and proceed.get("source_run"):
+        lineage = {"kind": "proceed", "source_run": str(proceed["source_run"])}
+    elif feature.get("retry_of"):
+        lineage = {"kind": "retry", "source_run": str(feature["retry_of"])}
+    elif isinstance(feature.get("resume"), dict) and feature["resume"].get("run_id"):
+        lineage = {"kind": "resume", "source_run": str(feature["resume"]["run_id"])}
+    approvals = row.get("approvals") or []
+    handoff = next(
+        (item.get("handoff") for item in approvals if item.get("handoff")), None
+    )
+    openspec = feature.get("openspec_source")
+    acceptance = spec.get("acceptance")
+    runner = feature.get("runner")
+    if not isinstance(runner, str):
+        runner = row.get("mode") if row.get("mode") in {"demo", "codex"} else None
+    node_models = feature.get("node_models")
+    return {
+        "id": row["id"],
+        "graph_id": row["graph_id"],
+        "graph_name": row.get("graph_name"),
+        "graph_version": row["graph_version"],
+        "mode": row["mode"],
+        "status": row["status"],
+        "step_count": row.get("step_count", 0),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "error": row.get("error"),
+        "project": (
+            {"id": project_id, "name": names.get(project_id, project_id)}
+            if project_id
+            else None
+        ),
+        "title": spec.get("title") if isinstance(spec.get("title"), str) else None,
+        "runner": runner,
+        "planner_model": planner_model if isinstance(planner_model, str) else None,
+        "node_models": node_models if isinstance(node_models, dict) else {},
+        "base_sha": feature.get("base_sha")
+        if isinstance(feature.get("base_sha"), str)
+        else None,
+        "acceptance_count": len(acceptance) if isinstance(acceptance, list) else 0,
+        "openspec_change": openspec.get("change")
+        if isinstance(openspec, dict) and isinstance(openspec.get("change"), str)
+        else None,
+        "lineage": lineage,
+        "handoff": handoff,
+        "approvals": [
+            {
+                "id": item["id"],
+                "node_id": item["node_id"],
+                "status": item["status"],
+                "actor": item.get("actor"),
+                "reason": item.get("reason"),
+                "handoff": item.get("handoff"),
+                "created_at": item["created_at"],
+                "decided_at": item.get("decided_at"),
+            }
+            for item in approvals
+        ],
+        "artifact_count": row.get("artifact_count", 0),
+    }
+
+
+@app.get("/api/runs/history")
+def run_history(limit: Annotated[int, Query(ge=1, le=200)] = 100):
+    """Compact run history with project, spec, lineage, approval and handoff details."""
+    try:
+        names = {key: project.name for key, project in projects().items()}
+    except FeatureConfigurationError:
+        names = {}
+    return [
+        _history_entry(row, names)
+        for row in runtime.get_store().list_run_history(limit=limit)
+    ]
+
+
 @app.post("/api/runs", status_code=202)
 def start(payload: RunRequest) -> dict[str, str]:
     if payload.graph_id == FEATURE_GRAPH or payload.graph_id.startswith(FLOW_PREFIX):
