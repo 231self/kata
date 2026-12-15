@@ -267,10 +267,13 @@ class FeatureProject(FeatureModel):
         return hashlib.sha256(self.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
+PlanItem = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
 class Plan(FeatureModel):
-    summary: str = Field(min_length=1, max_length=800)
-    tasks: list[str] = Field(min_length=1, max_length=10)
-    verification: list[str] = Field(min_length=1, max_length=10)
+    summary: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=800)]
+    tasks: list[PlanItem] = Field(min_length=1, max_length=10)
+    verification: list[PlanItem] = Field(min_length=1, max_length=10)
 
 
 class Review(FeatureModel):
@@ -938,7 +941,9 @@ class FeatureActions:
             self.request["base_sha"],
             (
                 "Read the repository and produce a short implementation design, ordered tasks and verification "
-                "scenarios for this feature. Use the existing conventions and cover every acceptance criterion.\n\n"
+                "scenarios for this feature. Use the existing conventions and cover every acceptance criterion. "
+                "Keep the summary to 800 characters. Provide 1–10 tasks and 1–10 verification items, with each "
+                "item nonblank and at most 500 characters. Use short, specific items rather than paragraphs.\n\n"
                 + self._spec_context()
                 + (
                     "\nAgreed acceptance checklist: "
@@ -949,13 +954,6 @@ class FeatureActions:
             ),
         )
         plan = self.runner.inspect(request, Plan)
-        if any(
-            not item.strip() or len(item) > 500
-            for item in [*plan.tasks, *plan.verification]
-        ):
-            raise FeatureCandidateError(
-                "The implementation plan contains an invalid task or verification item"
-            )
         return _result(
             "feature-plan",
             "Implementation design and plan",
