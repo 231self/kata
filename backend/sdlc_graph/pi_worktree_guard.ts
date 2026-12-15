@@ -6,7 +6,7 @@ export default function worktreeGuard(pi) {
   function inside(path: string) {
     const local = relative(root, path);
     return !isAbsolute(local) && local !== ".." && !local.startsWith(".." + sep) &&
-      !local.split(sep).some((part) => part.toLowerCase() === ".git");
+      !local.split(sep).some((part) => [".git", ".jj"].includes(part.toLowerCase()));
   }
   pi.on("tool_call", (event) => {
     const deny = { block: true, reason: "Only worktree files are available." };

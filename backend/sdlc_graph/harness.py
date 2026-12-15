@@ -9,17 +9,21 @@ import logging
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from functools import partial
 from math import isfinite
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .run_stop import StopRequested, check_stop, communicate
+from .run_stop import POLL_SECONDS, StopRequested, check_stop, communicate
 
 _LOG = logging.getLogger(__name__)
 _GIT_IDENTITY = "SDLC Graph Lab"
@@ -69,12 +73,163 @@ class CodingHarness(Protocol):
     def run(self, request: CodingRequest) -> CodingResult: ...
 
 
+@dataclass(frozen=True)
+class ExistingWorkspace:
+    source: Path
+    directory: Path
+    jj_name: str | None = None
+
+    def _jj(self, *args: str) -> bytes:
+        try:
+            return subprocess.run(
+                ["jj", "--no-pager", "--ignore-working-copy", "-R", str(self.directory), *args],
+                check=True, capture_output=True, timeout=15,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            raise HarnessError("Could not inspect the configured jj workspace") from None
+
+    def locate(self, *, check_clean: bool = False) -> tuple[Path, str]:
+        def path(output: bytes) -> Path:
+            return Path(os.fsdecode(output.removesuffix(b"\n"))).resolve()
+
+        git = WorktreeHarness._git
+        if self.directory == self.source or self.source.is_relative_to(self.directory):
+            raise HarnessError("Use a dedicated workspace separate from the source checkout")
+        common = path(git(self.source, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        if self.jj_name is not None:
+            if (
+                path(self._jj("workspace", "root")) != self.directory
+                or path(self._jj("git", "root")) != common
+                or self._jj("workspace", "list", "-T", 'if(current_workspace, name ++ "\\n")')
+                != (self.jj_name + "\n").encode()
+                or self._jj("sparse", "list").strip() != b"."
+            ):
+                raise HarnessError("Expected the named, non-sparse jj workspace of this project")
+            commit = self._jj("log", "--no-graph", "-r", "@", "-T", "commit_id")
+        else:
+            if (
+                (self.directory / ".jj").exists()
+                or path(git(self.directory, "rev-parse", "--show-toplevel")) != self.directory
+                or path(git(self.directory, "rev-parse", "--path-format=absolute", "--git-common-dir")) != common
+            ):
+                raise HarnessError("Expected a Git worktree of this project (specify jj_workspace for jj)")
+            if check_clean and git(self.directory, "status", "--porcelain", "--untracked-files=all"):
+                raise HarnessError("The configured workspace must not contain tracked edits or non-ignored untracked files")
+            commit = git(self.directory, "rev-parse", "--verify", "HEAD")
+        return common, commit.strip().decode("ascii")
+
+    @contextmanager
+    def _park_ignored(self, names: list[bytes], key: str) -> Iterator[None]:
+        # Keep local tools, caches and secrets out of the runner's view. Move them
+        # on the same filesystem so links and directory contents are not copied.
+        backup = self.directory.parent / f".kata-ignored-{key[:16]}"
+        if os.path.lexists(backup):
+            raise HarnessError(f"Recover parked workspace files from {backup} before retrying")
+        if not names:
+            yield
+            return
+        backup.mkdir(mode=0o700)
+        moved: list[Path] = []
+        try:
+            for name in names:
+                check_stop()
+                relative = Path(os.fsdecode(name))
+                destination = backup / relative
+                destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (self.directory / relative).rename(destination)
+                moved.append(relative)
+            yield
+        finally:
+            failed = False
+            for relative in reversed(moved):
+                original = self.directory / relative
+                try:
+                    if os.path.lexists(original):
+                        raise FileExistsError(original)
+                    original.parent.mkdir(parents=True, exist_ok=True)
+                    (backup / relative).rename(original)
+                except OSError:
+                    failed = True
+            if failed:
+                _LOG.error("Could not restore all ignored workspace files. Recover them from %s", backup)
+                raise HarnessError(f"Recover parked workspace files from {backup} before retrying")
+            shutil.rmtree(backup)
+
+    @contextmanager
+    def checkout(self, repo: Path, base: str) -> Iterator[tuple[Path, Callable[..., bytes]]]:
+        common, _ = self.locate()
+        lock_dir = common / "sdlc-graph-locks"
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        key = hashlib.sha256(os.fsencode(self.directory)).hexdigest()
+        with (lock_dir / f"workspace-{key}").open("ab") as lock:
+            while True:
+                check_stop()
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(POLL_SECONDS)
+            common, original = self.locate(check_clean=True)
+            with tempfile.TemporaryDirectory(prefix="sdlc-workspace-index-", dir=repo.parent) as temp:
+                env = {
+                    "GIT_DIR": str(repo),
+                    "GIT_WORK_TREE": str(self.directory),
+                    "GIT_INDEX_FILE": str(Path(temp) / "index"),
+                }
+                private_git = partial(WorktreeHarness._git, self.directory, extra_env=env)
+                git = partial(
+                    WorktreeHarness._git, self.directory,
+                    extra_env={
+                        **env,
+                        "GIT_ALTERNATE_OBJECT_DIRECTORIES": json.dumps(str(common / "objects"), ensure_ascii=False),
+                    },
+                )
+                for commit in {original, base}:
+                    entries = git("ls-tree", "-rz", commit).split(b"\0")
+                    if any(
+                        entry.startswith(b"160000 ")
+                        or entry.partition(b"\t")[2].split(b"/", 1)[0].lower() == b".jj"
+                        for entry in entries
+                    ):
+                        raise HarnessError("Reusable workspaces do not support submodules or tracked .jj metadata")
+                scope = ("--", ".", ":(icase,exclude,top).jj")
+                git("read-tree", original)
+                # Refresh stat data, but compare against the workspace revision rather
+                # than the private repository's HEAD.
+                git("status", "--porcelain", "--untracked-files=no", *scope)
+                exclude = common / "info" / "exclude"
+                ignore = ("--exclude-standard", *((f"--exclude-from={exclude}",) if exclude.is_file() else ()))
+                others = ("ls-files", "-z", "--others", "--directory", *ignore)
+                if git("diff-files", "--name-only", *scope) or git(*others, "--no-empty-directory", *scope):
+                    raise HarnessError("The configured workspace must not contain tracked edits or non-ignored untracked files")
+                for name in git("ls-files", "-z").split(b"\0"):
+                    if name:
+                        info = (self.directory / os.fsdecode(name)).lstat()
+                        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                            raise HarnessError("Reusable workspace files must not be hard-linked")
+                ignored = git(*others, "--ignored", *scope).split(b"\0")[:-1]
+                with self._park_ignored(ignored, key):
+                    git("read-tree", "-m", "-u", original, base)
+                    try:
+                        # Do not resolve objects from the host repository while sealing
+                        # the candidate: its private object store must be self-contained.
+                        yield self.directory, private_git
+                    finally:
+                        # Stage even new ignored files in the scratch index so the original
+                        # tree can be restored without cleaning the user's real checkout index.
+                        git("add", "--force", "--all", *scope)
+                        git("read-tree", "--reset", "-u", original)
+
+
 class WorktreeHarness:
     """Create candidates from a local Git repository without moving its branches."""
 
-    def __init__(self, repo_dir: Path, workspace_dir: Path) -> None:
+    def __init__(
+        self, repo_dir: Path, workspace_dir: Path, *, existing: ExistingWorkspace | None = None
+    ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
         self.workspace_dir = Path(workspace_dir).resolve()
+        self.existing = existing
 
     def head_sha(self) -> str:
         return self._resolve("HEAD")
@@ -89,6 +244,8 @@ class WorktreeHarness:
         self, operation_id: str, *, base_ref: str, candidates: Sequence[str]
     ) -> CodingResult:
         """Integrate disjoint, single-commit contributions from the same base."""
+        if self.existing is not None:
+            raise HarnessError("Reusable workspaces are only supported for feature delivery")
         parents = tuple(self._resolve(candidate) for candidate in candidates)
         if len(parents) < 2 or len(set(parents)) != len(parents):
             raise HarnessError("Integration requires at least two distinct candidates")
@@ -155,14 +312,17 @@ class WorktreeHarness:
                 return self._result(request, saved.strip().decode("ascii"), fingerprint)
 
             base = self._resolve(request.base_ref or "HEAD")
-            with self._checkout(base, key, keep_on_stop=True) as checkout:
+            with self._checkout(base, key, keep_on_stop=True) as (checkout, git):
                 edit(checkout)
                 check_stop()
-                head = self._git(checkout, "rev-parse", "HEAD").strip().decode("ascii")
-                if head != base:
-                    raise HarnessError("The coding harness moved the worktree HEAD")
-                self._git(checkout, "add", "--all")
-                tree = self._git(checkout, "write-tree").strip().decode("ascii")
+                if self.existing is None:
+                    head = git("rev-parse", "HEAD").strip().decode("ascii")
+                    if head != base:
+                        raise HarnessError("The coding harness moved the worktree HEAD")
+                    git("add", "--all")
+                else:
+                    git("add", "--all", "--", ".", ":(icase,exclude,top).jj")
+                tree = git("write-tree").strip().decode("ascii")
                 parent_args = [
                     arg for parent in (base, *parents) for arg in ("-p", parent)
                 ]
@@ -171,7 +331,7 @@ class WorktreeHarness:
                 )
                 commit = (
                     self._git(
-                        checkout,
+                        self.repo_dir,
                         "commit-tree",
                         tree,
                         *parent_args,
@@ -181,8 +341,7 @@ class WorktreeHarness:
                     .decode("ascii")
                 )
                 result = self._result(request, commit, fingerprint)
-                self._git(self.repo_dir, "update-ref", ref, commit, "0" * len(commit))
-
+            self._git(self.repo_dir, "update-ref", ref, commit, "0" * len(commit))
             return result
 
     def _result(
@@ -248,7 +407,11 @@ class WorktreeHarness:
     @contextmanager
     def _checkout(
         self, base: str, key: str, *, keep_on_stop: bool = False
-    ) -> Iterator[Path]:
+    ) -> Iterator[tuple[Path, Callable[..., bytes]]]:
+        if self.existing is not None:
+            with self.existing.checkout(self.repo_dir, base) as session:
+                yield session
+            return
         self.workspace_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory = Path(
             tempfile.mkdtemp(prefix=f"coding-{key[:12]}-", dir=self.workspace_dir)
@@ -260,7 +423,7 @@ class WorktreeHarness:
                 self.repo_dir, "worktree", "add", "--detach", "--", str(checkout), base
             )
             registered = True
-            yield checkout
+            yield checkout, partial(self._git, checkout)
         except StopRequested:
             retained = registered and keep_on_stop
             raise
@@ -287,6 +450,7 @@ class WorktreeHarness:
         stdin: bytes | None = None,
         allow_missing: bool = False,
         github_auth: bool = False,
+        extra_env: dict[str, str] | None = None,
     ) -> bytes:
         command = [
             "git",
@@ -312,6 +476,8 @@ class WorktreeHarness:
             GIT_COMMITTER_NAME=_GIT_IDENTITY,
             GIT_COMMITTER_EMAIL=_GIT_EMAIL,
         )
+        if extra_env is not None:
+            env.update(extra_env)
         if github_auth:
             env.update(
                 {
@@ -392,7 +558,7 @@ class CodexHarness:
             raise HarnessError("The Codex harness requires explicit enablement")
         base = self.worktrees._resolve(request.base_ref or "HEAD")
         key = hashlib.sha256(request.operation_id.encode()).hexdigest()
-        with self.worktrees._checkout(base, key) as checkout:
+        with self.worktrees._checkout(base, key) as (checkout, _):
             return self._structured(checkout, request.prompt, schema)
 
     def draft[Result: BaseModel](self, prompt: str, schema: type[Result]) -> Result:
