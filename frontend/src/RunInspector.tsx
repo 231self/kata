@@ -94,10 +94,31 @@ interface ApprovalFormProps {
   artifacts: Artifact[];
   prAvailable: boolean;
   onDecided: () => void;
+  onDownloadError: () => void;
   onArtifact: (id: string) => void;
 }
 
-function ApprovalForm({ approval, runId, artifacts, prAvailable, onDecided, onArtifact }: ApprovalFormProps) {
+function verifiedPatchUrl(runId: string) {
+  return `/api/runs/${encodeURIComponent(runId)}/feature-patch`;
+}
+
+async function downloadVerifiedPatch(runId: string) {
+  const response = await fetch(verifiedPatchUrl(runId));
+  if (!response.ok) throw new Error("Could not retrieve the verified patch.");
+  const href = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = `feature-${runId}.patch`;
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+  }
+}
+
+function ApprovalForm({ approval, runId, artifacts, prAvailable, onDecided, onDownloadError, onArtifact }: ApprovalFormProps) {
   const outcome = approval.node_id === "outcome_review";
   const adjudication = approval.node_id === "needs_decision";
   const routing = artifacts.find((artifact) => artifact.kind === "feature-review-route" &&
@@ -114,7 +135,7 @@ function ApprovalForm({ approval, runId, artifacts, prAvailable, onDecided, onAr
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const button = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
-    if (!button || !actor.trim()) return;
+    if (busy || !button || !actor.trim()) return;
     setBusy(true);
     setError(null);
     const accepting = button.value === "approve";
@@ -122,6 +143,9 @@ function ApprovalForm({ approval, runId, artifacts, prAvailable, onDecided, onAr
       await api.decide(runId, approval.id, accepting, actor.trim(), reason.trim(),
         outcome && accepting ? handoff : undefined);
       onDecided();
+      if (outcome && accepting && handoff === "patch") {
+        void downloadVerifiedPatch(runId).catch(onDownloadError);
+      }
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not record the decision.");
       setBusy(false);
@@ -154,7 +178,7 @@ function ApprovalForm({ approval, runId, artifacts, prAvailable, onDecided, onAr
         <label>
           <input type="radio" name={`handoff-${approval.id}`} value="patch" checked={handoff === "patch"}
             onChange={() => setHandoff("patch")} disabled={busy} />
-          <span><strong>{handoffLabels.patch}</strong><small>Leave the source workspace untouched.</small></span>
+          <span><strong>{handoffLabels.patch}</strong><small>Download after accepting. Leave the source workspace untouched.</small></span>
         </label>
         <label>
           <input type="radio" name={`handoff-${approval.id}`} value="apply" checked={handoff === "apply"}
@@ -235,6 +259,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
   const [tab, setTab] = useState<Tab>("Trace");
   const [activeArtifact, setActiveArtifact] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState<string[]>([]);
+  const [patchDownloadError, setPatchDownloadError] = useState(false);
   const inspector = useRef<HTMLElement>(null);
   const artifactDetails = useRef<HTMLDivElement>(null);
   const artifacts = snapshot?.artifacts ?? [];
@@ -295,10 +320,14 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
       </div>}
       {nodeControls}
       <div className="inspector-body" key={tab + (selected ?? "")}>
+        {patchDownloadError && snapshot && !discarded && <p className="submit-error" role="alert">
+          Approval was recorded, but the download could not start. <a href={verifiedPatchUrl(snapshot.run.id)} download>Try downloading the patch again</a>.
+        </p>}
         {!!snapshot && (tab === "Trace" || tab === "Approvals") && pending.map((approval) => (
           <ApprovalForm key={approval.id} approval={approval} runId={snapshot.run.id} artifacts={artifacts}
-            prAvailable={prAvailable}
+            prAvailable={prAvailable} onDownloadError={() => setPatchDownloadError(true)}
             onArtifact={openArtifact} onDecided={() => {
+              setPatchDownloadError(false);
               setSubmitted((ids) => [...ids, approval.id]);
               onRefresh();
             }} />
@@ -334,7 +363,9 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
               <div><strong>{decision.status === "rejected" ? "Declined" : decision.status}</strong>
                 {decision.actor && <small>{decision.actor}{decision.reason ? ` · ${decision.reason}` : ""}</small>}
                 {decision.status === "approved" && decision.handoff &&
-                  <small>{handoffLabels[decision.handoff]}</small>}
+                  <small>{decision.handoff === "patch" && !discarded && snapshot ? (
+                    <a href={verifiedPatchUrl(snapshot.run.id)} download>{handoffLabels.patch}</a>
+                  ) : handoffLabels[decision.handoff]}</small>}
               </div>
               {decision.decided_at && <time dateTime={decision.decided_at}>{timeLabel(decision.decided_at)}</time>}
             </li>)}
