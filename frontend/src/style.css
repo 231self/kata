@@ -207,6 +207,13 @@ select {
 .tabs button span { font: 650 9px var(--font-mono); border-radius: 4px; padding: 1px 4px; background: #edf3ed; color: #476b5b; }
 .tabs .approval-count { background: #f7e8c8; color: #7b541c; animation: attention-glow 1.6s ease-in-out infinite; }
 .inspector-body { flex: 1; overflow: auto; overscroll-behavior: contain; min-height: 0; }
+.live-output { padding: 10px 13px; }
+.live-output-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
+.live-output-controls select { max-width: min(260px, 100%); }
+.live-output-events { list-style: none; padding: 0; margin: 0; max-height: 320px; overflow: auto; }
+.live-output-events li { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
+.live-output-events time { font-variant-numeric: tabular-nums; }
+.live-output-events span, .live-output-events small { grid-column: 2; overflow-wrap: anywhere; }
 .node-filter { display: flex; align-items: center; justify-content: space-between; padding: 8px 13px;
   background: #edf6ee; border-bottom: 1px solid #d6e5d9; }
 .node-filter strong, .node-filter small { display: block; font-size: 11px; }

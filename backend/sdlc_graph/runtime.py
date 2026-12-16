@@ -24,6 +24,7 @@ from .feature_flows import FEATURE_GRAPH, FLOW_PREFIX
 from .graph import Edge, Node, WorkflowGraph, load_graph
 from .models import ActionResult
 from .run_stop import StopRequested, stop_checks
+from .runner_stream import finish_run, runner_scope
 from .store import ApprovalConflict, RunConflict, RunStore
 from .telemetry import tracer
 
@@ -368,7 +369,9 @@ async def _close_approval(run_id: str, approval_id: str) -> dict:
 
 @DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=0.25)
 async def _finish(run_id: str, status: str, result: dict, error: str | None) -> str:
-    return await asyncio.to_thread(get_store().finish, run_id, status, result, error)
+    stored = await asyncio.to_thread(get_store().finish, run_id, status, result, error)
+    finish_run(run_id)
+    return stored
 
 
 @DBOS.step()
@@ -400,7 +403,10 @@ async def _action_attempt(
     ) as span:
 
         def run_action() -> ActionResult:
-            with stop_checks(lambda: get_store().stop_requested(run_id)):
+            with (
+                stop_checks(lambda: get_store().stop_requested(run_id)),
+                runner_scope(run_id, step_id, node_id, attempt),
+            ):
                 return execute_action(
                     handler,
                     run_id=run_id,
