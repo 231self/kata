@@ -84,7 +84,7 @@ main { padding-bottom: 30px; }
 .feature-recovery summary { cursor: pointer; }
 .feature-recovery form { display: flex; flex-wrap: wrap; align-items: end; gap: 7px 12px; }
 .feature-recovery form label { display: grid; gap: 4px; font-size: 12px; font-weight: 700; }
-.feature-recovery form > p, .retry-model-panel { flex: 1 0 100%; }
+.feature-recovery form > p, .retry-model-panel, .repair-instructions { flex: 1 0 100%; }
 .retry-model-panel { display: grid; justify-items: start; gap: 6px; }
 .retry-model-panel .node-model-config { border: 1px solid var(--border); border-radius: 6px; width: min(100%, 420px); }
 .artifacts-scope { margin: 8px 12px; }
@@ -214,6 +214,11 @@ select {
 .live-output-events li { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
 .live-output-events time { font-variant-numeric: tabular-nums; }
 .live-output-events span, .live-output-events small { grid-column: 2; overflow-wrap: anywhere; }
+.blocker-ledger { flex-shrink: 0; max-height: 240px; overflow: auto; padding: 9px 13px; border-bottom: 1px solid var(--border); font-size: 12px; }
+.blocker-ledger summary { cursor: pointer; font-weight: 600; }
+.blocker-ledger p, .blocker-ledger li { margin-block: 6px; overflow-wrap: anywhere; }
+.blocker-ledger ul { padding-inline-start: 19px; }
+.blocker-ledger small { display: block; margin-top: 2px; }
 .node-filter { display: flex; align-items: center; justify-content: space-between; padding: 8px 13px;
   background: #edf6ee; border-bottom: 1px solid #d6e5d9; }
 .node-filter strong, .node-filter small { display: block; font-size: 11px; }

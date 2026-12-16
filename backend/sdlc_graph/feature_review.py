@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from itertools import product
 from typing import Annotated, Literal
 
@@ -35,6 +36,7 @@ class Finding(ReviewModel):
     evidence: Evidence
     requested_outcome: ShortText
     constraint: Constraint | None
+    blocker_key: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{0,79}$", exclude_if=lambda value: value is None)
 
 
 class CandidateReview(ReviewModel):
@@ -166,3 +168,86 @@ def route_reviews(candidate: str, agreed: dict, checks: dict, reviews: dict) -> 
                 },
             }
     return {**result, "route": "actionable_failure"}
+
+
+def _blocker_identity(item: Finding) -> str:
+    constraint = item.constraint.model_dump() if item.constraint else None
+    subject = item.blocker_key or [
+        item.evidence.path, item.evidence.quote,
+        re.sub(r"[^\w]+", " ", item.requested_outcome.casefold()).strip(),
+    ]
+    data = json.dumps([item.criterion, subject, constraint], sort_keys=True)
+    return "b-" + hashlib.sha256(data.encode()).hexdigest()[:16]
+
+
+def update_blocker_ledger(decision: dict, reports: dict, previous: dict | None = None) -> dict | None:
+    """Reconcile advisory blockers only from two valid, candidate-bound reviews."""
+    candidate, digest = decision.get("commit_sha"), decision.get("checklist_digest")
+    if previous is not None and previous.get("checklist_digest") != digest:
+        previous = None
+    if (
+        not isinstance(candidate, str) or not isinstance(digest, str)
+        or decision.get("route") not in {"pass", "actionable_failure", "needs_decision"}
+    ):
+        return previous
+    prior = {entry["id"]: entry for entry in (previous or {}).get("open", [])}
+    open_items: dict[str, dict] = {}
+    for reviewer in REVIEWERS:
+        report = reports.get(reviewer, {})
+        if (
+            report.get("reviewer") != reviewer or report.get("commit_sha") != candidate
+            or report.get("checklist_digest") != digest or report.get("status") not in {"pass", "block"}
+        ):
+            return previous
+        try:
+            findings = CandidateReview.model_validate({"findings": report["findings"]}).findings
+        except (KeyError, ValidationError):
+            return previous
+        if report.get("passed") is not (not findings) or (report["status"] == "pass") != (not findings):
+            return previous
+        for item in findings:
+            constraint = item.constraint.model_dump() if item.constraint else None
+            blocker_id = _blocker_identity(item)
+            recalled = prior.get(item.blocker_key or "")
+            if recalled and recalled["criterion"] == item.criterion and recalled["constraint"] == constraint:
+                blocker_id = recalled["id"]
+            if blocker_id in open_items:
+                if reviewer not in open_items[blocker_id]["reviewers"]:
+                    open_items[blocker_id]["reviewers"].append(reviewer)
+                continue
+            earlier = prior.get(blocker_id)
+            open_items[blocker_id] = {
+                "id": blocker_id,
+                "criterion": item.criterion,
+                "requested_outcome": item.requested_outcome,
+                "evidence": item.evidence.model_dump(),
+                "constraint": constraint,
+                "reviewers": [reviewer],
+                "first_seen_sha": earlier["first_seen_sha"] if earlier else candidate,
+                "last_seen_sha": candidate,
+                "review_count": (earlier["review_count"] + (earlier["last_seen_sha"] != candidate)) if earlier else 1,
+            }
+    return {
+        "commit_sha": candidate,
+        "checklist_digest": digest,
+        "open": sorted(open_items.values(), key=lambda entry: (-entry["review_count"], entry["id"])),
+        "cleared": [entry for key, entry in prior.items() if key not in open_items],
+    }
+
+
+def blocker_guidance(ledger: dict, *, limit: int = 16_000) -> dict:
+    """Keep prompts bounded without dropping entries from the durable ledger."""
+    entries = ledger.get("open", [])
+    shown = []
+    remaining = limit
+    for entry in entries:
+        brief = {
+            "key": entry["id"], "criterion": entry["criterion"],
+            "outcome": entry["requested_outcome"], "path": entry["evidence"]["path"],
+            "review_count": entry["review_count"],
+        }
+        remaining -= len(json.dumps(brief)) + 2
+        if remaining < 0:
+            break
+        shown.append(brief)
+    return {"reviewed_commit": ledger.get("commit_sha"), "open_total": len(entries), "items": shown}

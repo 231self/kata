@@ -253,6 +253,9 @@ def test_proceed_continues_from_the_failed_stage_with_completed_outputs(
         assert set(seed) == {"plan", "implement"}
         assert "intake" not in seed and "baseline" not in seed
 
+        notes = {**payload, "request_id": str(uuid4()), "repair_instructions": "Test the edge case first."}
+        assert client.post(url, json=notes).status_code == 422
+
         # A moved baseline is rejected instead of silently continuing.
         base["base_sha"] = "b" * 40
         changed = {**payload, "request_id": str(uuid4())}
@@ -264,6 +267,30 @@ def test_proceed_continues_from_the_failed_stage_with_completed_outputs(
         switched = {**payload, "request_id": str(uuid4()), "runner": "opencode"}
         assert client.post(url, json=switched).status_code == 202
         assert "node_models" not in captured[-1][1]["_sdlc_feature"]
+
+
+def test_proceed_from_repair_snapshots_instructions_without_replacing_spec(monkeypatch):
+    candidate = "c" * 40
+    source, events, _ = _failed_source(
+        failed_node="repair",
+        outputs={"plan": {}, "repair": {"commit_sha": candidate}, "checks": {"status": "pass"},
+                 "acceptance": {}, "maintainability": {}},
+    )
+    holder = {"records": {source["id"]: source}, "events": events}
+    captured = []
+    _patch(monkeypatch, holder, captured, {"base_sha": "a" * 40, "project_fingerprint": "policy"})
+    instructions = "First reproduce the coverage gap, then fix and retest it."
+    with closing(TestClient(api.app, base_url="http://127.0.0.1")) as client:
+        response = client.post(f"/api/runs/{source['id']}/proceed", json={
+            "request_id": str(uuid4()), "runner": "pi", "repair_instructions": instructions,
+        })
+    assert response.status_code == 202, response.text
+    workflow, inputs = captured[0]
+    request = inputs["_sdlc_feature"]
+    assert workflow.name == "Feature continuation from Repair candidate"
+    assert request["repair_instructions"] == instructions
+    assert request["spec"] == source["inputs"]["_sdlc_feature"]["spec"]
+    assert request["proceed"]["candidate"] == candidate
 
 
 def test_proceed_rejects_runs_without_reusable_work(monkeypatch):

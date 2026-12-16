@@ -16,6 +16,15 @@ export type Runner = "pi" | "opencode" | "codex" | "claude";
 export interface RunnerOption { id: Runner; name: string; available: boolean }
 export interface ModelOption { id: string; label: string; efforts: string[] }
 export interface ModelChoice { model: string; effort: string | null }
+export interface ReviewBlocker {
+  id: string;
+  criterion: string;
+  requested_outcome: string;
+  review_count: number;
+  reviewers: string[];
+  evidence: { path: string; line: number };
+}
+export interface BlockerLedger { commit_sha: string; open: ReviewBlocker[]; cleared: ReviewBlocker[] }
 export type NodeModels = Record<string, ModelChoice>;
 export interface SpecMessage { role: "user" | "assistant"; text: string }
 export interface FeatureSpec { title: string; brief: string; acceptance: string[] }
@@ -27,6 +36,7 @@ export interface FeatureInput {
   workspace_dir?: string;
   spec?: FeatureSpec;
   runner_timeout_seconds?: number;
+  repair_instructions?: string;
   resume?: unknown;
 }
 export interface OpenSpecRequirement { id: number; path: string; operation: string; name: string; markdown: string }
@@ -74,7 +84,11 @@ export interface RunSummary {
 
 export interface Run extends RunSummary {
   graph: WorkflowGraph;
-  inputs?: { _sdlc_planner?: { model: string }; _sdlc_feature?: FeatureInput };
+  inputs?: {
+    _sdlc_planner?: { model: string };
+    _sdlc_feature?: FeatureInput;
+    _sdlc_seed_outputs?: { review_route?: { blocker_ledger?: BlockerLedger } };
+  };
   error: string | null;
 }
 
@@ -211,8 +225,9 @@ export const api = {
       ...(Object.keys(nodeModels).length ? { node_models: nodeModels } : {}) }),
   retryFeature: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string, node_models: Record<string, ModelChoice | null>) =>
     post<{ id: string }>(`/runs/${run}/retry-feature`, { runner, timeout_seconds, request_id, node_models }),
-  proceedRun: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string, node_models: Record<string, ModelChoice | null>) =>
-    post<{ id: string }>(`/runs/${run}/proceed`, { runner, timeout_seconds, request_id, node_models }),
+  proceedRun: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string,
+    node_models: Record<string, ModelChoice | null>, repair_instructions?: string) =>
+    post<{ id: string }>(`/runs/${run}/proceed`, { runner, timeout_seconds, request_id, node_models, repair_instructions }),
   stopRun: (run: string) => post<{ status: "stopping" | "stopped" }>(`/runs/${run}/stop`, {}),
   discardChanges: (run: string) => post<{ status: "discarded" }>(`/runs/${run}/discard-changes`, {}),
   previewFlow: (graph: unknown) => post<WorkflowGraph>("/feature-flows/validate", graph),
