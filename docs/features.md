@@ -80,11 +80,11 @@ The registered checkout supplies the committed source. The lab leaves local edit
 
 ### Reuse an existing Git or jj workspace
 
-In a project entry in `SDLC_FEATURE_PROJECTS`, set `workspace_dir` to the absolute path of a dedicated, existing workspace from that same repository. For a jj workspace, also set `jj_workspace` to its exact name (`jj workspace list`). For a regular linked Git worktree, omit `jj_workspace`. Omit both fields to keep the default disposable Git worktrees.
+Select your project, then open **Run in**. Kata automatically lists linked Git worktrees and jj workspaces registered to that project, along with **Kata-managed worktree**. You don’t need to enter each workspace in JSON. The source and primary checkout aren’t offered as scratch directories. The selected directory and the project's base ref and pinned commit are shown separately; choosing a different execution directory doesn’t change the base. Retry and Proceed keep the original choice.
 
-The **Run in** selector shows **Kata-managed worktree** and any existing workspaces approved for the selected project. It shows the base ref and pinned commit separately from the execution directory. A registered directory is not a different source base: both choices use the project's configured base. Retry and Proceed keep the original run's choice.
+If you create a new worktree with `git worktree add` or `jj workspace add`, click **Refresh run options** to pick it up. For a directory belonging to a different repository, register that repository as a separate project first.
 
-For example, add these fields to the Data Platform project entry alongside its existing `checkout` and check settings. This is the default choice for the project, but the operator can choose a Kata-managed worktree for a specific run:
+To explicitly set a project’s default, use `workspace_dir` (and, for jj, `jj_workspace`) in its `SDLC_FEATURE_PROJECTS` entry. For example, add these fields to the Data Platform project entry alongside its existing `checkout` and check settings. This is the default choice for the project, but the operator can choose a Kata-managed worktree for a specific run:
 
 ```json
 {

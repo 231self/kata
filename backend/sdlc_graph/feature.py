@@ -45,6 +45,7 @@ from .harness import (
     HarnessError,
     RunnerAuthenticationError,
     WorktreeHarness,
+    discover_workspaces,
 )
 from .models import ActionResult, ArtifactDraft
 from .openspec import design_documents, spec_documents
@@ -55,6 +56,7 @@ FEATURE_INPUT = "_sdlc_feature"
 ProjectId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,63}$")]
 RUN_IN_MANAGED = "managed"
 RUN_IN_CONFIGURED = "configured"
+DISCOVERED_WORKSPACE_PREFIX = "discovered-"
 JJWorkspaceName = Annotated[str, StringConstraints(min_length=1, max_length=120, pattern=r"^[^\r\n]+$")]
 _REVIEW_DIFF_CHUNK_BYTES = 18_000
 
@@ -242,7 +244,7 @@ class FeatureProject(FeatureModel):
     def default_run_in(self) -> str:
         return RUN_IN_CONFIGURED if self.workspace_dir is not None else RUN_IN_MANAGED
 
-    def run_workspace_options(self) -> dict[str, RunWorkspace]:
+    def run_workspace_options(self, *, discover: bool = False) -> dict[str, RunWorkspace]:
         options = dict(self.run_workspaces)
         if self.workspace_dir is not None:
             options = {
@@ -251,14 +253,24 @@ class FeatureProject(FeatureModel):
                 ),
                 **options,
             }
+        if discover:
+            configured_paths = {item.workspace_dir for item in options.values()}
+            for workspace in discover_workspaces(self.checkout):
+                if workspace.directory in configured_paths:
+                    continue
+                identity = os.fsencode(workspace.directory) + b"\0" + (workspace.jj_name or "").encode()
+                key = DISCOVERED_WORKSPACE_PREFIX + hashlib.sha256(identity).hexdigest()[:32]
+                options.setdefault(key, RunWorkspace(
+                    workspace_dir=workspace.directory, jj_workspace=workspace.jj_name,
+                ))
         return options
 
     def existing_workspace(self, run_in: str) -> ExistingWorkspace | None:
         if run_in == RUN_IN_MANAGED:
             return None
-        option = self.run_workspace_options().get(run_in)
+        option = self.run_workspace_options(discover=run_in.startswith(DISCOVERED_WORKSPACE_PREFIX)).get(run_in)
         if option is None:
-            raise FeatureConfigurationError("The selected run workspace is no longer configured")
+            raise FeatureConfigurationError("The selected run workspace is no longer available. Refresh run options or choose another workspace.")
         return ExistingWorkspace(self.checkout, option.workspace_dir, option.jj_workspace)
 
     def fingerprint(self) -> str:
@@ -497,8 +509,10 @@ def run_options(project_id: str) -> dict:
                     "id": key,
                     "name": option.name or option.jj_workspace or option.workspace_dir.name,
                     "directory": str(option.workspace_dir),
+                    **({"discovered": "jj" if option.jj_workspace is not None else "git"}
+                       if key.startswith(DISCOVERED_WORKSPACE_PREFIX) else {}),
                 }
-                for key, option in project.run_workspace_options().items()
+                for key, option in project.run_workspace_options(discover=True).items()
             ),
         ],
     }

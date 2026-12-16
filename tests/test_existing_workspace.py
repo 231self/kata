@@ -92,7 +92,7 @@ def test_existing_workspace_policy_reaches_feature_runner(workspace, tmp_path, m
     assert "workspace_dir" not in managed
     assert snapshotted_run_in(managed) == "managed"
     assert snapshotted_run_in({"workspace_dir": str(existing.directory)}) == "configured"
-    with pytest.raises(FeatureConfigurationError, match="no longer configured"):
+    with pytest.raises(FeatureConfigurationError, match="no longer available"):
         intake("test", spec, "pi", run_in="unapproved")
     with pytest.raises(FeatureConfigurationError, match="Pi, OpenCode, or Claude Code"):
         intake("test", spec, "codex")
@@ -100,6 +100,36 @@ def test_existing_workspace_policy_reaches_feature_runner(workspace, tmp_path, m
     settings.write_text(json.dumps({"test": policy}))
     with pytest.raises(FeatureConfigurationError, match="jj workspace"):
         intake("test", spec, "pi")
+
+
+def test_discovery_lists_linked_workspaces_without_registry_entries(workspace, tmp_path, monkeypatch):
+    existing, _, base = workspace
+    extra = (tmp_path / "Git worktree with spaces").resolve()
+    git(existing.source, "worktree", "add", "--detach", str(extra), base)
+    config = tmp_path / "projects.json"
+    config.write_text(json.dumps({"test": {
+        "name": "Test project", "checkout": str(existing.source), "base_branch": "workflow-base",
+        "allowed_paths": ["*"], "check_image": "fixture", "checks": [{"name": "Check", "argv": ["true"]}],
+    }}))
+    monkeypatch.setenv("SDLC_FEATURE_PROJECTS", str(config))
+    options = run_options("test")
+    assert options["default_run_in"] == "managed"
+    by_dir = {option["directory"]: option for option in options["options"] if option["directory"]}
+    assert set(by_dir) == {str(existing.directory), str(extra)}
+    discovered = by_dir[str(existing.directory)]
+    assert discovered["discovered"] == ("jj" if existing.jj_name else "git")
+    assert by_dir[str(extra)]["discovered"] == "git"
+
+    spec = FeatureSpec(title="Test feature", brief="Use an existing workspace", acceptance=["No extra checkout"])
+    request = intake("test", spec, "pi", run_in=discovered["id"])
+    assert request["base_sha"] == base
+    assert request["workspace_dir"] == str(existing.directory)
+    assert FeatureActions("run", "plan", 1, tmp_path, request, {}).runner.worktrees.existing == existing
+
+    git(existing.source, "worktree", "remove", str(extra))
+    assert by_dir[str(extra)] not in run_options("test")["options"]
+    with pytest.raises(FeatureConfigurationError, match="no longer available"):
+        intake("test", spec, "pi", run_in=by_dir[str(extra)]["id"])
 
 
 def test_native_runner_reuses_workspace_and_seals_candidate(workspace, tmp_path, monkeypatch):
