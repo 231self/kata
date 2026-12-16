@@ -19,6 +19,9 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const [repairInstructions, setRepairInstructions] = useState(previous?.repair_instructions ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [bugTitle, setBugTitle] = useState("");
+  const [bugBehavior, setBugBehavior] = useState("");
+  const [bugTest, setBugTest] = useState("tests/unit/test_kata_bugfix.py");
   const retry = useRef<{ key: string; id: string } | null>(null);
   const failures = events.filter(({ kind }) => kind === "node.failed").reverse();
   const last = failures.find(({ data }) => ["runner_timeout", "runner_failed", "runner_auth"].includes(String(data.code))) ?? failures[0];
@@ -27,7 +30,10 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const authenticationFailed = last?.data.code === "runner_auth";
   const reason = typeof last?.data.error === "string" ? last.data.error : run.error;
   const step = nodeId ? run.graph.nodes[nodeId]?.label ?? nodeId : null;
-  const canRetry = !!previous?.spec && !previous.resume && "review_route" in run.graph.nodes;
+  const canRetry = !!previous?.spec && !previous.resume && !previous.bugfix && "review_route" in run.graph.nodes;
+  const autoChild = events.find(({ kind }) => kind === "bugfix.auto_launched")?.data.run_id;
+  const autoSkipped = events.find(({ kind }) => kind === "bugfix.auto_skipped")?.data.reason;
+  const canStartBugfix = !previous?.bugfix && snapshot.artifacts.some(({ kind }) => kind === "feature-commit");
   const terminal = run.error?.match(/^Workflow reached terminal ([a-z_]+)\.$/)?.[1];
   // Mirrors the server's continuation rules: snapshot stages carry no reusable work,
   // and a terminal only continues when the stage before it still has evidence to reuse.
@@ -62,6 +68,24 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
     }
   }
 
+  async function startBugfix() {
+    const title = bugTitle.trim(), behavior = bugBehavior.trim(), testPath = bugTest.trim();
+    if (!title || !behavior || !testPath || !available || busy) return;
+    setBusy(true);
+    setError(null);
+    const key = JSON.stringify(["bugfix", title, behavior, testPath, runner, timeout]);
+    if (retry.current?.key !== key) retry.current = { key, id: crypto.randomUUID() };
+    try {
+      const next = await api.startBugfix(run.id, { title, brief: behavior, acceptance: [behavior] },
+        testPath, runner, timeout || null, retry.current.id);
+      onRetry(next.id);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not start Bugfix.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <section className="feature-recovery" aria-label="Recover failed feature">
     <div>
       <h2>{step ? `${step} didn’t finish` : "Feature run failed"}</h2>
@@ -75,6 +99,21 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
       {nodeId && <button className="button" type="button" onClick={() => onInspect(nodeId)}>View failed step</button>}
       {onEdit && <button className="button" type="button" disabled={busy} onClick={onEdit}>Edit requirements</button>}
     </div>
+    {typeof autoChild === "string" && <div className="openspec-selection-actions">
+      <p className="feature-note">Kata started a focused Bugfix. The parent remains failed until you choose to continue it.</p>
+      <button className="button" type="button" onClick={() => onRetry(autoChild)}>View automatic Bugfix</button>
+    </div>}
+    {typeof autoSkipped === "string" && <p className="feature-note">Automatic Bugfix skipped: {autoSkipped}</p>}
+    {canStartBugfix && <details className="feature-note">
+      <summary>Start a focused Bugfix</summary>
+      <p>Use the saved candidate and fix one defect. The original run and its blockers stay open.</p>
+      <form onSubmit={(event) => { event.preventDefault(); void startBugfix(); }}>
+        <label>Bugfix title<input value={bugTitle} maxLength={120} required onChange={(event) => setBugTitle(event.target.value)} /></label>
+        <label>Expected behavior<textarea value={bugBehavior} maxLength={500} required onChange={(event) => setBugBehavior(event.target.value)} /></label>
+        <label>New regression test file<input value={bugTest} maxLength={240} required onChange={(event) => setBugTest(event.target.value)} /></label>
+        <button className="button" type="submit" disabled={busy || !available}>Start Bugfix with {runnerLabels[runner]}</button>
+      </form>
+    </details>}
     {canRetry && <form onSubmit={(event) => {
       event.preventDefault();
       void submit(canProceed ? "proceed" : "retry");

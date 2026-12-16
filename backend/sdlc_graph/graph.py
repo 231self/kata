@@ -139,6 +139,7 @@ class WorkflowGraph(GraphModel):
     entry: Identifier
     max_steps: int = Field(default=100, ge=1, le=1000)
     max_parallel_depth: int = Field(default=4, ge=1, le=8)
+    auto_bugfix: bool = Field(default=False, strict=True)
     nodes: dict[Identifier, Node] = Field(min_length=1, max_length=250)
     edges: list[Edge] = Field(default_factory=list, max_length=1000)
 
