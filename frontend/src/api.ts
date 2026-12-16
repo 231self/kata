@@ -24,7 +24,12 @@ export interface ReviewBlocker {
   reviewers: string[];
   evidence: { path: string; line: number };
 }
-export interface BlockerLedger { commit_sha: string; open: ReviewBlocker[]; cleared: ReviewBlocker[] }
+export interface BlockerLedger {
+  commit_sha: string;
+  open: ReviewBlocker[];
+  cleared: ReviewBlocker[];
+  partial_reviewers?: string[];
+}
 export type NodeModels = Record<string, ModelChoice>;
 export interface SpecMessage { role: "user" | "assistant"; text: string }
 export interface FeatureSpec { title: string; brief: string; acceptance: string[] }
@@ -37,6 +42,9 @@ export interface FeatureInput {
   spec?: FeatureSpec;
   runner_timeout_seconds?: number;
   repair_instructions?: string;
+  god_mode?: boolean;
+  god_attempts?: number;
+  review_feedback?: Record<string, unknown>;
   bugfix?: { parent_run: string; candidate: string; test_path: string };
   resume?: unknown;
 }
@@ -69,6 +77,7 @@ export interface WorkflowGraph {
   max_steps: number;
   max_parallel_depth: number;
   auto_bugfix?: boolean;
+  god_mode?: boolean;
   nodes: Record<string, NodeSpec>;
   edges: EdgeSpec[];
 }
@@ -151,6 +160,8 @@ export interface RunHistoryEntry {
   handoff: Handoff | null;
   approvals: HistoryApproval[];
   artifact_count: number;
+  god_mode?: boolean;
+  god_attempts?: number;
 }
 
 export interface RuntimeEvent {
@@ -194,6 +205,69 @@ export interface Snapshot {
   approvals: Approval[];
 }
 
+export interface RunChainRepair {
+  attempt: number | null;
+  strategy: string | null;
+  commit_before: string | null;
+  commit_sha: string | null;
+  changed_paths: string[];
+  corrections: {
+    id: string | null;
+    criterion: string | null;
+    requested_outcome: string | null;
+    status: string;
+  }[];
+}
+
+export interface RunChainEntry {
+  id: string;
+  status: RunStatus;
+  step_count: number;
+  graph_id: string;
+  graph_name: string | null;
+  title: string | null;
+  created_at: string;
+  updated_at: string;
+  error: string | null;
+  lineage: RunLineage | null;
+  god_mode: boolean;
+  god_attempts: number;
+  god_event: { kind: string; run_id: string | null; action: string | null; attempt: number | null; reason: string | null } | null;
+  repairs: RunChainRepair[];
+  blockers: { commit_sha: string | null; open: number; recurring: number; resolved: number; partial_reviewers: string[] } | null;
+}
+
+export interface SpecProgress {
+  status: "updated" | "skipped" | "failed" | "not_recorded";
+  change?: string;
+  path?: string;
+  run_id?: string;
+  candidate?: string;
+  handoff?: string;
+  requirements: { id: number; name: string }[];
+  checked_tasks: { requirement: number; line: string }[];
+  reason: string | null;
+  updated_at?: string;
+}
+
+export interface FeatureOutcome {
+  requirements: {
+    id: string;
+    name: string;
+    status: "verified" | "blocked" | "not_verified";
+    findings: { reviewer: string; message: string; path: string; line: number }[];
+  }[];
+  evidence: { id: string; label: string }[];
+  out_of_scope: { id: number; name: string; path: string }[];
+  base: string | null;
+  candidate: string | null;
+  files: { path: string; previous: string | null; status: string }[] | null;
+  file_count: number | null;
+  handoff: Handoff | null;
+  spec_progress: SpecProgress;
+  pull_request: string | null;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch("/api" + path, init);
   if (!response.ok) {
@@ -216,6 +290,12 @@ function post<T>(path: string, payload: unknown, signal?: AbortSignal) {
 }
 
 export const api = {
+  featureOutcome: (id: string, signal: AbortSignal) =>
+    request<FeatureOutcome>(`/runs/${id}/outcome`, { signal }),
+  featureOutcomeDiff: (id: string, file: number, signal: AbortSignal) =>
+    request<{ text: string; truncated: boolean }>(`/runs/${id}/outcome?file=${file}`, { signal }),
+  runChain: (id: string, signal: AbortSignal) =>
+    request<{ root: string; runs: RunChainEntry[] }>(`/runs/${id}/chain`, { signal }),
   graphs: (signal: AbortSignal) => request<WorkflowGraph[]>("/graphs", { signal }),
   runs: (signal?: AbortSignal) => request<RunSummary[]>("/runs", { signal }),
   runHistory: (signal?: AbortSignal, limit = 200) =>
@@ -243,9 +323,10 @@ export const api = {
   openSpecChange: (project: string, change: string, signal: AbortSignal) =>
     request<OpenSpecChange>(`/feature-projects/${encodeURIComponent(project)}/openspec/${encodeURIComponent(change)}`, { signal }),
   startFeature: (project: string, source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }, runner: Runner, flow: WorkflowGraph,
-    nodeModels: NodeModels, runIn: string, expectedBaseSha: string) =>
+    nodeModels: NodeModels, runIn: string, expectedBaseSha: string, godMode = false) =>
     post<{ id: string }>("/features", { project, ...source, runner, flow_id: flow.id, flow_version: flow.version,
       run_in: runIn, expected_base_sha: expectedBaseSha,
+      ...(godMode ? { god_mode: true } : {}),
       ...(Object.keys(nodeModels).length ? { node_models: nodeModels } : {}) }),
   retryFeature: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string, node_models: Record<string, ModelChoice | null>) =>
     post<{ id: string }>(`/runs/${run}/retry-feature`, { runner, timeout_seconds, request_id, node_models }),

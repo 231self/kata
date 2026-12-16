@@ -28,6 +28,8 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
   const [messages, setMessages] = useState<SpecMessage[]>([]);
   const [busy, setBusy] = useState<"launch" | "draft" | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const [godMode, setGodMode] = useState(flow.god_mode ?? false);
+  useEffect(() => { setGodMode(flow.god_mode ?? false); }, [flow.id, flow.version]);
   const [addingWorkspace, setAddingWorkspace] = useState(false);
   const [importing, setImporting] = useState(() => !initialDraft && !!readOpenSpecDraft().markdown);
   const selected = projectId ? projects.find(({ id }) => id === projectId) : projects[0];
@@ -87,7 +89,7 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
     setBusy("launch");
     setFailure(null);
     try {
-      onRun((await api.startFeature(selected.id, source, runner, flow, nodeModels, runOption.id, runOptions.base_sha)).id);
+      onRun((await api.startFeature(selected.id, source, runner, flow, nodeModels, runOption.id, runOptions.base_sha, godMode)).id);
     } catch (error) {
       setFailure(error instanceof Error ? error.message : "Could not start the feature.");
     } finally {
@@ -152,6 +154,9 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
         </div>}
       </div>
       {runners.length > 0 && !runnable && <p className="feature-note">Install or select an available runner on the API host.</p>}
+      <label className="god-mode-option"><input type="checkbox" checked={godMode} disabled={!!busy}
+        onChange={(event) => setGodMode(event.target.checked)} />
+        <span><strong>God mode</strong> — automatically diagnose, retry and repair failures within budget. Final approval and handoff still require your decision.</span></label>
       <FeatureRoleModels flow={flow} runner={runner} available={runnable} nodeModels={nodeModels} onChange={onNodeModels} />
       {importing ? <OpenSpecImport project={selected?.id} busy={!!busy}
         launchBlocker={!selected ? (roots.length ? "Use Add workspace to select the Git checkout to change. Your requirement selection will be kept." :

@@ -11,6 +11,8 @@ import {
 } from "./api";
 import { statusLabels, type NodeState } from "./graph-state";
 import { LiveOutput } from "./LiveOutput";
+import { RunChain } from "./RunChain";
+import { RunOutcome } from "./RunOutcome";
 
 function timeLabel(value: string) {
   return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
@@ -45,6 +47,8 @@ function describeEvent(event: RuntimeEvent, graph: WorkflowGraph) {
       return { title: label, detail: detail ?? "Completed", icon: Check, tone: "success" };
     case "node.retry": return { title: `${label} will retry`, detail, icon: RotateCcw, tone: "warn" };
     case "node.failed": return { title: `${label} failed`, detail, icon: X, tone: "failed" };
+    case "god_mode.recovery": return { title: "God mode continued", detail: [textValue(event.data.action), textValue(event.data.run_id)?.slice(0, 8)].filter(Boolean).join(" · "), icon: RotateCcw, tone: "success" };
+    case "god_mode.stopped": return { title: "God mode stopped", detail, icon: X, tone: "warn" };
     case "edge.selected": {
       const { from, to } = eventRoute(event);
       return { title: textValue(event.data.label) ?? `${nodeLabel(graph, from)} → ${nodeLabel(graph, to)}`,
@@ -249,6 +253,7 @@ function ReviewBlockers({ ledger }: { ledger: BlockerLedger }) {
   return <details className="blocker-ledger">
     <summary>Open review blockers · {ledger.open.length}{repeated > 0 ? ` · ${repeated} recurring` : ""}</summary>
     <p>Last reviewed candidate: <code>{ledger.commit_sha.slice(0, 12)}</code>. A later repair still needs fresh checks and reviews.</p>
+    {!!ledger.partial_reviewers?.length && <p>Review evidence is incomplete for {ledger.partial_reviewers.join(" and ")}. Open blockers are preserved until both reviewers return valid reports.</p>}
     {ledger.open.length > 0 && <ul>{ledger.open.map((blocker) => <li key={blocker.id}>
       <strong>{blocker.criterion}</strong> · {blocker.requested_outcome}
       <small><code>{blocker.evidence.path}:{blocker.evidence.line}</code> · {blocker.reviewers.join(" and ")}
@@ -258,9 +263,9 @@ function ReviewBlockers({ ledger }: { ledger: BlockerLedger }) {
   </details>;
 }
 
-type Tab = "Trace" | "Artifacts" | "Approvals" | "Live output";
+type Tab = "Trace" | "Artifacts" | "Approvals" | "Live output" | "Outcome" | "Chain";
 
-export function RunInspector({ graph, snapshot, projects, selected, nodeState, nodeControls, inspectionTarget, onClear, onRefresh }: {
+export function RunInspector({ graph, snapshot, projects, selected, nodeState, nodeControls, inspectionTarget, onClear, onRefresh, onSelectRun }: {
   graph: WorkflowGraph;
   snapshot?: Snapshot;
   projects: FeatureProject[];
@@ -270,6 +275,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
   inspectionTarget?: { node: string } | null;
   onClear: () => void;
   onRefresh: () => void;
+  onSelectRun?: (id: string) => void;
 }) {
   const [tab, setTab] = useState<Tab>("Trace");
   const [activeArtifact, setActiveArtifact] = useState<string | null>(null);
@@ -292,6 +298,8 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
   const blockers = latestReviewRoute ? latestReviewRoute.data.blocker_ledger as BlockerLedger | undefined :
     snapshot?.run.inputs?._sdlc_seed_outputs?.review_route?.blocker_ledger;
   const featureProject = snapshot?.run.inputs?._sdlc_feature?.project;
+  const hasOutcome = !!featureProject && !!snapshot &&
+    ["succeeded", "failed", "rejected", "stopped"].includes(snapshot.run.status);
   const prAvailable = !!featureProject && projects.some(({ id, draft_pr }) => id === featureProject && draft_pr);
 
   useEffect(() => {
@@ -324,7 +332,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
         {snapshot && <code className="run-short" title={snapshot.run.id}>{snapshot.run.id.slice(0, 8)}</code>}
       </div>
       <div className="tabs" aria-label="Inspector views">
-        {(["Trace", "Artifacts", "Approvals", ...(snapshot ? ["Live output"] : [])] as Tab[]).map((label) => (
+        {(["Trace", ...(hasOutcome ? ["Outcome"] : []), ...(snapshot ? ["Chain"] : []), "Artifacts", "Approvals", ...(snapshot ? ["Live output"] : [])] as Tab[]).map((label) => (
           <button key={label} type="button" aria-pressed={label === tab} onClick={() => setTab(label)}>
             {label}
             {label === "Artifacts" && <span aria-hidden="true">{artifacts.length}</span>}
@@ -337,7 +345,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
         <button type="button" title="Clear node selection" aria-label="Clear node selection" onClick={onClear}><X size={15} /></button>
       </div>}
       {nodeControls}
-      {blockers && <ReviewBlockers ledger={blockers} />}
+      {blockers && tab !== "Outcome" && tab !== "Chain" && <ReviewBlockers ledger={blockers} />}
       <div className="inspector-body" key={tab + (selected ?? "")}>
         {patchDownloadError && snapshot && !discarded && <p className="submit-error" role="alert">
           Approval was recorded, but the download could not start. <a href={verifiedPatchUrl(snapshot.run.id)} download>Try downloading the patch again</a>.
@@ -353,6 +361,10 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
             }} />
         ))}
         {tab === "Trace" && <TraceFeed graph={graph} events={events} />}
+        {tab === "Outcome" && snapshot && <RunOutcome runId={snapshot.run.id}
+          updatedAt={snapshot.run.updated_at} onArtifact={openArtifact} />}
+        {tab === "Chain" && snapshot && <RunChain runId={snapshot.run.id}
+          updatedAt={snapshot.run.updated_at} onSelect={onSelectRun ?? (() => undefined)} />}
         {tab === "Live output" && snapshot && <LiveOutput runId={snapshot.run.id} graph={graph} selectedStep={selectedStep} />}
         {tab === "Artifacts" && <div data-testid="artifact-panel">
           {selected && <p className="feature-note artifacts-scope">Showing artifacts from all steps in this run.</p>}

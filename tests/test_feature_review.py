@@ -51,6 +51,11 @@ def test_opposite_requests_for_different_triggers_are_actionable():
         == "actionable_failure"
     )
     reviewers["maintainability"]["commit_sha"] = "b" * 40
+    partial = route_reviews(candidate, agreed, checks, reviewers)
+    assert partial["route"] == "actionable_failure"
+    assert partial["partial_evidence"] is True
+    assert "maintainability" in partial["review_errors"]
+    reviewers["acceptance"]["commit_sha"] = "b" * 40
     assert (
         route_reviews(candidate, agreed, checks, reviewers)["route"]
         == "evidence_failure"
@@ -123,12 +128,21 @@ def test_continuation_bootstraps_a_blocker_list_and_keeps_it_through_a_check_fai
     actions = FeatureActions("test", "root/1:repair", 1, tmp_path, {
         "review_policy": REVIEW_POLICY, "spec": {"title": "Examples", "brief": "Repair coverage", "acceptance": acceptance},
     }, {**seed, "repair": {"commit_sha": b}, "checks": {"commit_sha": b, "status": "actionable_failure", "passed": False}})
-    monkeypatch.setattr(FeatureActions, "_edit", lambda _self, base, feedback: (base, feedback))
-    base, feedback = actions.repair()
-    assert base == b
-    assert "checks" in feedback
-    assert feedback["prior_blockers"]["reviewed_commit"] == a
-    assert feedback["prior_blockers"]["items"][0]["outcome"] == "Keep an in-scope source visible"
+    captured = {}
+    def edit(_self, base, feedback):
+        captured.update(base=base, feedback=feedback)
+        return SimpleNamespace(
+            output={"commit_sha": "c" * 40, "changed_paths": ["example.py"]},
+            artifacts=[],
+        )
+    monkeypatch.setattr(FeatureActions, "_edit", edit)
+    repaired = actions.repair()
+    assert captured["base"] == b
+    assert "checks" in captured["feedback"]
+    assert captured["feedback"]["prior_blockers"]["reviewed_commit"] == a
+    assert captured["feedback"]["prior_blockers"]["items"][0]["outcome"] == "Keep an in-scope source visible"
+    assert repaired.output["repair_progress"]["strategy"] == "fix_checks"
+    assert repaired.artifacts[-1].kind == "feature-repair-progress"
 
 
 def test_operator_instructions_only_reach_the_repair_prompt(tmp_path, monkeypatch):
@@ -165,3 +179,61 @@ def test_only_unique_exact_quotes_can_recover_a_wrong_line_number():
         )
     with pytest.raises(ReviewEvidenceError, match="quote_not_found"):
         locate_evidence(proof, ["class Review:", "verified = True"])
+
+
+def test_partial_valid_review_authorizes_repair_but_never_clears_blockers():
+    a, b, c = (char * 40 for char in "abc")
+    agreed = checklist(["Account for every in-scope source."])
+    first = _reports(a, agreed, _finding(blocker_key="coverage-gap"))
+    ledger = update_blocker_ledger(_decision(a, agreed, first), first)
+    blocker = ledger["open"][0]
+
+    partial_reports = _reports(
+        b,
+        agreed,
+        _finding(
+            blocker_key="coverage-gap",
+            evidence={"path": "planner.py", "line": 8, "quote": "coverage_complete = False"},
+        ),
+    )
+    partial_reports["maintainability"].update(
+        status="evidence_failure",
+        passed=False,
+        findings=[],
+        reason="unknown_criterion",
+    )
+    route = _decision(b, agreed, partial_reports)
+    assert route["route"] == "actionable_failure"
+    assert route["partial_evidence"] is True
+    assert route["review_errors"] == {"maintainability": "unknown_criterion"}
+    assert route["valid_reviewers"] == ["acceptance"]
+
+    partial_ledger = update_blocker_ledger(route, partial_reports, ledger)
+    assert partial_ledger["partial_reviewers"] == ["maintainability"]
+    assert partial_ledger["cleared"] == []
+    assert partial_ledger["open"][0]["id"] == blocker["id"]
+    assert partial_ledger["open"][0]["review_count"] == 2
+    assert partial_ledger["open"][0]["last_seen_sha"] == b
+
+    passing = _reports(c, agreed)
+    complete = _decision(c, agreed, passing)
+    assert complete["route"] == "pass"
+    cleared = update_blocker_ledger(complete, passing, partial_ledger)
+    assert cleared["open"] == []
+    assert cleared["cleared"][0]["id"] == blocker["id"]
+    assert "partial_reviewers" not in cleared
+
+
+def test_invalid_review_without_a_valid_blocker_does_not_authorize_repair():
+    candidate = "a" * 40
+    agreed = checklist(["Account for every in-scope source."])
+    reports = _reports(candidate, agreed)
+    reports["acceptance"].update(
+        status="evidence_failure",
+        passed=False,
+        findings=[],
+        reason="quote_ambiguous",
+    )
+    route = _decision(candidate, agreed, reports)
+    assert route["route"] == "evidence_failure"
+    assert route["review_errors"] == {"acceptance": "quote_ambiguous"}

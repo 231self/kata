@@ -110,13 +110,13 @@ def test_suggest_fields_uses_open_blockers_and_candidate_context(monkeypatch):
     class FakeRunner:
         def draft(self, prompt, schema):
             captured.append((prompt, schema))
-            assert schema is BugfixSuggestion
-            return BugfixSuggestion(
+            assert schema is bugfix_assist.BugfixDraft
+            return schema(suggestion=BugfixSuggestion(
                 title="Gate beta on verified trial evidence",
                 expected_behavior="Caller-supplied booleans must not enable beta without verifiable trial records.",
                 test_path="tests/test_transport_gate.py",
                 rationale="Uses the agreed AC-05 blocker.",
-            )
+            ))
 
     selected = []
 
@@ -139,12 +139,12 @@ def test_suggest_fields_uses_open_blockers_and_candidate_context(monkeypatch):
         },
         {
             "kind": "feature-review-route",
-            "data": {"blocker_ledger": {"open": [
+            "data": {"commit_sha": _SHA, "blocker_ledger": {"open": [
                 {
                     "criterion": "AC-05",
                     "requested_outcome": "Require verifiable trial evidence from an approved test subdomain.",
                     "evidence": {
-                        "path": "packages/mail-transport/lifecycle.ts",
+                        "path": "packages/mail-transport/gate.py",
                         "line": 142,
                         "quote": "return { betaEnabled: missing.length === 0, productionDnsChanges: false, missing };",
                     },
@@ -174,3 +174,8 @@ def test_suggest_fields_uses_open_blockers_and_candidate_context(monkeypatch):
     assert "packages/mail-transport/lifecycle.ts" in prompt
     assert "repair_visit_budget" in prompt
     assert selected[0][0] == "pi"
+    assert "await store.applyCallback" not in prompt
+    artifacts[-1]["data"]["blocker_ledger"]["open"].pop(0)
+    with pytest.raises(bugfix_assist.NoBugfixSuggestion, match="offline pytest"):
+        suggest_fields("pi", run, artifacts, events)
+    assert len(selected) == 1

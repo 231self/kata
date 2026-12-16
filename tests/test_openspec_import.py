@@ -147,7 +147,12 @@ def test_feature_launch_snapshots_only_selected_requirements(checkout, monkeypat
         assert "totals in cents" not in spec["brief"]
         assert "Export XML" not in spec["brief"]
         assert len(spec["acceptance"]) == 1
-        assert queued[0]["openspec_source"] == source
+        excluded = queued[0]["openspec_source"]["excluded_requirements"]
+        assert [item["id"] for item in excluded] == [
+            item["id"] for item in detail["requirements"]
+            if item["id"] != 1 and item["path"] == detail["requirements"][0]["path"]
+        ]
+        assert {**source, "excluded_requirements": excluded} == queued[0]["openspec_source"]
         assert (
             client.post("/api/features", json={**payload, "spec": spec}).status_code
             == 422
@@ -198,3 +203,4 @@ def test_feature_launch_snapshots_only_selected_requirements(checkout, monkeypat
         assert "Return PDF." not in json.dumps(queued[1])
         assert "markdown" not in queued[1]["openspec_source"]
         assert queued[1]["openspec_source"]["origin"] == "provided_markdown"
+        assert queued[1]["openspec_source"]["excluded_requirements"][0]["name"] == "Provide PDF"

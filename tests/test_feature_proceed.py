@@ -47,7 +47,7 @@ def test_proceed_flow_keeps_the_full_graph_when_entering_planning():
         "base_failed",
     ]
     accept = proceed_flow(template, "accept")
-    assert set(accept.nodes) == {"intake", "baseline", "base_failed", "accept", "done"}
+    assert set(accept.nodes) == {"intake", "baseline", "base_failed", "accept", "spec_progress", "done"}
 
 
 def test_proceed_entry_maps_failures_to_continuation_stages():
@@ -340,3 +340,44 @@ def test_proceed_rejects_missing_completed_evidence(monkeypatch):
         )
         assert response.status_code == 409
         assert "checks" in response.json()["detail"]
+
+
+def test_proceed_builtin_flow_adopts_current_limits_but_custom_flow_keeps_snapshot(monkeypatch):
+    source, events, _ = _failed_source(
+        failed_node="repair",
+        outputs={"plan": {}, "repair": {"commit_sha": "c" * 40},
+                 "checks": {"status": "pass"}, "acceptance": {}, "maintainability": {}},
+    )
+    source["graph"]["max_steps"] = 45
+    source["graph"]["nodes"]["repair"]["max_visits"] = 3
+    holder = {"records": {source["id"]: source}, "events": events}
+    captured = []
+    _patch(monkeypatch, holder, captured, {"base_sha": "a" * 40, "project_fingerprint": "policy"})
+    monkeypatch.setattr(api, "graph", lambda graph_id: _template() if graph_id == "feature-bootstrap" else None)
+    with closing(TestClient(api.app, base_url="http://127.0.0.1")) as client:
+        response = client.post(f"/api/runs/{source['id']}/proceed", json={
+            "request_id": str(uuid4()), "runner": "pi",
+        })
+    assert response.status_code == 202, response.text
+    workflow, _inputs = captured[0]
+    assert workflow.max_steps == 80
+    assert workflow.nodes["repair"].max_visits == 6
+
+    custom, custom_events, _ = _failed_source(
+        failed_node="repair",
+        outputs={"plan": {}, "repair": {"commit_sha": "c" * 40},
+                 "checks": {"status": "pass"}, "acceptance": {}, "maintainability": {}},
+    )
+    custom["graph"]["id"] = "feature-flow-custom"
+    custom["graph"]["max_steps"] = 45
+    custom["graph"]["nodes"]["repair"]["max_visits"] = 2
+    holder["records"][custom["id"]] = custom
+    holder["events"] = custom_events
+    with closing(TestClient(api.app, base_url="http://127.0.0.1")) as client:
+        response = client.post(f"/api/runs/{custom['id']}/proceed", json={
+            "request_id": str(uuid4()), "runner": "pi",
+        })
+    assert response.status_code == 202, response.text
+    custom_workflow, _inputs = captured[-1]
+    assert custom_workflow.max_steps == 45
+    assert custom_workflow.nodes["repair"].max_visits == 2

@@ -76,8 +76,16 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const canRetry = !!previous?.spec && !previous.resume && !previous.bugfix && "review_route" in run.graph.nodes;
   const autoChild = events.find(({ kind }) => kind === "bugfix.auto_launched")?.data.run_id;
   const autoSkipped = events.find(({ kind }) => kind === "bugfix.auto_skipped")?.data.reason;
+  const godChild = [...events].reverse().find(({ kind }) => kind === "god_mode.recovery")?.data;
+  const godStopped = [...events].reverse().find(({ kind }) => kind === "god_mode.stopped")?.data.reason;
   const canStartBugfix = !previous?.bugfix && snapshot.artifacts.some(({ kind }) => kind === "feature-commit");
   const terminal = run.error?.match(/^Workflow reached terminal ([a-z_]+)\.$/)?.[1];
+  const latestRoute = snapshot.artifacts.filter(({ kind }) => kind === "feature-review-route").at(-1)?.data;
+  const canRetryReview = !!previous?.bugfix && terminal === "evidence_failed" &&
+    latestRoute?.route === "evidence_failure";
+  const invalidReviews = canRetryReview ? snapshot.artifacts.filter(({ kind, data }) =>
+    kind === "feature-review" && data.commit_sha === latestRoute?.commit_sha &&
+    data.reason === "unknown_criterion") : [];
   // Mirrors the server's continuation rules: snapshot stages carry no reusable work,
   // and a terminal only continues when the stage before it still has evidence to reuse.
   const canProceed = !!previous?.spec && !previous.resume && "intake" in run.graph.nodes &&
@@ -148,6 +156,22 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
     }
   }
 
+  async function retryBugfixReview() {
+    if (!canRetryReview || !available || busy) return;
+    setBusy(true);
+    setError(null);
+    const key = JSON.stringify(["retry-review", runner, timeout]);
+    if (retry.current?.key !== key) retry.current = { key, id: crypto.randomUUID() };
+    try {
+      const next = await api.proceedRun(run.id, runner, timeout || null, retry.current.id, {});
+      onRetry(next.id);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not retry the Bugfix review.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <section className="feature-recovery" aria-label="Recover failed feature">
     <div>
       <h2>{step ? `${step} didn’t finish` : "Feature run failed"}</h2>
@@ -161,11 +185,31 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
       {nodeId && <button className="button" type="button" onClick={() => onInspect(nodeId)}>View failed step</button>}
       {onEdit && <button className="button" type="button" disabled={busy} onClick={onEdit}>Edit requirements</button>}
     </div>
+    {canRetryReview && <div>
+      {invalidReviews.map(({ id, node_id, data }) => <p key={id} className="feature-note">
+        {run.graph.nodes[node_id]?.label ?? node_id} returned an unknown criterion
+        {typeof data.unknown_criterion === "string" ? ` (${data.unknown_criterion})` : ""}.
+        {Array.isArray(data.allowed_criteria) ? ` Valid IDs: ${data.allowed_criteria.join(", ")}.` : ""}
+      </p>)}
+      <button type="button" className="button" disabled={busy || !available}
+        onClick={() => void retryBugfixReview()}>{busy ? "Starting…" : "Retry review"}</button>
+      <p className="feature-note">Rerun checks and both reviews on the saved candidate.</p>
+    </div>}
     {typeof autoChild === "string" && <div className="openspec-selection-actions">
       <p className="feature-note">Kata started a focused Bugfix. The parent remains failed until you choose to continue it.</p>
       <button className="button" type="button" onClick={() => onRetry(autoChild)}>View automatic Bugfix</button>
     </div>}
     {typeof autoSkipped === "string" && <p className="feature-note">Automatic Bugfix skipped: {autoSkipped}</p>}
+    {typeof godChild?.run_id === "string" && <div className="god-mode-banner" role="status" data-testid="god-mode-continuing">
+      <span className="god-mode-banner-icon"><Sparkles size={17} /></span>
+      <div>
+        <strong>God mode is continuing this failed run</strong>
+        <p>{typeof godChild.action === "string" ? godChild.action : "Automatic recovery"} started automatically
+          {typeof godChild.attempt === "number" ? ` (attempt ${godChild.attempt} of 3)` : ""}. The original run stays failed; follow the continuation for progress.</p>
+      </div>
+      <button className="button primary" type="button" onClick={() => onRetry(godChild.run_id as string)}>Open continuation</button>
+    </div>}
+    {typeof godStopped === "string" && <p className="feature-note">God mode stopped: {godStopped}</p>}
     {canStartBugfix && <>
       <button type="button" className="bugfix-launcher" onClick={() => {
         setError(null);
