@@ -32,6 +32,7 @@ from .feature_io import (
     resolve_check_image,
 )
 from .feature_review import (
+    PYTEST_FILE,
     REVIEW_POLICY,
     CandidateReview,
     ReviewEvidenceError,
@@ -557,6 +558,30 @@ def intake(
     }
 
 
+def bugfix_intake(
+    *, parent_id: str, previous: dict, candidate: str, spec: FeatureSpec,
+    test_path: str, runner: RunnerName, run_in: str | None = None,
+) -> dict:
+    """Start from a sealed parent candidate under the same pinned project policy."""
+    if "bugfix" in previous or not re.fullmatch(PYTEST_FILE, test_path) or len(test_path) > 240:
+        raise FeatureConfigurationError("Bugfix requires a new pytest file and a feature parent")
+    project_id = previous["project"]
+    request = intake(project_id, spec, runner, run_in=run_in or snapshotted_run_in(previous))
+    project = projects()[project_id]
+    if any(previous.get(key) != request[key] for key in ("base_sha", "project_fingerprint")):
+        raise FeatureConfigurationError("The parent project's base or check policy changed.")
+    if "*" not in project.allowed_paths and not any(
+        test_path == path or test_path.startswith(path + "/") for path in project.allowed_paths
+    ):
+        raise FeatureConfigurationError("The regression test path is outside the project's allowed edit paths.")
+    return {
+        **request,
+        "bugfix": {"parent_run": parent_id, "candidate": candidate, "test_path": test_path},
+        "proceed": {"source_run": parent_id, "candidate": candidate},
+        "review_policy": REVIEW_POLICY,
+    }
+
+
 def prepare_resume(
     snapshot: dict, source_id: str, candidate: str, artifacts: list[dict]
 ) -> dict:
@@ -814,6 +839,7 @@ class FeatureActions:
                     else {}
                 ),
                 **self.spec.model_dump(),
+                **({"bugfix": self.request["bugfix"]} if "bugfix" in self.request else {}),
                 **(
                     {"openspec_source": self.request["openspec_source"]}
                     if "openspec_source" in self.request
@@ -824,6 +850,10 @@ class FeatureActions:
                 ),
             },
         )
+
+    @property
+    def change_base(self) -> str:
+        return self.request.get("bugfix", {}).get("candidate") or self.request["base_sha"]
 
     def _restore_proceed_candidate(self) -> None:
         """Root the continuation candidate from the source run's private repository."""
@@ -840,7 +870,7 @@ class FeatureActions:
                 "The continuation candidate is unavailable."
             )
         try:
-            source_run = str(UUID(str(proceed.get("source_run"))))
+            source_run = str(UUID(str(proceed.get("candidate_source_run", proceed.get("source_run")))))
         except (ValueError, TypeError, AttributeError):
             raise FeatureCandidateError(
                 "The continuation source run is unavailable."
@@ -906,7 +936,7 @@ class FeatureActions:
             },
         )
 
-    def _checks(self, commit: str, name: str) -> ActionResult:
+    def _checks(self, commit: str, name: str, *, only: list[ProjectCheck] | None = None) -> ActionResult:
         project = self.policy
         report = []
         with tempfile.TemporaryDirectory(dir=self.home) as temp:
@@ -915,7 +945,7 @@ class FeatureActions:
                 self.repo, "archive", "--format=tar", f"--output={archive}", commit
             )
             with archive.open("rb") as source:
-                for index, check in enumerate(project.checks):
+                for index, check in enumerate(project.checks if only is None else only):
                     try:
                         code, output = isolated_check(
                             source,
@@ -1014,8 +1044,19 @@ class FeatureActions:
             prompt += (
                 f"\nFix these findings on the current candidate: {json.dumps(feedback)}"
             )
+        bugfix = self.request.get("bugfix")
+        if bugfix:
+            prompt += (
+                f"\nBugfix scope only: preserve the sealed regression test at {bugfix['test_path']} byte for byte. "
+                "Fix the production behavior without relaxing tests, verification, or approvals. "
+                "Do not address other findings from the parent feature or launch anything."
+            )
         result = self.runner.run(self._request(base, prompt))
         git = WorktreeHarness._git
+        if bugfix and git(self.repo, "ls-tree", result.commit_sha, "--", bugfix["test_path"]) != git(
+            self.repo, "ls-tree", self.outputs["reproduce"]["commit_sha"], "--", bugfix["test_path"]
+        ):
+            raise FeatureCandidateError("The fix must not modify the sealed regression test")
         if not result.changed_paths:
             raise FeatureCandidateError("The coding pass produced no changes")
         for path in result.changed_paths:
@@ -1038,7 +1079,47 @@ class FeatureActions:
             uri=f"git:{result.commit_sha}",
         )
 
+    def _bugfix_regression(self, commit: str) -> dict:
+        target = self.request["bugfix"]["test_path"] + "::test_bugfix_regression"
+        check = ProjectCheck(name="Focused regression", argv=[
+            "python", "-m", "pytest", "-q", "-rA", "--tb=short", "--color=no", target,
+        ], timeout=120)
+        return self._checks(commit, "Focused regression", only=[check]).output["checks"][0]
+
+    def reproduce_bug(self) -> ActionResult:
+        self._require_current_base()
+        base = self.change_base
+        path = self.request["bugfix"]["test_path"]
+        git = WorktreeHarness._git
+        if git(self.repo, "ls-tree", base, "--", path):
+            raise FeatureCandidateError("Choose a new regression test file, not one already in the candidate")
+        result = self.runner.run(self._request(base, self._spec_context() + (
+            f"\nAdd only {path}, as a regular Python file under the authorized paths. "
+            "Write one offline pytest test named test_bugfix_regression. Exercise actual production code "
+            "using synthetic inputs; assert the required behavior so it fails with an assertion on this buggy candidate. "
+            "Do not fix the code yet, skip or xfail the test, add unrelated tests, or contact external systems."
+        )))
+        entry = git(self.repo, "ls-tree", result.commit_sha, "--", path)
+        if result.changed_paths != (path,) or not entry.startswith(b"100644 blob "):
+            raise FeatureCandidateError("Reproduction may only add the specified regular test file")
+        report = self._bugfix_regression(result.commit_sha)
+        target = f"{path}::test_bugfix_regression"
+        output = report["output"]
+        red = (
+            report["exit_code"] == 1 and re.search(rf"(?m)^FAILED {re.escape(target)}(?:\s|$)", output)
+            and re.search(r"AssertionError|DID NOT RAISE", output)
+        )
+        return _result("bugfix-reproduction", "Regression before the fix", {
+            **result.model_dump(mode="json"), "status": "reproduced" if red else "not_reproduced",
+            "test_path": path, "check": report,
+        })
+
     def implement(self) -> ActionResult:
+        if "bugfix" in self.request:
+            proof = self.outputs["reproduce"]
+            if proof["status"] != "reproduced":
+                raise FeatureCandidateError("The regression must fail on the starting candidate before fixing it")
+            return self._edit(proof["commit_sha"])
         return self._edit(self.request["base_sha"])
 
     def checks(self) -> ActionResult:
@@ -1056,12 +1137,27 @@ class FeatureActions:
                         "source_run": self.request["resume"]["run_id"],
                     },
                 )
-        return self._checks(candidate, "Candidate checks")
+        if "bugfix" not in self.request:
+            return self._checks(candidate, "Candidate checks")
+        focused = self._bugfix_regression(candidate)
+        target = self.request["bugfix"]["test_path"] + "::test_bugfix_regression"
+        green = focused["exit_code"] == 0 and re.search(
+            rf"(?m)^PASSED {re.escape(target)}(?:\s|$)", focused["output"]
+        )
+        if not green:
+            if focused["exit_code"] == 0:
+                focused = {**focused, "exit_code": 1, "output": "The sealed regression did not execute and pass."}
+            return _result("feature-checks", "Bugfix checks", {
+                "commit_sha": candidate, "passed": False, "checks": [focused],
+                "status": "actionable_failure" if focused["exit_code"] == 1 else "evidence_failure",
+            })
+        project = self._checks(candidate, "Candidate checks").output
+        return _result("feature-checks", "Bugfix checks", {**project, "checks": [focused, *project["checks"]]})
 
     def review(self, focus: Literal["acceptance", "maintainability"]) -> ActionResult:
         if self.structured_review:
             return self._structured_review(focus)
-        base = self.request["base_sha"]
+        base = self.change_base
         candidate = self._candidate()
         prompt = (
             f"Independently review the candidate diff from {base} to {candidate}. "
@@ -1131,7 +1227,7 @@ class FeatureActions:
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
-                self.request["base_sha"],
+                self.change_base,
                 candidate,
             )
             chunks = _review_diff_chunks(patch)
@@ -1142,7 +1238,7 @@ class FeatureActions:
                 "--no-textconv",
                 "--name-only",
                 "-z",
-                self.request["base_sha"],
+                self.change_base,
                 candidate,
             ).split(b"\0")
             changed_files = [
@@ -1166,7 +1262,21 @@ class FeatureActions:
                 + "\nChanged files in the complete candidate:\n"
                 + "\n".join(f"- {path}" for path in changed_files)
             )
-            if "openspec_source" in self.request:
+            if self.request.get("auto_bugfix"):
+                instructions += (
+                    "\n\nSet offline_bugfix only for a precise defect in Python behavior that can be reproduced "
+                    "with synthetic inputs and an offline pytest assertion. Give the existing related test file "
+                    "under tests/ and the expected behavior. Leave it null for missing approvals, documentation, "
+                    "external evidence, unavailable dependencies, policy decisions, or broader scope changes."
+                )
+            if "bugfix" in self.request:
+                instructions += (
+                    "\n\nReview only the narrow bugfix delta from the retained parent candidate. "
+                    "Check the sealed regression tests the reported behavior, and look for introduced regressions. "
+                    "Do not require unrelated parent-feature deliverables, publication, or activation.\n\n"
+                    + self._spec_context()
+                )
+            elif "openspec_source" in self.request:
                 instructions += "\n\n" + self._spec_context()
             if (ledger := self._open_blocker_ledger(agreed)) and ledger["open"]:
                 instructions += (
@@ -1315,7 +1425,7 @@ class FeatureActions:
 
     def package(self) -> ActionResult:
         self._require_current_base()
-        commit, base = self._candidate(), self.request["base_sha"]
+        commit, base = self._candidate(), self.change_base
         if (
             self.structured_review
             and route_reviews(
@@ -1391,6 +1501,8 @@ class FeatureActions:
         self._require_current_base()
         decision = self.outputs["outcome_review"]
         handoff = decision.get("handoff") or "patch"
+        if "bugfix" in self.request and handoff != "patch":
+            raise FeatureCandidateError("A bugfix may only hand off its verified patch")
         if handoff not in {"patch", "apply", "commit", "pr"}:
             raise FeatureCandidateError(
                 "The outcome review recorded an unknown handoff selection"
@@ -1459,6 +1571,7 @@ FEATURE_ACTIONS = {
     "feature_intake": FeatureActions.snapshot,
     "feature_baseline": FeatureActions.baseline,
     "feature_plan": FeatureActions.plan,
+    "bugfix_reproduce": FeatureActions.reproduce_bug,
     "feature_implement": FeatureActions.implement,
     "feature_checks": FeatureActions.checks,
     "feature_resume": FeatureActions.restore_checkpoint,

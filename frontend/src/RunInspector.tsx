@@ -93,6 +93,7 @@ interface ApprovalFormProps {
   runId: string;
   artifacts: Artifact[];
   prAvailable: boolean;
+  patchOnly: boolean;
   onDecided: () => void;
   onDownloadError: () => void;
   onArtifact: (id: string) => void;
@@ -118,7 +119,7 @@ async function downloadVerifiedPatch(runId: string) {
   }
 }
 
-function ApprovalForm({ approval, runId, artifacts, prAvailable, onDecided, onDownloadError, onArtifact }: ApprovalFormProps) {
+function ApprovalForm({ approval, runId, artifacts, prAvailable, patchOnly, onDecided, onDownloadError, onArtifact }: ApprovalFormProps) {
   const outcome = approval.node_id === "outcome_review";
   const adjudication = approval.node_id === "needs_decision";
   const routing = artifacts.find((artifact) => artifact.kind === "feature-review-route" &&
@@ -180,7 +181,7 @@ function ApprovalForm({ approval, runId, artifacts, prAvailable, onDecided, onDo
             onChange={() => setHandoff("patch")} disabled={busy} />
           <span><strong>{handoffLabels.patch}</strong><small>Download after accepting. Leave the source workspace untouched.</small></span>
         </label>
-        <label>
+        {!patchOnly && <><label>
           <input type="radio" name={`handoff-${approval.id}`} value="apply" checked={handoff === "apply"}
             onChange={() => setHandoff("apply")} disabled={busy} />
           <span><strong>{handoffLabels.apply}</strong><small>Write the verified diff into your local checkout without committing.</small></span>
@@ -189,8 +190,8 @@ function ApprovalForm({ approval, runId, artifacts, prAvailable, onDecided, onDo
           <input type="radio" name={`handoff-${approval.id}`} value="commit" checked={handoff === "commit"}
             onChange={() => setHandoff("commit")} disabled={busy} />
           <span><strong>{handoffLabels.commit}</strong><small>Create one local commit on the base branch. Requires a clean checkout on that branch.</small></span>
-        </label>
-        {prAvailable && <label>
+        </label></>}
+        {prAvailable && !patchOnly && <label>
           <input type="radio" name={`handoff-${approval.id}`} value="pr" checked={handoff === "pr"}
             onChange={() => setHandoff("pr")} disabled={busy} />
           <span><strong>{handoffLabels.pr}</strong><small>Push the verified branch and open a draft pull request.</small></span>
@@ -343,7 +344,8 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
         </p>}
         {!!snapshot && (tab === "Trace" || tab === "Approvals") && pending.map((approval) => (
           <ApprovalForm key={approval.id} approval={approval} runId={snapshot.run.id} artifacts={artifacts}
-            prAvailable={prAvailable} onDownloadError={() => setPatchDownloadError(true)}
+            prAvailable={prAvailable} patchOnly={!!snapshot.run.inputs?._sdlc_feature?.bugfix}
+            onDownloadError={() => setPatchDownloadError(true)}
             onArtifact={openArtifact} onDecided={() => {
               setPatchDownloadError(false);
               setSubmitted((ids) => [...ids, approval.id]);

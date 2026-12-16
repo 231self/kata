@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 MODEL = r"^[A-Za-z0-9][A-Za-z0-9._:/@+~\-]{0,199}$"
 EFFORT = r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,39}$"
 MODEL_HANDLERS = frozenset(
-    {"feature_plan", "feature_implement", "feature_review", "feature_repair"}
+    {"feature_plan", "feature_implement", "feature_review", "feature_repair", "bugfix_reproduce"}
 )
 PI_EFFORTS = ["off", "minimal", "low", "medium", "high"]
 CLAUDE_EFFORTS = ["low", "medium", "high"]

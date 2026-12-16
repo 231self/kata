@@ -104,6 +104,9 @@ export function FlowEditor({ source, onPreview, onSave, onClose }: {
         onChange={(event) => update({ ...graph, id: event.target.value })} /></label>
       <label>Step budget<input type="number" min={1} max={1000} value={graph.max_steps ?? 45}
         onChange={(event) => update({ ...graph, max_steps: Number(event.target.value) })} /></label>
+      <label className="auto-bugfix-option"><input type="checkbox" checked={graph.auto_bugfix ?? false}
+        onChange={(event) => update({ ...graph, auto_bugfix: event.target.checked })} />
+        Automatically start a Bugfix for an eligible offline regression</label>
       {repair && <label>Repair visits<input type="number" min={1} max={1000} value={repair.max_visits ?? 3}
         onChange={(event) => update({ ...graph, nodes: {
           ...graph.nodes, repair: { ...repair, max_visits: Number(event.target.value) },

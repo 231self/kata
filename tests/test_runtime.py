@@ -6,6 +6,7 @@ import threading
 import time
 from collections import Counter
 from types import ModuleType
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 from sdlc_graph import feature_io, runtime
@@ -106,6 +107,65 @@ def release_graph(timeout=30):
             ],
         }
     )
+
+
+def test_failed_feature_enqueues_one_child_and_preserves_approval(factory, monkeypatch):
+    sha = "c" * 40
+    graph = WorkflowGraph.model_validate({
+        "id": "feature-flow-auto", "name": "Auto", "entry": "implement", "auto_bugfix": True,
+        "nodes": {
+            "implement": {"kind": "action", "handler": "implement"},
+            "checks": {"kind": "action", "handler": "checks"},
+            "repair": {"kind": "action", "handler": "implement", "max_visits": 1},
+            "failed": {"kind": "terminal", "params": {"status": "failed"}},
+        },
+        "edges": [*edges(("implement", "checks")),
+                  {"source": "checks", "target": "repair",
+                   "condition": {"path": "output.status", "op": "eq", "value": "actionable_failure"}},
+                  *edges(("checks", "failed"), ("repair", "checks"))],
+    })
+    child_graph = WorkflowGraph.model_validate({
+        "id": "feature-bugfix", "name": "Bugfix", "entry": "outcome_review",
+        "nodes": {"outcome_review": {"kind": "approval"}, "done": {"kind": "terminal"}},
+        "edges": edges(("outcome_review", "done")),
+    })
+    monkeypatch.setitem(runtime._graphs, child_graph.id, child_graph)
+
+    def execute(handler, **_):
+        if handler == "implement":
+            output = {"commit_sha": sha}
+            return ActionResult(output=output, artifacts=[
+                ArtifactDraft(kind="feature-commit", name="Saved candidate", data=output),
+            ])
+        return ActionResult(output={
+            "commit_sha": sha, "passed": False, "status": "actionable_failure",
+            "checks": [{"name": "Tests", "exit_code": 1,
+                        "output": "E   AssertionError\nFAILED tests/test_example.py::test_regression - AssertionError"}],
+        })
+
+    def prepare(parent, _previous, proposal, _repo):
+        assert proposal.candidate == sha
+        assert runtime.get_store().get_run(parent)["status"] == "failed"
+        return {"bugfix": {"parent_run": parent, "candidate": sha}, "run_in": "managed"}
+
+    factory.execute_action = execute
+    monkeypatch.setattr(runtime.auto_bugfix, "prepare", prepare)
+    previous = {"runner": "pi"}
+    parent = runtime.start_run(graph, mode="feature", inputs={runtime.FEATURE_INPUT: previous})
+    child = str(uuid5(NAMESPACE_URL, f"sdlc/{parent}/auto-bugfix"))
+    approval = wait_approval(child)
+    assert approval["node_id"] == "outcome_review"
+    store = runtime.get_store()
+    assert store.get_run(child)["inputs"][runtime.FEATURE_INPUT]["bugfix"]["parent_run"] == parent
+
+    def launched():
+        return [row for row in store.get_events(parent) if row["kind"] == "bugfix.auto_launched"]
+
+    assert wait_until(launched)[0]["data"]["run_id"] == child
+    proposal = runtime.auto_bugfix.BugfixProposal(sha, "tests/test_example.py::test_regression", "fix", "pytest")
+    runtime._launch_bugfix(parent, previous, proposal)
+    assert len(launched()) == 1
+    assert store.get_run(parent)["status"] == "failed"
 
 
 def test_runner_timeout_has_a_safe_recovery_code(factory):
