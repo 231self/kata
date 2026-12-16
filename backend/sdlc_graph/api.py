@@ -165,6 +165,7 @@ class FeatureProceedRequest(Payload):
     request_id: UUID
     runner: RunnerName = DEFAULT_RUNNER
     timeout_seconds: int | None = Field(default=None, ge=60, le=3600)
+    repair_instructions: str | None = Field(default=None, min_length=1, max_length=3500)
     node_models: dict[Identifier, ModelChoice | None] = Field(
         default_factory=dict, max_length=32
     )
@@ -834,6 +835,10 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
             status_code=409,
             detail="This run did not stop at a stage that can be continued. Retry from the start instead.",
         )
+    if payload.repair_instructions is not None and entry != "repair":
+        raise HTTPException(
+            status_code=422, detail="Repair instructions require continuing from the repair step."
+        )
     proceed_id = str(
         uuid5(NAMESPACE_URL, f"sdlc/{run_id}/proceed/{payload.request_id}")
     )
@@ -901,6 +906,9 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
         request["node_models"] = choices
     if "openspec_source" in snapshot:
         request["openspec_source"] = snapshot["openspec_source"]
+    instructions = payload.repair_instructions or snapshot.get("repair_instructions")
+    if instructions and "repair" in workflow.nodes:
+        request["repair_instructions"] = instructions
     if payload.timeout_seconds is not None:
         request["runner_timeout_seconds"] = payload.timeout_seconds
     candidate = next(

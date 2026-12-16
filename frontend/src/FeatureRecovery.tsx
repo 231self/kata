@@ -16,6 +16,7 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const [modelChoices, setModelChoices] = useState<Partial<Record<Runner, ModelChoice | null>>>({});
   const [showModelPicker, setShowModelPicker] = useState(false);
   const [timeout, setTimeout] = useState(previous?.runner_timeout_seconds ?? 0);
+  const [repairInstructions, setRepairInstructions] = useState(previous?.repair_instructions ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const retry = useRef<{ key: string; id: string } | null>(null);
@@ -45,11 +46,12 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
     setBusy(true);
     setError(null);
     const overrides = modelBackedFailure && nodeId && modelOverride !== undefined ? { [nodeId]: modelOverride } : {};
-    const key = JSON.stringify([mode, runner, timeout, overrides]);
+    const instructions = mode === "proceed" && nodeId === "repair" ? repairInstructions.trim() || undefined : undefined;
+    const key = JSON.stringify([mode, runner, timeout, overrides, instructions]);
     if (retry.current?.key !== key) retry.current = { key, id: crypto.randomUUID() };
     try {
       const next = mode === "proceed"
-        ? await api.proceedRun(run.id, runner, timeout || null, retry.current.id, overrides)
+        ? await api.proceedRun(run.id, runner, timeout || null, retry.current.id, overrides, instructions)
         : await api.retryFeature(run.id, runner, timeout || null, retry.current.id, overrides);
       onRetry(next.id);
     } catch (error) {
@@ -87,6 +89,11 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
         <option value={0}>Host default</option>
         {timeOptions.map((seconds) => <option key={seconds} value={seconds}>{seconds % 60 === 0 ? `${seconds / 60} minutes` : `${seconds} seconds`}</option>)}
       </select></label>
+      {canProceed && nodeId === "repair" && <label className="repair-instructions">Repair instructions <span>(optional; Proceed only)</span>
+        <textarea value={repairInstructions} onChange={(event) => setRepairInstructions(event.target.value)}
+          maxLength={3500} rows={4} disabled={busy} placeholder="Give the next repair an order and focused regression tests." />
+        <small>These instructions guide repairs without changing the pinned requirements.</small>
+      </label>}
       <div className="openspec-selection-actions">
         <button className={canProceed ? "button primary" : "button"} disabled={!canProceed || !available || busy} type="button"
           onClick={() => void submit("proceed")}>

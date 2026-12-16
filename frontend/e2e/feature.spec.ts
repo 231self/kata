@@ -97,6 +97,43 @@ test("shows an actionable runner failure without opening technical details", asy
   await expect(panel.getByText(/Fix the runner’s sign-in on the host/)).toBeVisible();
 });
 
+test("shows recurring blockers and sends instructions for a repair continuation", async ({ page }) => {
+  const graph = await (await page.request.get("/api/graphs/feature-bootstrap")).json();
+  const id = "88c758e2-57ca-4361-a409-a86600f98bd2";
+  const now = new Date().toISOString();
+  const error = "Node repair exhausted its visit budget of 3.";
+  await page.route("**/api/feature-runners", (route) => route.fulfill({ json: { default: "pi", runners: [{ id: "pi", name: "Pi", available: true }] } }));
+  await page.route(`**/api/runs/${id}`, (route) => route.fulfill({ json: {
+    id, graph, graph_id: graph.id, graph_version: graph.version, mode: "feature", status: "failed", step_count: 3,
+    error, created_at: now, updated_at: now,
+    inputs: { _sdlc_feature: { runner: "pi", spec: { title: "Coverage", brief: "Repair cohort coverage", acceptance: ["Keep every in-scope source visible"] } },
+      _sdlc_seed_outputs: { review_route: { blocker_ledger: {
+      commit_sha: "c".repeat(40), cleared: [], open: [{
+        id: "b-coverage", criterion: "AC-01", requested_outcome: "Keep excluded batches visible as a coverage gap",
+        review_count: 2, reviewers: ["acceptance", "maintainability"], evidence: { path: "cohort.py", line: 22 },
+      }],
+    } } } },
+  } }));
+  await page.route(`**/api/runs/${id}/events`, (route) => route.fulfill({ json: [
+    { id: 1, node_id: "repair", step_id: "repair-4", kind: "node.failed", data: { error }, created_at: now },
+  ] }));
+  for (const path of ["approvals", "artifacts"]) {
+    await page.route(`**/api/runs/${id}/${path}`, (route) => route.fulfill({ json: [] }));
+  }
+  const proceedPath = `/api/runs/${id}/proceed`;
+  await page.route(`**${proceedPath}`, (route) => route.fulfill({ status: 409, json: { detail: "Fixture: no run started." } }));
+  await page.goto(`/?run=${id}`);
+  const inspector = page.getByRole("complementary", { name: "Execution inspector" });
+  await inspector.getByText("Open review blockers · 1 · 1 recurring", { exact: true }).click();
+  await expect(inspector.getByText(/Keep excluded batches visible as a coverage gap/)).toBeVisible();
+  await expect(inspector.getByText(/Reported on 2 candidates/)).toBeVisible();
+  const instructions = "First reproduce the coverage gap with a regression test.";
+  await page.getByRole("textbox", { name: /Repair instructions/ }).fill(instructions);
+  const submitted = page.waitForRequest((request) => new URL(request.url()).pathname === proceedPath);
+  await page.getByRole("button", { name: "Proceed from Repair candidate" }).click();
+  expect((await submitted).postDataJSON()).toMatchObject({ runner: "pi", repair_instructions: instructions });
+});
+
 test("browses and registers a Git project folder", async ({ page }) => {
   await page.route("**/api/feature-projects", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/feature-workspaces/config", (route) => route.fulfill({ json: { roots: ["/projects"] } }));

@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 
 import {
-  api, eventRoute, handoffLabels, textValue, type Approval, type Artifact, type FeatureProject,
+  api, eventRoute, handoffLabels, textValue, type Approval, type Artifact, type BlockerLedger, type FeatureProject,
   type Handoff, type RuntimeEvent, type Snapshot,
   type WorkflowGraph,
 } from "./api";
@@ -243,6 +243,20 @@ function ArtifactDetails({ artifact, artifacts, discarded, onArtifact }: {
   );
 }
 
+function ReviewBlockers({ ledger }: { ledger: BlockerLedger }) {
+  const repeated = ledger.open.filter(({ review_count }) => review_count > 1).length;
+  return <details className="blocker-ledger">
+    <summary>Open review blockers · {ledger.open.length}{repeated > 0 ? ` · ${repeated} recurring` : ""}</summary>
+    <p>Last reviewed candidate: <code>{ledger.commit_sha.slice(0, 12)}</code>. A later repair still needs fresh checks and reviews.</p>
+    {ledger.open.length > 0 && <ul>{ledger.open.map((blocker) => <li key={blocker.id}>
+      <strong>{blocker.criterion}</strong> · {blocker.requested_outcome}
+      <small><code>{blocker.evidence.path}:{blocker.evidence.line}</code> · {blocker.reviewers.join(" and ")}
+        {blocker.review_count > 1 ? ` · Reported on ${blocker.review_count} candidates` : ""}</small>
+    </li>)}</ul>}
+    {ledger.cleared.length > 0 && <p>{ledger.cleared.length} previously open {ledger.cleared.length === 1 ? "blocker was" : "blockers were"} not reported in the latest reviews.</p>}
+  </details>;
+}
+
 type Tab = "Trace" | "Artifacts" | "Approvals" | "Live output";
 
 export function RunInspector({ graph, snapshot, projects, selected, nodeState, nodeControls, inspectionTarget, onClear, onRefresh }: {
@@ -273,6 +287,9 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
   const selectedStep = selectedVisit?.step_id && selectedVisit.node_id ? { id: selectedVisit.step_id, nodeId: selectedVisit.node_id } : undefined;
   const active = artifacts.find(({ id }) => id === activeArtifact);
   const listedArtifacts = [...artifacts].reverse();
+  const latestReviewRoute = listedArtifacts.find(({ kind }) => kind === "feature-review-route");
+  const blockers = latestReviewRoute ? latestReviewRoute.data.blocker_ledger as BlockerLedger | undefined :
+    snapshot?.run.inputs?._sdlc_seed_outputs?.review_route?.blocker_ledger;
   const featureProject = snapshot?.run.inputs?._sdlc_feature?.project;
   const prAvailable = !!featureProject && projects.some(({ id, draft_pr }) => id === featureProject && draft_pr);
 
@@ -319,6 +336,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
         <button type="button" title="Clear node selection" aria-label="Clear node selection" onClick={onClear}><X size={15} /></button>
       </div>}
       {nodeControls}
+      {blockers && <ReviewBlockers ledger={blockers} />}
       <div className="inspector-body" key={tab + (selected ?? "")}>
         {patchDownloadError && snapshot && !discarded && <p className="submit-error" role="alert">
           Approval was recorded, but the download could not start. <a href={verifiedPatchUrl(snapshot.run.id)} download>Try downloading the patch again</a>.

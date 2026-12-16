@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from itertools import groupby
 from typing import Any
 
+from .feature_review import update_blocker_ledger
 from .graph import Edge, Node, WorkflowGraph
 
 FEATURE_GRAPH = "feature-bootstrap"
@@ -236,11 +237,16 @@ def continuation_seed(outputs: Mapping[str, Any]) -> dict[str, Any]:
     checks), so its last output is exactly what the continuation must keep
     working from. Re-running a stage overwrites its seeded value.
     """
-    return {
+    seed = {
         key: value
         for key, value in outputs.items()
         if key in _SEEDABLE and isinstance(value, dict)
     }
+    # Older runs have candidate-bound review reports but no materialized ledger.
+    route = seed.get("review_route", {})
+    if "blocker_ledger" not in route and (ledger := update_blocker_ledger(route, seed)) is not None:
+        seed["review_route"] = {**route, "blocker_ledger": ledger}
+    return seed
 
 
 def proceed_flow(template: WorkflowGraph, entry: str) -> WorkflowGraph:
