@@ -9,7 +9,7 @@ export interface FeatureRunOptions {
   base_ref: string;
   base_sha: string;
   default_run_in: string;
-  options: { id: string; name: string; directory: string | null }[];
+  options: { id: string; name: string; directory: string | null; discovered?: "git" | "jj" }[];
 }
 export interface WorkspaceDirectory { path: string; parent: string | null; folders: string[]; is_checkout: boolean; limited: boolean }
 export type Runner = "pi" | "opencode" | "codex" | "claude";
