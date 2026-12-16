@@ -21,6 +21,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    delete,
     event,
     func,
     insert,
@@ -192,6 +193,7 @@ Index(
 
 STOPPING_STATUSES = frozenset({"stopping", "stopped"})
 ACTIVE_STATUSES = frozenset({"queued", "running", "needs_decision", "waiting_approval"})
+TERMINAL_STATUSES = frozenset({"succeeded", "failed", "rejected", "stopped"})
 
 
 class RunConflict(Exception):
@@ -258,6 +260,20 @@ def _lock_run(conn: Connection, run_id: str) -> Any:
         .where(runs.c.id == run_id)
         .with_for_update()
     ).one()
+
+
+def _delete_run_rows(conn: Connection, run_ids: list[str]) -> None:
+    if not run_ids:
+        return
+    approval_ids = select(approvals.c.id).where(approvals.c.run_id.in_(run_ids))
+    conn.execute(
+        delete(approval_claims).where(
+            approval_claims.c.approval_id.in_(approval_ids)
+        )
+    )
+    for table in (approvals, feedback, artifacts, events):
+        conn.execute(delete(table).where(table.c.run_id.in_(run_ids)))
+    conn.execute(delete(runs).where(runs.c.id.in_(run_ids)))
 
 
 def _public_table_columns(table: Table, private: str) -> Iterable[Any]:
@@ -533,6 +549,61 @@ class RunStore:
             cleanup(row.mode)
             _touch(conn, run_id)
             _event(conn, run_id, "run.changes_discarded", "run.changes_discarded")
+
+    def delete_run(self, run_id: str) -> None:
+        with self._write() as conn:
+            status = conn.execute(
+                select(runs.c.status).where(runs.c.id == run_id).with_for_update()
+            ).scalar_one_or_none()
+            if status is None:
+                raise KeyError(run_id)
+            if status not in TERMINAL_STATUSES:
+                raise RunConflict("Only a finished run can be deleted from history.")
+            _delete_run_rows(conn, [run_id])
+
+    def delete_run_history(
+        self, *, ids: Iterable[str] | None = None, all_runs: bool = False
+    ) -> dict[str, list]:
+        """Delete finished runs and their stored history rows.
+
+        Active runs are skipped when deleting all runs, and reported as skipped
+        when requested by id. Feature worktrees and external files are untouched.
+        """
+        with self._write() as conn:
+            if all_runs:
+                rows = conn.execute(
+                    select(runs.c.id, runs.c.status)
+                    .order_by(runs.c.created_at)
+                    .with_for_update()
+                ).all()
+                missing: list[str] = []
+            else:
+                wanted = list(dict.fromkeys(ids or []))
+                rows = (
+                    conn.execute(
+                        select(runs.c.id, runs.c.status)
+                        .where(runs.c.id.in_(wanted))
+                        .with_for_update()
+                    ).all()
+                    if wanted
+                    else []
+                )
+                found = {row.id for row in rows}
+                missing = [run_id for run_id in wanted if run_id not in found]
+            deleted: list[str] = []
+            skipped: list[dict[str, str]] = [
+                {"id": run_id, "reason": "Unknown run"} for run_id in missing
+            ]
+            for row in rows:
+                if row.status not in TERMINAL_STATUSES:
+                    skipped.append(
+                        {"id": row.id, "reason": "Run is still active."}
+                    )
+                else:
+                    deleted.append(row.id)
+            for start in range(0, len(deleted), 200):
+                _delete_run_rows(conn, deleted[start : start + 200])
+            return {"deleted": deleted, "skipped": skipped}
 
     def list_runs(self, limit: int = 50) -> list[dict]:
         columns = _public_table_columns(runs, "graph")

@@ -110,6 +110,11 @@ export interface RunLineage {
   source_run: string;
 }
 
+export interface RunDeleteResult {
+  deleted: string[];
+  skipped: { id: string; reason: string }[];
+}
+
 export interface RunHistoryEntry {
   id: string;
   graph_id: string;
@@ -202,6 +207,10 @@ export const api = {
   runs: (signal?: AbortSignal) => request<RunSummary[]>("/runs", { signal }),
   runHistory: (signal?: AbortSignal, limit = 200) =>
     request<RunHistoryEntry[]>(`/runs/history?limit=${limit}`, { signal }),
+  deleteRun: (id: string) =>
+    request<{ deleted: string[] }>(`/runs/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteRuns: (payload: { ids: string[] } | { all: true }) =>
+    post<RunDeleteResult>("/runs/delete", payload),
   config: (signal: AbortSignal) => request<{ modes: Mode[]; planners?: Planner[] }>("/config", { signal }),
   start: (graph_id: string, mode: Mode, planner: Planner) => post<{ id: string }>("/runs", { graph_id, mode, planner }),
   featureProjects: (signal: AbortSignal) => request<FeatureProject[]>("/feature-projects", { signal }),

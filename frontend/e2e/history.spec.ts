@@ -8,13 +8,7 @@ const earlier = new Date(Date.now() - 3_600_000).toISOString();
 async function mockHistory(page: Page) {
   const graphs = await (await page.request.get("/api/graphs")).json();
   const graph = graphs.find((item: { id: string }) => item.id === "sdlc-demo");
-
-  await page.route("**/api/feature-projects", (route) => route.fulfill({ json: [] }));
-  await page.route("**/api/feature-runners", (route) =>
-    route.fulfill({ json: { default: "pi", runners: [{ id: "pi", name: "Pi", available: true }] } }));
-  await page.route("**/api/feature-workspaces/config", (route) => route.fulfill({ json: { roots: [] } }));
-  await page.route("**/api/runs/history*", (route) => route.fulfill({
-    json: [
+  let history = [
       {
         id: succeeded, graph_id: "feature-bootstrap", graph_name: "Feature delivery", graph_version: 2,
         mode: "feature", status: "succeeded", step_count: 12, created_at: now, updated_at: now, error: null,
@@ -40,8 +34,13 @@ async function mockHistory(page: Page) {
         base_sha: null, acceptance_count: 0, openspec_change: null, lineage: null, handoff: null,
         approvals: [], artifact_count: 6,
       },
-    ],
-  }));
+  ];
+
+  await page.route("**/api/feature-projects", (route) => route.fulfill({ json: [] }));
+  await page.route("**/api/feature-runners", (route) =>
+    route.fulfill({ json: { default: "pi", runners: [{ id: "pi", name: "Pi", available: true }] } }));
+  await page.route("**/api/feature-workspaces/config", (route) => route.fulfill({ json: { roots: [] } }));
+  await page.route("**/api/runs/history*", (route) => route.fulfill({ json: history }));
   await page.route("**/api/runs", (route) => route.fulfill({
     json: [
       { id: succeeded, graph_id: "sdlc-demo", graph_version: graph.version, mode: "demo", status: "succeeded",
@@ -61,6 +60,7 @@ async function mockHistory(page: Page) {
     await page.route(`**/api/runs/${id}/artifacts`, (route) => route.fulfill({ json: [] }));
     await page.route(`**/api/runs/${id}/approvals`, (route) => route.fulfill({ json: [] }));
   }
+  return { remove(ids: string[]) { history = history.filter((entry) => !ids.includes(entry.id)); } };
 }
 
 test("opens an in-depth run history with filters, details, lineage, and navigation", async ({ page }) => {
@@ -124,4 +124,40 @@ test("opens an in-depth run history with filters, details, lineage, and navigati
   await expect(dialog).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
+});
+
+test("deletes selected runs and all finished runs from history", async ({ page }) => {
+  const mock = await mockHistory(page);
+  const calls: unknown[] = [];
+  await page.route("**/api/runs/delete", async (route) => {
+    const payload = route.request().postDataJSON();
+    calls.push(payload);
+    const deleted = payload.all ? [succeeded, failed] : payload.ids;
+    mock.remove(deleted);
+    await route.fulfill({ json: { deleted, skipped: [] } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /Run history/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Run history" });
+  const first = dialog.locator(`.history-item[data-run-id="${succeeded}"]`);
+  await dialog.getByLabel(`Select run ${succeeded.slice(0, 8)}`).check();
+  await expect(dialog.getByText("1 selected")).toBeVisible();
+  await dialog.getByRole("button", { name: "Delete selected" }).click();
+  const confirm = dialog.getByRole("alertdialog", { name: "Confirm deleting run history" });
+  await expect(confirm).toContainText("Delete 1 selected run?");
+  await confirm.getByRole("button", { name: "Cancel" }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect(first).toBeVisible();
+
+  await dialog.getByRole("button", { name: "Delete selected" }).click();
+  await dialog.getByRole("alertdialog").getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(first).toHaveCount(0);
+  await expect(dialog.getByText("Deleted 1 run.")).toBeVisible();
+  expect(calls[0]).toEqual({ ids: [succeeded] });
+  await expect(dialog.locator(`.history-item[data-run-id="${failed}"]`)).toBeVisible();
+
+  await dialog.getByRole("button", { name: "Delete all" }).click();
+  await dialog.getByRole("alertdialog").getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(dialog.locator(".history-item")).toHaveCount(0);
+  expect(calls[1]).toEqual({ all: true });
 });

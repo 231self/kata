@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Bug, ChevronRight, X } from "lucide-react";
 import { api, runnerLabels, type ModelChoice, type Runner, type RunnerOption, type Snapshot } from "./api";
 import { NodeModelConfig, usesRunner } from "./NodeModelConfig";
 
@@ -22,7 +23,17 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const [bugTitle, setBugTitle] = useState("");
   const [bugBehavior, setBugBehavior] = useState("");
   const [bugTest, setBugTest] = useState("tests/unit/test_kata_bugfix.py");
+  const [showBugfix, setShowBugfix] = useState(false);
   const retry = useRef<{ key: string; id: string } | null>(null);
+
+  useEffect(() => {
+    if (!showBugfix) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape" && !busy) setShowBugfix(false);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showBugfix, busy]);
   const failures = events.filter(({ kind }) => kind === "node.failed").reverse();
   const last = failures.find(({ data }) => ["runner_timeout", "runner_failed", "runner_auth"].includes(String(data.code))) ?? failures[0];
   const nodeId = last?.node_id;
@@ -78,6 +89,7 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
     try {
       const next = await api.startBugfix(run.id, { title, brief: behavior, acceptance: [behavior] },
         testPath, runner, timeout || null, retry.current.id);
+      setShowBugfix(false);
       onRetry(next.id);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not start Bugfix.");
@@ -104,16 +116,50 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
       <button className="button" type="button" onClick={() => onRetry(autoChild)}>View automatic Bugfix</button>
     </div>}
     {typeof autoSkipped === "string" && <p className="feature-note">Automatic Bugfix skipped: {autoSkipped}</p>}
-    {canStartBugfix && <details className="feature-note">
-      <summary>Start a focused Bugfix</summary>
-      <p>Use the saved candidate and fix one defect. The original run and its blockers stay open.</p>
-      <form onSubmit={(event) => { event.preventDefault(); void startBugfix(); }}>
-        <label>Bugfix title<input value={bugTitle} maxLength={120} required onChange={(event) => setBugTitle(event.target.value)} /></label>
-        <label>Expected behavior<textarea value={bugBehavior} maxLength={500} required onChange={(event) => setBugBehavior(event.target.value)} /></label>
-        <label>New regression test file<input value={bugTest} maxLength={240} required onChange={(event) => setBugTest(event.target.value)} /></label>
-        <button className="button" type="submit" disabled={busy || !available}>Start Bugfix with {runnerLabels[runner]}</button>
-      </form>
-    </details>}
+    {canStartBugfix && <>
+      <button type="button" className="bugfix-launcher" onClick={() => { setError(null); setShowBugfix(true); }}>
+        <span className="bugfix-launcher-icon"><Bug size={18} /></span>
+        <span className="bugfix-launcher-copy">
+          <strong>Start a focused Bugfix</strong>
+          <small>Use the saved candidate to fix one defect. The original run and its blockers stay open.</small>
+        </span>
+        <ChevronRight size={18} />
+      </button>
+      {showBugfix && <div className="bugfix-modal-backdrop" onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) setShowBugfix(false);
+      }}>
+        <div className="bugfix-modal" role="dialog" aria-modal="true" aria-labelledby="bugfix-dialog-title">
+          <div className="bugfix-modal-header">
+            <div className="bugfix-modal-title">
+              <span className="bugfix-launcher-icon"><Bug size={18} /></span>
+              <div>
+                <h2 id="bugfix-dialog-title">Start a focused Bugfix</h2>
+                <p>Fix one defect from the saved candidate. The original run and its blockers stay open.</p>
+              </div>
+            </div>
+            <button type="button" className="bugfix-modal-close" aria-label="Close Bugfix dialog" disabled={busy}
+              onClick={() => setShowBugfix(false)}><X size={17} /></button>
+          </div>
+          <form className="bugfix-form" onSubmit={(event) => { event.preventDefault(); void startBugfix(); }}>
+            <label>Bugfix title<input value={bugTitle} maxLength={120} required autoFocus
+              onChange={(event) => setBugTitle(event.target.value)} /></label>
+            <label>Expected behavior<textarea value={bugBehavior} maxLength={500} rows={4} required
+              onChange={(event) => setBugBehavior(event.target.value)} /></label>
+            <label>New regression test file<input value={bugTest} maxLength={240} required
+              onChange={(event) => setBugTest(event.target.value)} /></label>
+            <p className="bugfix-form-note">Kata creates a regression test at this path and runs the project checks against the fix.</p>
+            {error && <p className="bugfix-form-error" role="alert">{error}</p>}
+            {!available && <p className="bugfix-form-error" role="alert">{runnerLabels[runner]} is unavailable on this host.</p>}
+            <div className="bugfix-modal-actions">
+              <button className="button" type="button" disabled={busy} onClick={() => setShowBugfix(false)}>Cancel</button>
+              <button className="button primary" type="submit" disabled={busy || !available}>
+                <Bug size={15} />{busy ? "Starting…" : `Start Bugfix with ${runnerLabels[runner]}`}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>}
+    </>}
     {canRetry && <form onSubmit={(event) => {
       event.preventDefault();
       void submit(canProceed ? "proceed" : "retry");
@@ -154,6 +200,6 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
       </div>}
       <p className="feature-note">Proceed continues at {step ?? "the last step"} and reuses this run’s completed design, code and checks. Retry starts over from the requirements. Both re-verify the base commit and baseline checks.</p>
     </form>}
-    {error && <p className="feature-note" role="alert">{error}</p>}
+    {error && !showBugfix && <p className="feature-note" role="alert">{error}</p>}
   </section>;
 }
