@@ -26,6 +26,7 @@ from pydantic import (
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import runtime
+from .bugfix_assist import BugfixSuggestion, suggest_fields
 from .feature import (
     FEATURE_INPUT,
     FeatureCandidateError,
@@ -54,7 +55,7 @@ from .feature_flows import (
     resume_flow,
     validate_feature_flow,
 )
-from .feature_io import FeatureInfrastructureError
+from .feature_io import FeatureInfrastructureError, preflight_bugfix_image
 from .feature_review import PYTEST_FILE, REVIEW_POLICY, checklist
 from .graph import Identifier, WorkflowGraph
 from .harness import HarnessError
@@ -85,6 +86,7 @@ from .telemetry import configure_tracing, tracer
 
 _SPEC_DRAFT_SLOTS = BoundedSemaphore(2)
 _MODEL_CATALOG_SLOTS = BoundedSemaphore(3)
+_BUGFIX_SUGGEST_SLOTS = BoundedSemaphore(2)
 _RUNNER_STREAM_EPOCH = uuid4().hex
 
 
@@ -170,6 +172,10 @@ class BugfixRequest(Payload):
     run_in: ProjectId | None = None
     timeout_seconds: int | None = Field(default=None, ge=60, le=3600)
     node_models: dict[Identifier, ModelChoice] = Field(default_factory=dict, max_length=32)
+
+
+class BugfixSuggestRequest(Payload):
+    runner: RunnerName = DEFAULT_RUNNER
 
 
 class FeatureRetryRequest(Payload):
@@ -768,12 +774,63 @@ def _sealed_parent_candidate(source: dict) -> str:
     raise HTTPException(status_code=409, detail="The parent run has no sealed implementation candidate.")
 
 
-@app.post("/api/runs/{run_id}/bugfix", status_code=202)
-def start_bugfix(run_id: UUID, payload: BugfixRequest) -> dict[str, str]:
+def _bugfix_parent(run_id: UUID) -> tuple[dict, dict]:
     source = require_run(run_id)
     previous = source.get("inputs", {}).get(FEATURE_INPUT)
     if source["mode"] != "feature" or source["status"] != "failed" or not previous or "bugfix" in previous:
         raise HTTPException(status_code=409, detail="Start Bugfix from a failed feature with a saved candidate.")
+    return source, previous
+
+
+def _check_bugfix_image(previous: dict) -> dict[str, str | bool]:
+    try:
+        project = projects()[previous["project"]]
+    except (KeyError, FeatureConfigurationError):
+        raise HTTPException(
+            status_code=409, detail="The parent project or execution workspace is unavailable."
+        ) from None
+    try:
+        return preflight_bugfix_image(project.check_image)
+    except FeatureInfrastructureError as exc:
+        raise HTTPException(status_code=409, detail=exc.public_message) from None
+
+
+@app.post("/api/runs/{run_id}/bugfix/preflight")
+def bugfix_preflight(run_id: UUID) -> dict[str, str | bool]:
+    _source, previous = _bugfix_parent(run_id)
+    return _check_bugfix_image(previous)
+
+
+@app.post("/api/runs/{run_id}/bugfix/suggest", response_model=BugfixSuggestion)
+def bugfix_suggest(run_id: UUID, payload: BugfixSuggestRequest) -> BugfixSuggestion:
+    source, _previous = _bugfix_parent(run_id)
+    _sealed_parent_candidate(source)
+    _require_runner(payload.runner)
+    if not _BUGFIX_SUGGEST_SLOTS.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="Bugfix suggestions are busy. Try again shortly.")
+    try:
+        store = runtime.get_store()
+        with tracer.start_as_current_span(
+            "bugfix.suggest", attributes={"workflow.runner": payload.runner}
+        ):
+            return suggest_fields(
+                payload.runner,
+                source,
+                store.get_artifacts(source["id"]),
+                store.get_events(source["id"]),
+            )
+    except HarnessError:
+        raise HTTPException(
+            status_code=502,
+            detail="The runner could not suggest Bugfix fields. Try again or fill them manually.",
+        ) from None
+    finally:
+        _BUGFIX_SUGGEST_SLOTS.release()
+
+
+@app.post("/api/runs/{run_id}/bugfix", status_code=202)
+def start_bugfix(run_id: UUID, payload: BugfixRequest) -> dict[str, str]:
+    source, previous = _bugfix_parent(run_id)
     bugfix_id = str(uuid5(NAMESPACE_URL, f"sdlc/{run_id}/bugfix/{payload.request_id}"))
     if runtime.get_store().get_run(bugfix_id) is not None:
         return {"id": bugfix_id}
@@ -791,6 +848,7 @@ def start_bugfix(run_id: UUID, payload: BugfixRequest) -> dict[str, str]:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except (KeyError, HarnessError):
         raise HTTPException(status_code=409, detail="The parent project or execution workspace is unavailable.") from None
+    _check_bugfix_image(previous)
     if payload.timeout_seconds is not None:
         request["runner_timeout_seconds"] = payload.timeout_seconds
     if payload.node_models:

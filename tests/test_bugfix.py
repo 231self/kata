@@ -94,9 +94,12 @@ def test_api_launches_bugfix_and_rechecks_parent_after_acceptance(monkeypatch, t
     def fake_intake(_project, spec, runner, *, run_in):
         return {**source_input, "spec": spec.model_dump(), "runner": runner, "run_in": run_in}
 
-    monkeypatch.setattr(feature, "projects", lambda: {"example": SimpleNamespace(allowed_paths=["tests"])})
+    registry = {"example": SimpleNamespace(allowed_paths=["tests"], check_image="fixture:check")}
+    monkeypatch.setattr(feature, "projects", lambda: registry)
+    monkeypatch.setattr(api, "projects", lambda: registry)
     monkeypatch.setattr(feature, "intake", fake_intake)
     monkeypatch.setattr(api, "intake", fake_intake)
+    monkeypatch.setattr(api, "preflight_bugfix_image", lambda image: {"ready": True, "image": "sha256:" + "a" * 64, "image_name": image})
     with closing(TestClient(api.app, base_url="http://127.0.0.1")) as client:
         launch = client.post(f"/api/runs/{parent}/bugfix", json={"request_id": str(uuid4()), "spec": _SPEC, "test_path": _PATH})
         assert launch.status_code == 202, launch.text
@@ -123,3 +126,78 @@ def test_api_launches_bugfix_and_rechecks_parent_after_acceptance(monkeypatch, t
         assert inputs["_sdlc_feature"]["run_in"] == "managed"
         assert inputs["_sdlc_feature"]["proceed"] == {"source_run": parent, "candidate_source_run": child, "candidate": _FIX}
         assert set(inputs[runtime.SEED_INPUT]) == {"repair"}
+
+
+def test_bugfix_preflight_and_suggest_endpoints(monkeypatch):
+    parent = str(uuid4())
+    source_input = {
+        "project": "example", "run_in": "managed", "base_sha": _BASE,
+        "project_fingerprint": "policy", "spec": _SPEC, "runner": "pi",
+    }
+    parent_run = {
+        "id": parent, "mode": "feature", "status": "failed",
+        "error": "Node repair exhausted its visit budget of 3.",
+        "inputs": {"_sdlc_feature": source_input},
+        "result": {"outputs": {"repair": {"commit_sha": _PARENT}}},
+    }
+    registry = {"example": SimpleNamespace(allowed_paths=["tests"], check_image="fixture:check")}
+    artifacts = [{"kind": "feature-commit", "data": {"commit_sha": _PARENT, "changed_paths": ["app.py"]}}]
+    store = SimpleNamespace(
+        get_run=lambda run_id: parent_run if run_id == parent else None,
+        get_artifacts=lambda _run_id: artifacts,
+        get_events=lambda _run_id: [],
+    )
+    monkeypatch.setattr(runtime, "get_store", lambda: store)
+    monkeypatch.setattr(api, "available", lambda _: True)
+    monkeypatch.setattr(api, "projects", lambda: registry)
+    monkeypatch.setattr(feature, "projects", lambda: registry)
+    checked = []
+
+    def ready(image):
+        checked.append(image)
+        return {"ready": True, "image": "sha256:" + "a" * 64, "image_name": image}
+
+    monkeypatch.setattr(api, "preflight_bugfix_image", ready)
+    with closing(TestClient(api.app, base_url="http://127.0.0.1")) as client:
+        response = client.post(f"/api/runs/{parent}/bugfix/preflight")
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "ready": True, "image": "sha256:" + "a" * 64, "image_name": "fixture:check"
+        }
+        assert checked == ["fixture:check"]
+
+        def missing_pytest(_image):
+            raise api.FeatureInfrastructureError(
+                "The project check image must include pytest before starting a Bugfix"
+            )
+
+        monkeypatch.setattr(api, "preflight_bugfix_image", missing_pytest)
+        failed = client.post(f"/api/runs/{parent}/bugfix/preflight")
+        assert failed.status_code == 409
+        assert "must include pytest" in failed.json()["detail"]
+
+        started = []
+        monkeypatch.setattr(runtime, "start_run", lambda *args, **kwargs: started.append(args) or "child")
+        workflow_path = Path(__file__).resolve().parents[1] / "workflows" / "bugfix.yaml"
+        monkeypatch.setattr(api, "graph", lambda _id: load_graph(workflow_path))
+        monkeypatch.setattr(feature, "intake", lambda _project, spec, runner, *, run_in: {
+            **source_input, "spec": spec.model_dump(), "runner": runner, "run_in": run_in,
+        })
+        launch = client.post(
+            f"/api/runs/{parent}/bugfix",
+            json={"request_id": str(uuid4()), "spec": _SPEC, "test_path": _PATH},
+        )
+        assert launch.status_code == 409
+        assert "must include pytest" in launch.json()["detail"]
+        assert started == []
+
+        suggestion = api.BugfixSuggestion(
+            title="Gate beta on verified evidence",
+            expected_behavior="Caller-supplied booleans must not enable beta without verified records.",
+            test_path="tests/test_transport_gate.py",
+            rationale="Uses the AC-05 blocker.",
+        )
+        monkeypatch.setattr(api, "suggest_fields", lambda runner, run, arts, events: suggestion)
+        suggested = client.post(f"/api/runs/{parent}/bugfix/suggest", json={"runner": "pi"})
+        assert suggested.status_code == 200, suggested.text
+        assert suggested.json() == suggestion.model_dump()
