@@ -212,6 +212,13 @@ select {
 .blocker-ledger p, .blocker-ledger li { margin-block: 6px; overflow-wrap: anywhere; }
 .blocker-ledger ul { padding-inline-start: 19px; }
 .blocker-ledger small { display: block; margin-top: 2px; }
+.live-output { padding: 10px 13px; }
+.live-output-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
+.live-output-controls select { max-width: min(260px, 100%); }
+.live-output-events { list-style: none; padding: 0; margin: 0; max-height: 320px; overflow: auto; }
+.live-output-events li { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
+.live-output-events time { font-variant-numeric: tabular-nums; }
+.live-output-events span, .live-output-events small { grid-column: 2; overflow-wrap: anywhere; }
 .node-filter { display: flex; align-items: center; justify-content: space-between; padding: 8px 13px;
   background: #edf6ee; border-bottom: 1px solid #d6e5d9; }
 .node-filter strong, .node-filter small { display: block; font-size: 11px; }

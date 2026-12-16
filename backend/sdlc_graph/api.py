@@ -4,16 +4,17 @@ import asyncio
 import hashlib
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Annotated, Literal
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -76,11 +77,13 @@ from .runner_models import (
     ModelOption,
     model_catalog,
 )
+from .runner_stream import read_events as read_runner_events
 from .runners import DEFAULT_RUNNER, RunnerName, available, catalog, runner_for
 from .telemetry import configure_tracing, tracer
 
 _SPEC_DRAFT_SLOTS = BoundedSemaphore(2)
 _MODEL_CATALOG_SLOTS = BoundedSemaphore(3)
+_RUNNER_STREAM_EPOCH = uuid4().hex
 
 
 class Payload(BaseModel):
@@ -1091,6 +1094,38 @@ def events(run_id: UUID, after: Annotated[int, Query(ge=0)] = 0):
         for event in runtime.get_store().get_events(str(run_id))
         if event["id"] > after
     ]
+
+
+@app.get("/api/runs/{run_id}/runner-output")
+def runner_output(run_id: UUID, request: Request) -> StreamingResponse:
+    run = require_run(run_id)
+    terminal = run["status"] in {"succeeded", "failed", "rejected", "stopped"}
+    epoch, _, sequence = request.headers.get("last-event-id", "").partition(":")
+    after = (
+        int(sequence) if epoch == _RUNNER_STREAM_EPOCH and len(sequence) <= 20
+        and sequence.isascii() and sequence.isdecimal() else 0
+    )
+
+    async def stream():
+        cursor = after
+        next_ping = time.monotonic() + 10
+        yield ": connected\n\n"
+        while not await request.is_disconnected():
+            batch, finished = read_runner_events(str(run_id), cursor)
+            for event in batch:
+                cursor = event["id"]
+                yield f"id: {_RUNNER_STREAM_EPOCH}:{cursor}\ndata: {json.dumps(event)}\n\n"
+            if terminal or finished:
+                yield "event: end\ndata: {}\n\n"
+                return
+            if time.monotonic() >= next_ping:
+                yield ": heartbeat\n\n"
+                next_ping = time.monotonic() + 10
+            await asyncio.sleep(0.25)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
+    })
 
 
 @app.get("/api/runs/{run_id}/artifacts")

@@ -11,7 +11,7 @@ import signal
 import subprocess
 import tempfile
 import uuid
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from math import isfinite
 from pathlib import Path
 from typing import Literal
@@ -31,6 +31,7 @@ from .harness import (
 )
 from .run_stop import wait
 from .runner_models import ModelChoice
+from .runner_stream import RunnerStream, consume_stdout, stream_enabled
 
 RunnerName = Literal["pi", "opencode", "codex", "claude"]
 NativeRunner = Literal["pi", "opencode", "claude"]
@@ -246,6 +247,7 @@ class NativeHarness:
         # Providers and structured output fail transiently. Retry once in a fresh
         # session; a time-budget exhaustion is never retried.
         for attempt in (1, 2):
+            live = RunnerStream(self.name, collect_reply=access != "write") if stream_enabled() else None
             session_key = hashlib.sha256(
                 f"{operation_key}/attempt-{attempt}".encode()
             ).hexdigest()
@@ -258,13 +260,13 @@ class NativeHarness:
                 with tempfile.TemporaryDirectory(prefix="sdlc-runner-") as temp:
                     config = Path(temp)
                     if self.name == "pi":
-                        command = self._pi(access, runner_session, session_root / "pi")
+                        command = self._pi(access, runner_session, session_root / "pi", streaming=live is not None)
                     else:
                         if access != "none":
                             self._check_worktree_links(cwd)
                         command = (
-                            self._claude(access, schema) if self.name == "claude"
-                            else self._opencode(access, config, env, runner_session)
+                            self._claude(access, schema, streaming=live is not None) if self.name == "claude"
+                            else self._opencode(access, config, env, runner_session, streaming=live is not None)
                         )
                     if choice and choice.effort:
                         if self.name == "pi":
@@ -280,9 +282,13 @@ class NativeHarness:
                     stderr_path = config / "stderr.log"
                     error = f"{_LABELS[self.name]} did not complete the request"
                     try:
+                        stdout = (
+                            nullcontext(subprocess.PIPE) if live is not None else
+                            output.open("wb") if access != "write" or self.name == "claude" else
+                            nullcontext(subprocess.DEVNULL)
+                        )
                         with (
-                            (output.open("wb") if access != "write" or self.name == "claude"
-                             else open(os.devnull, "wb")) as stream,
+                            stdout as stream,
                             stderr_path.open("wb") as stderr_stream,
                             subprocess.Popen(
                                 command,
@@ -295,7 +301,7 @@ class NativeHarness:
                             ) as job,
                         ):
                             try:
-                                exit_code = wait(job, self.timeout)
+                                exit_code = consume_stdout(job, live, self.timeout) if live is not None else wait(job, self.timeout)
                             except BaseException:
                                 with suppress(ProcessLookupError):
                                     os.killpg(job.pid, signal.SIGKILL)
@@ -304,15 +310,24 @@ class NativeHarness:
                         if exit_code:
                             if self.name == "claude":
                                 # Claude reports CLI errors in the final stdout JSON, not stderr.
-                                with output.open("rb") as stream:
-                                    self._claude_result(stream.read(65_537).decode("utf-8", errors="replace"))
+                                if live is not None:
+                                    self._claude_result(live.reply)
+                                else:
+                                    with output.open("rb") as stream:
+                                        self._claude_result(stream.read(65_537).decode("utf-8", errors="replace"))
                             raise RunnerProcessError(
                                 f"{_LABELS[self.name]} exited with status {exit_code}",
                                 _stderr_diagnostic(stderr_path),
                             )
                         if access == "write":
+                            if live is not None and self.name == "claude" and live.reply:
+                                self._claude_result(live.reply)
                             return ""
-                        reply = self._reply(output, error)
+                        if live is not None and live.reply_oversized:
+                            raise RunnerProcessError(
+                                f"{_LABELS[self.name]} exceeded the 64 KiB structured-response limit"
+                            )
+                        reply = live.reply if live is not None else self._reply(output, error)
                         return self._claude_result(reply) if schema is not None else reply
                     except subprocess.TimeoutExpired:
                         raise RunnerTimeout(
@@ -328,12 +343,12 @@ class NativeHarness:
         raise HarnessError(f"{_LABELS[self.name]} did not complete the request")
 
     @staticmethod
-    def _pi(access: Access, session_file: Path, session_dir: Path) -> list[str]:
+    def _pi(access: Access, session_file: Path, session_dir: Path, *, streaming: bool = False) -> list[str]:
         command = [
             executable("pi"),
             "--print",
             "--mode",
-            "text",
+            "json" if streaming else "text",
             "--session-dir",
             str(session_dir),
             "--session",
@@ -360,7 +375,7 @@ class NativeHarness:
         ]
 
     @staticmethod
-    def _claude(access: Access, schema: str | None) -> list[str]:
+    def _claude(access: Access, schema: str | None, *, streaming: bool = False) -> list[str]:
         tools = {
             "none": (),
             "read": ("Read", "Glob", "Grep"),
@@ -373,8 +388,10 @@ class NativeHarness:
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
             "--no-session-persistence", "--disable-slash-commands", "--permission-mode", "dontAsk",
             "--permission-prompts", "none", "--tools", ",".join(tools),
-            "--output-format", "json",
+            "--output-format", "stream-json" if streaming else "json",
         ]
+        if streaming:
+            command.append("--verbose")
         if tools:
             # Read rules also cover Glob and Grep; Edit rules cover writes.
             file_actions = ("Read", "Edit") if access == "write" else ("Read",)
@@ -436,7 +453,7 @@ class NativeHarness:
 
     @staticmethod
     def _opencode(
-        access: Access, config: Path, env: dict[str, str], session_id: str
+        access: Access, config: Path, env: dict[str, str], session_id: str, *, streaming: bool = False,
     ) -> list[str]:
         allowed = {
             "none": (),
@@ -496,6 +513,7 @@ class NativeHarness:
             session_id,
             "--agent",
             "sdlc-runner",
+            *(("--format", "json") if streaming else ()),
         ]
 
     def _reply(self, output: Path, error: str) -> str:
