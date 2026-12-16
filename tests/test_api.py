@@ -415,3 +415,56 @@ def test_run_history_reports_feature_context_and_lineage(monkeypatch):
     assert entry["approvals"][0]["actor"] == "Ada"
     assert entry["approvals"][0]["handoff"] == "apply"
     assert "inputs" not in entry
+
+
+def test_delete_run_history_endpoints(monkeypatch):
+    from sdlc_graph import api as api_module
+    from sdlc_graph import runtime
+
+    missing = "00000000-0000-4000-8000-000000000001"
+    active = "00000000-0000-4000-8000-000000000002"
+    finished = "00000000-0000-4000-8000-000000000003"
+    selected = "00000000-0000-4000-8000-000000000004"
+    calls = []
+
+    class Store:
+        def delete_run(self, run_id):
+            calls.append(("single", run_id))
+            if run_id == missing:
+                raise KeyError(run_id)
+            if run_id == active:
+                raise runtime.RunConflict(
+                    "Only a finished run can be deleted from history."
+                )
+
+        def delete_run_history(self, *, ids, all_runs):
+            calls.append(("bulk", ids, all_runs))
+            if all_runs:
+                return {"deleted": [finished], "skipped": [{"id": active, "reason": "Run is still active."}]}
+            return {"deleted": ids, "skipped": []}
+
+    monkeypatch.setattr(runtime, "get_store", lambda: Store())
+    client = TestClient(api_module.app, base_url="http://127.0.0.1")
+    try:
+        assert client.delete(f"/api/runs/{missing}").status_code == 404
+        assert client.delete(f"/api/runs/{active}").status_code == 409
+        assert client.delete(f"/api/runs/{finished}").json() == {"deleted": [finished]}
+        assert client.post("/api/runs/delete", json={"all": True}).json() == {
+            "deleted": [finished],
+            "skipped": [{"id": active, "reason": "Run is still active."}],
+        }
+        assert client.post("/api/runs/delete", json={"ids": [selected]}).json() == {
+            "deleted": [selected],
+            "skipped": [],
+        }
+        assert client.post("/api/runs/delete", json={}).status_code == 422
+        assert client.post("/api/runs/delete", json={"all": True, "ids": [finished]}).status_code == 422
+    finally:
+        client.close()
+    assert calls == [
+        ("single", missing),
+        ("single", active),
+        ("single", finished),
+        ("bulk", None, True),
+        ("bulk", [selected], False),
+    ]

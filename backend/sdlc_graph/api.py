@@ -116,6 +116,19 @@ class RunRequest(Payload):
         return inputs
 
 
+class RunDeleteRequest(Payload):
+    ids: list[UUID] | None = Field(default=None, min_length=1, max_length=500)
+    all: bool = False
+
+    @model_validator(mode="after")
+    def one_scope(self):
+        if self.all and self.ids:
+            raise ValueError("Supply ids or all, not both")
+        if not self.all and not self.ids:
+            raise ValueError("Supply run ids or set all to true")
+        return self
+
+
 class ApprovalRequest(Payload):
     approved: bool = Field(strict=True)
     actor: str = Field(min_length=1, max_length=100)
@@ -389,6 +402,15 @@ def run_history(limit: Annotated[int, Query(ge=1, le=200)] = 100):
         _history_entry(row, names)
         for row in runtime.get_store().list_run_history(limit=limit)
     ]
+
+
+@app.post("/api/runs/delete")
+def delete_runs(payload: RunDeleteRequest) -> dict[str, list]:
+    """Delete selected finished runs or all finished runs in history."""
+    return runtime.get_store().delete_run_history(
+        ids=[str(run_id) for run_id in payload.ids] if payload.ids else None,
+        all_runs=payload.all,
+    )
 
 
 @app.post("/api/runs", status_code=202)
@@ -1173,6 +1195,17 @@ def discard_run_changes(run_id: UUID) -> dict[str, str]:
             detail="Could not remove the run's local changes. Try again.",
         ) from None
     return {"status": "discarded"}
+
+
+@app.delete("/api/runs/{run_id}")
+def delete_run(run_id: UUID) -> dict[str, list[str]]:
+    try:
+        runtime.get_store().delete_run(str(run_id))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Unknown run") from None
+    except runtime.RunConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {"deleted": [str(run_id)]}
 
 
 @app.get("/api/runs/{run_id}")

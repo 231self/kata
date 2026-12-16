@@ -385,7 +385,19 @@ export function App() {
       </main>
       {historyOpen && <RunHistory entries={history} loading={historyLoading} currentRunId={runId}
         onSelect={selectRun} onClose={() => setHistoryOpen(false)}
-        onRefresh={() => setRefresh((value) => value + 1)} />}
+        onRefresh={() => setRefresh((value) => value + 1)}
+        onDeleted={(deleted) => {
+          const removed = new Set(deleted);
+          setHistory((items) => items.filter(({ id }) => !removed.has(id)));
+          setRuns((items) => items.filter(({ id }) => !removed.has(id)));
+          if (runId && removed.has(runId)) {
+            setRunId(null);
+            setSnapshot(undefined);
+            setSelected(null);
+            setInspectionTarget(null);
+            setRecoveryDraft(undefined);
+          }
+        }} />}
     </>
   );
 }

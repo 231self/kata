@@ -374,3 +374,54 @@ test("authors an OpenSpec change, saves a flow, registers a workspace, and choos
     },
   });
 });
+
+test("opens a styled Bugfix dialog from a failed feature run", async ({ page }) => {
+  const graph = await (await page.request.get("/api/graphs/feature-bootstrap")).json();
+  const id = "55d1a2f0-4e8d-4e5f-9f04-4d1d7ffcf111";
+  const now = new Date().toISOString();
+  const error = "Node checks exhausted its visit budget of 3.";
+  await page.route("**/api/feature-projects", (route) => route.fulfill({ json: [] }));
+  await page.route("**/api/feature-workspaces/config", (route) => route.fulfill({ json: { roots: [] } }));
+  await page.route("**/api/feature-runners", (route) => route.fulfill({ json: { default: "pi", runners: [{ id: "pi", name: "Pi", available: true }] } }));
+  await page.route(`**/api/runs/${id}`, (route) => route.fulfill({ json: {
+    id, graph, graph_id: graph.id, graph_version: graph.version, mode: "feature", status: "failed", step_count: 5,
+    error, created_at: now, updated_at: now,
+    inputs: { _sdlc_feature: { runner: "pi", spec: { title: "Export invoices", brief: "Export selected rows", acceptance: ["Keep CSV stable"] } } },
+  } }));
+  await page.route(`**/api/runs/${id}/events`, (route) => route.fulfill({ json: [
+    { id: 1, node_id: "checks", step_id: "checks-3", kind: "node.failed", data: { error }, created_at: now },
+  ] }));
+  await page.route(`**/api/runs/${id}/approvals`, (route) => route.fulfill({ json: [] }));
+  await page.route(`**/api/runs/${id}/artifacts`, (route) => route.fulfill({ json: [{
+    id: "candidate-artifact", node_id: "package", step_id: "package-1", kind: "feature-commit",
+    name: "Candidate commit", data: { commit: "a".repeat(40) }, parent_ids: [], uri: null, created_at: now,
+  }] }));
+  const submitted = page.waitForRequest((request) => new URL(request.url()).pathname === `/api/runs/${id}/bugfix`);
+  await page.route(`**/api/runs/${id}/bugfix`, (route) => route.fulfill({
+    status: 409, json: { detail: "The saved candidate is no longer available." },
+  }));
+  await page.goto(`/?run=${id}`);
+  const panel = page.getByRole("region", { name: "Recover failed feature" });
+  const launcher = panel.getByRole("button", { name: /Start a focused Bugfix/ });
+  await expect(launcher).toBeVisible();
+  await expect(launcher).toContainText("Use the saved candidate to fix one defect.");
+  await launcher.click();
+  const dialog = page.getByRole("dialog", { name: "Start a focused Bugfix" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByLabel("Bugfix title")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await launcher.click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Close Bugfix dialog" }).click();
+  await expect(dialog).toHaveCount(0);
+  await launcher.click();
+  await dialog.getByLabel("Bugfix title").fill("Keep CSV headers");
+  await dialog.getByLabel("Expected behavior").fill("CSV export keeps the header row.");
+  await dialog.getByRole("button", { name: "Start Bugfix with Pi" }).click();
+  await expect(dialog.getByRole("alert")).toHaveText("The saved candidate is no longer available.");
+  expect((await submitted).postDataJSON()).toMatchObject({
+    spec: { title: "Keep CSV headers", brief: "CSV export keeps the header row.", acceptance: ["CSV export keeps the header row."] },
+    test_path: "tests/unit/test_kata_bugfix.py", runner: "pi",
+  });
+});

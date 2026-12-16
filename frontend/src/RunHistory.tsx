@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, History as HistoryIcon, RefreshCw, Search, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, History as HistoryIcon, RefreshCw, Search, Trash2, X } from "lucide-react";
 
 import {
-  handoffLabels, runnerLabels, runLabels,
+  api, handoffLabels, runnerLabels, runLabels,
   type RunHistoryEntry, type RunStatus,
 } from "./api";
+
+const deletableStatuses = new Set<RunStatus>(["succeeded", "failed", "rejected", "stopped"]);
 
 const statusFilters: Array<{ id: string; label: string; statuses: RunStatus[] }> = [
   { id: "all", label: "All statuses", statuses: [] },
@@ -76,27 +78,84 @@ function truncate(value: string, length: number) {
   return value.length > length ? `${value.slice(0, length - 1)}…` : value;
 }
 
-export function RunHistory({ entries, loading, currentRunId, onSelect, onClose, onRefresh }: {
+export function RunHistory({ entries, loading, currentRunId, onSelect, onClose, onRefresh, onDeleted }: {
   entries: RunHistoryEntry[];
   loading: boolean;
   currentRunId: string | null;
   onSelect: (id: string) => void;
   onClose: () => void;
   onRefresh: () => void;
+  onDeleted: (ids: string[]) => void;
 }) {
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("all");
   const [project, setProject] = useState("all");
   const [workflow, setWorkflow] = useState("all");
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirmDelete, setConfirmDelete] = useState<{ ids: string[]; all: boolean } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const finishedCount = useMemo(() => entries.filter(({ status: value }) => deletableStatuses.has(value)).length, [entries]);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        if (confirmDelete && !deleting) setConfirmDelete(null);
+        else onClose();
+      }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, confirmDelete, deleting]);
+
+  useEffect(() => {
+    const valid = new Set(entries.filter(({ status: value }) => deletableStatuses.has(value)).map(({ id }) => id));
+    setSelected((current) => {
+      const next = new Set([...current].filter((id) => valid.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [entries]);
+
+  function toggleSelected(id: string) {
+    setNotice(null);
+    setDeleteError(null);
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function performDelete() {
+    if (!confirmDelete || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    setNotice(null);
+    try {
+      const result = confirmDelete.all
+        ? await api.deleteRuns({ all: true })
+        : await api.deleteRuns({ ids: confirmDelete.ids });
+      const removed = new Set(result.deleted);
+      setSelected((current) => new Set([...current].filter((id) => !removed.has(id))));
+      setExpanded((current) => new Set([...current].filter((id) => !removed.has(id))));
+      setConfirmDelete(null);
+      if (removed.size) onDeleted(result.deleted);
+      if (result.skipped.length) {
+        setNotice(`Deleted ${removed.size} run${removed.size === 1 ? "" : "s"}. Kept ${result.skipped.length} active or unavailable run${result.skipped.length === 1 ? "" : "s"}.`);
+      } else if (removed.size) {
+        setNotice(`Deleted ${removed.size} run${removed.size === 1 ? "" : "s"}.`);
+      } else {
+        setNotice("There are no finished runs to delete.");
+      }
+    } catch (failure) {
+      setDeleteError(failure instanceof Error ? failure.message : "Could not delete run history.");
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   const projects = useMemo(() => {
     const known = new Map<string, string>();
@@ -182,6 +241,40 @@ export function RunHistory({ entries, loading, currentRunId, onSelect, onClose, 
             </select>
           </div>
         </div>
+        <div className="history-toolbar">
+          <span className="history-selection">
+            {selected.size ? `${selected.size} selected` : `${finishedCount} finished run${finishedCount === 1 ? "" : "s"}`}
+          </span>
+          <div className="history-toolbar-actions">
+            {selected.size > 0 && <button type="button" className="history-link-button" onClick={() => { setSelected(new Set()); setNotice(null); }}>
+              Clear
+            </button>}
+            <button type="button" className="history-action-button" disabled={!selected.size || deleting}
+              onClick={() => { setConfirmDelete({ ids: [...selected], all: false }); setNotice(null); setDeleteError(null); }}>
+              <Trash2 size={13} />Delete selected
+            </button>
+            <button type="button" className="history-action-button history-action-danger" disabled={!finishedCount || deleting}
+              onClick={() => { setConfirmDelete({ ids: [], all: true }); setNotice(null); setDeleteError(null); }}>
+              <Trash2 size={13} />Delete all
+            </button>
+          </div>
+        </div>
+        {confirmDelete && <div className="history-confirm" role="alertdialog" aria-label="Confirm deleting run history">
+          <AlertTriangle size={17} />
+          <div>
+            <strong>{confirmDelete.all ? "Delete all finished runs?" : `Delete ${confirmDelete.ids.length} selected run${confirmDelete.ids.length === 1 ? "" : "s"}?`}</strong>
+            <p>This removes stored events, artifacts, approvals, and lineage records. Worktrees, local patches, and pull requests are not touched.</p>
+          </div>
+          <div className="history-confirm-actions">
+            <button type="button" className="button" disabled={deleting} onClick={() => setConfirmDelete(null)}>Cancel</button>
+            <button type="button" className="button history-danger" disabled={deleting} onClick={() => void performDelete()}>
+              {deleting ? "Deleting…" : "Delete"}
+            </button>
+          </div>
+        </div>}
+        {(deleteError || notice) && <p className={deleteError ? "history-delete-error" : "history-delete-notice"} role={deleteError ? "alert" : "status"}>
+          {deleteError ?? notice}
+        </p>}
         <div className="history-body">
           {loading && !entries.length ? <p className="history-empty">Loading runs…</p> :
             !visible.length ? <p className="history-empty">{entries.length ? "No runs match these filters." : "No runs recorded yet."}</p> :
@@ -195,10 +288,15 @@ export function RunHistory({ entries, loading, currentRunId, onSelect, onClose, 
                     const approved = entry.approvals.filter(({ status: value }) => value === "approved").length;
                     const rejected = entry.approvals.filter(({ status: value }) => ["rejected", "expired"].includes(value)).length;
                     const duration = formatDuration(entry.created_at, entry.updated_at);
+                    const deletable = deletableStatuses.has(entry.status);
                     return (
                       <li key={entry.id} className={`history-item${entry.id === currentRunId ? " is-current" : ""}`}
                         data-run-id={entry.id}>
                         <div className="history-row">
+                          <label className="history-select" title={deletable ? `Select run ${entry.id.slice(0, 8)}` : "Active runs cannot be deleted"}>
+                            <input type="checkbox" checked={selected.has(entry.id)} disabled={!deletable}
+                              aria-label={`Select run ${entry.id.slice(0, 8)}`} onChange={() => toggleSelected(entry.id)} />
+                          </label>
                           <button type="button" className="history-open" onClick={() => onSelect(entry.id)}
                             aria-label={`Open run ${entry.id.slice(0, 8)}`}>
                             <span className="history-topline">
