@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { Bug, ChevronRight, X } from "lucide-react";
+import { AlertTriangle, Bug, Check, ChevronRight, RefreshCw, Sparkles, X } from "lucide-react";
 import { api, runnerLabels, type ModelChoice, type Runner, type RunnerOption, type Snapshot } from "./api";
 import { NodeModelConfig, usesRunner } from "./NodeModelConfig";
+
+type BugfixPreflightState =
+  | { status: "checking"; message: string }
+  | { status: "ready"; message: string; image: string }
+  | { status: "error"; message: string };
 
 export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect }: {
   snapshot: Snapshot;
@@ -24,6 +29,10 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const [bugBehavior, setBugBehavior] = useState("");
   const [bugTest, setBugTest] = useState("tests/unit/test_kata_bugfix.py");
   const [showBugfix, setShowBugfix] = useState(false);
+  const [preflight, setPreflight] = useState<BugfixPreflightState>({ status: "checking", message: "Checking Bugfix prerequisites…" });
+  const [preflightAttempt, setPreflightAttempt] = useState(0);
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestionNote, setSuggestionNote] = useState<string | null>(null);
   const retry = useRef<{ key: string; id: string } | null>(null);
 
   useEffect(() => {
@@ -34,6 +43,29 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [showBugfix, busy]);
+
+  useEffect(() => {
+    if (!showBugfix) return;
+    const controller = new AbortController();
+    setPreflight({ status: "checking", message: "Checking the check image and pytest availability…" });
+    api.bugfixPreflight(run.id, controller.signal)
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        setPreflight({
+          status: "ready",
+          message: `Check image ready (${result.image_name}) with pytest available.`,
+          image: result.image,
+        });
+      })
+      .catch((failure: Error) => {
+        if (controller.signal.aborted) return;
+        setPreflight({
+          status: "error",
+          message: failure.message || "Could not check Bugfix prerequisites.",
+        });
+      });
+    return () => controller.abort();
+  }, [showBugfix, run.id, preflightAttempt]);
   const failures = events.filter(({ kind }) => kind === "node.failed").reverse();
   const last = failures.find(({ data }) => ["runner_timeout", "runner_failed", "runner_auth"].includes(String(data.code))) ?? failures[0];
   const nodeId = last?.node_id;
@@ -81,7 +113,7 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
 
   async function startBugfix() {
     const title = bugTitle.trim(), behavior = bugBehavior.trim(), testPath = bugTest.trim();
-    if (!title || !behavior || !testPath || !available || busy) return;
+    if (!title || !behavior || !testPath || !available || busy || preflight.status !== "ready") return;
     setBusy(true);
     setError(null);
     const key = JSON.stringify(["bugfix", title, behavior, testPath, runner, timeout]);
@@ -95,6 +127,24 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
       setError(failure instanceof Error ? failure.message : "Could not start Bugfix.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function suggestBugfixFields() {
+    if (!available || suggesting || busy) return;
+    setSuggesting(true);
+    setError(null);
+    setSuggestionNote(null);
+    try {
+      const suggestion = await api.suggestBugfix(run.id, runner);
+      setBugTitle(suggestion.title);
+      setBugBehavior(suggestion.expected_behavior);
+      setBugTest(suggestion.test_path);
+      setSuggestionNote(suggestion.rationale);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not suggest Bugfix fields.");
+    } finally {
+      setSuggesting(false);
     }
   }
 
@@ -117,7 +167,12 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
     </div>}
     {typeof autoSkipped === "string" && <p className="feature-note">Automatic Bugfix skipped: {autoSkipped}</p>}
     {canStartBugfix && <>
-      <button type="button" className="bugfix-launcher" onClick={() => { setError(null); setShowBugfix(true); }}>
+      <button type="button" className="bugfix-launcher" onClick={() => {
+        setError(null);
+        setSuggestionNote(null);
+        setPreflight({ status: "checking", message: "Checking Bugfix prerequisites…" });
+        setShowBugfix(true);
+      }}>
         <span className="bugfix-launcher-icon"><Bug size={18} /></span>
         <span className="bugfix-launcher-copy">
           <strong>Start a focused Bugfix</strong>
@@ -141,6 +196,26 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
               onClick={() => setShowBugfix(false)}><X size={17} /></button>
           </div>
           <form className="bugfix-form" onSubmit={(event) => { event.preventDefault(); void startBugfix(); }}>
+            <div className={`bugfix-preflight is-${preflight.status}`} role={preflight.status === "error" ? "alert" : "status"}>
+              {preflight.status === "checking" ? <RefreshCw size={15} className="is-spinning" /> :
+                preflight.status === "ready" ? <Check size={16} /> : <AlertTriangle size={16} />}
+              <span>{preflight.message}</span>
+              {preflight.status === "error" && <button type="button" className="bugfix-retry-button"
+                onClick={() => setPreflightAttempt((value) => value + 1)}>Retry check</button>}
+            </div>
+            <div className="bugfix-suggest-row">
+              <div>
+                <strong>Not sure what to write?</strong>
+                <small>Let {runnerLabels[runner]} choose one defect from the latest open blockers and fill these fields.</small>
+              </div>
+              <button type="button" className="button" disabled={suggesting || busy || !available}
+                onClick={() => void suggestBugfixFields()}>
+                <Sparkles size={14} />{suggesting ? "Suggesting…" : `Suggest with ${runnerLabels[runner]}`}
+              </button>
+            </div>
+            {suggestionNote && <p className="bugfix-suggest-note" role="status">
+              Suggested from open blockers: {suggestionNote} Edit any field before starting.
+            </p>}
             <label>Bugfix title<input value={bugTitle} maxLength={120} required autoFocus
               onChange={(event) => setBugTitle(event.target.value)} /></label>
             <label>Expected behavior<textarea value={bugBehavior} maxLength={500} rows={4} required
@@ -152,7 +227,7 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
             {!available && <p className="bugfix-form-error" role="alert">{runnerLabels[runner]} is unavailable on this host.</p>}
             <div className="bugfix-modal-actions">
               <button className="button" type="button" disabled={busy} onClick={() => setShowBugfix(false)}>Cancel</button>
-              <button className="button primary" type="submit" disabled={busy || !available}>
+              <button className="button primary" type="submit" disabled={busy || !available || preflight.status !== "ready"}>
                 <Bug size={15} />{busy ? "Starting…" : `Start Bugfix with ${runnerLabels[runner]}`}
               </button>
             </div>

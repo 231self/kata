@@ -396,6 +396,29 @@ test("opens a styled Bugfix dialog from a failed feature run", async ({ page }) 
     id: "candidate-artifact", node_id: "package", step_id: "package-1", kind: "feature-commit",
     name: "Candidate commit", data: { commit: "a".repeat(40) }, parent_ids: [], uri: null, created_at: now,
   }] }));
+  let preflightCalls = 0;
+  await page.route(`**/api/runs/${id}/bugfix/preflight`, (route) => {
+    preflightCalls += 1;
+    if (preflightCalls === 1) {
+      return route.fulfill({
+        status: 409, json: { detail: "The project check image must include pytest before starting a Bugfix" },
+      });
+    }
+    return route.fulfill({
+      json: { ready: true, image: "sha256:" + "a".repeat(64), image_name: "fixture:check" },
+    });
+  });
+  await page.route(`**/api/runs/${id}/bugfix/suggest`, (route) => {
+    expect(route.request().postDataJSON()).toEqual({ runner: "pi" });
+    return route.fulfill({
+      json: {
+        title: "Gate beta on verified trial evidence",
+        expected_behavior: "Caller-supplied booleans must not enable beta without verifiable trial records.",
+        test_path: "tests/test_transport_gate.py",
+        rationale: "Uses the agreed AC-05 blocker.",
+      },
+    });
+  });
   const submitted = page.waitForRequest((request) => new URL(request.url()).pathname === `/api/runs/${id}/bugfix`);
   await page.route(`**/api/runs/${id}/bugfix`, (route) => route.fulfill({
     status: 409, json: { detail: "The saved candidate is no longer available." },
@@ -409,6 +432,14 @@ test("opens a styled Bugfix dialog from a failed feature run", async ({ page }) 
   const dialog = page.getByRole("dialog", { name: "Start a focused Bugfix" });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByLabel("Bugfix title")).toBeFocused();
+  const start = dialog.getByRole("button", { name: "Start Bugfix with Pi" });
+  await expect(dialog.getByRole("alert")).toContainText(
+    "The project check image must include pytest before starting a Bugfix",
+  );
+  await expect(start).toBeDisabled();
+  await dialog.getByRole("button", { name: "Retry check" }).click();
+  await expect(dialog.getByText("Check image ready (fixture:check) with pytest available.")).toBeVisible();
+  await expect(start).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await launcher.click();
@@ -416,12 +447,21 @@ test("opens a styled Bugfix dialog from a failed feature run", async ({ page }) 
   await dialog.getByRole("button", { name: "Close Bugfix dialog" }).click();
   await expect(dialog).toHaveCount(0);
   await launcher.click();
-  await dialog.getByLabel("Bugfix title").fill("Keep CSV headers");
-  await dialog.getByLabel("Expected behavior").fill("CSV export keeps the header row.");
-  await dialog.getByRole("button", { name: "Start Bugfix with Pi" }).click();
+  await expect(start).toBeEnabled();
+  await dialog.getByRole("button", { name: "Suggest with Pi" }).click();
+  await expect(dialog.getByLabel("Bugfix title")).toHaveValue("Gate beta on verified trial evidence");
+  await expect(dialog.getByLabel("Expected behavior"))
+    .toHaveValue("Caller-supplied booleans must not enable beta without verifiable trial records.");
+  await expect(dialog.getByLabel("New regression test file")).toHaveValue("tests/test_transport_gate.py");
+  await expect(dialog.getByText(/Suggested from open blockers: Uses the agreed AC-05 blocker/)).toBeVisible();
+  await start.click();
   await expect(dialog.getByRole("alert")).toHaveText("The saved candidate is no longer available.");
   expect((await submitted).postDataJSON()).toMatchObject({
-    spec: { title: "Keep CSV headers", brief: "CSV export keeps the header row.", acceptance: ["CSV export keeps the header row."] },
-    test_path: "tests/unit/test_kata_bugfix.py", runner: "pi",
+    spec: {
+      title: "Gate beta on verified trial evidence",
+      brief: "Caller-supplied booleans must not enable beta without verifiable trial records.",
+      acceptance: ["Caller-supplied booleans must not enable beta without verifiable trial records."],
+    },
+    test_path: "tests/test_transport_gate.py", runner: "pi",
   });
 });

@@ -115,6 +115,19 @@ export interface RunDeleteResult {
   skipped: { id: string; reason: string }[];
 }
 
+export interface BugfixPreflight {
+  ready: boolean;
+  image: string;
+  image_name: string;
+}
+
+export interface BugfixSuggestion {
+  title: string;
+  expected_behavior: string;
+  test_path: string;
+  rationale: string;
+}
+
 export interface RunHistoryEntry {
   id: string;
   graph_id: string;
@@ -241,6 +254,10 @@ export const api = {
     post<{ id: string }>(`/runs/${run}/proceed`, { runner, timeout_seconds, request_id, node_models, repair_instructions, bugfix_run, run_in }),
   startBugfix: (parent: string, spec: FeatureSpec, test_path: string, runner: Runner, timeout_seconds: number | null, request_id: string) =>
     post<{ id: string }>(`/runs/${parent}/bugfix`, { spec, test_path, runner, timeout_seconds, request_id }),
+  bugfixPreflight: (parent: string, signal?: AbortSignal) =>
+    post<BugfixPreflight>(`/runs/${parent}/bugfix/preflight`, {}, signal),
+  suggestBugfix: (parent: string, runner: Runner) =>
+    post<BugfixSuggestion>(`/runs/${parent}/bugfix/suggest`, { runner }),
   stopRun: (run: string) => post<{ status: "stopping" | "stopped" }>(`/runs/${run}/stop`, {}),
   discardChanges: (run: string) => post<{ status: "discarded" }>(`/runs/${run}/discard-changes`, {}),
   previewFlow: (graph: unknown) => post<WorkflowGraph>("/feature-flows/validate", graph),

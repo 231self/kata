@@ -108,6 +108,23 @@ main { padding-bottom: 30px; }
   border: 1px solid #d5e0d8; border-radius: 7px; background: #fff; color: #466356; padding: 0; }
 .bugfix-modal-close:hover:not(:disabled) { background: #edf5ef; }
 .feature-recovery .bugfix-form { display: grid; align-items: stretch; gap: 11px; padding: 16px 18px 18px; }
+.bugfix-preflight { display: flex; align-items: center; gap: 8px; padding: 9px 11px; border: 1px solid #d5e0d8;
+  border-radius: 8px; background: #f7faf7; color: #466356; font-size: 11px; font-weight: 650; line-height: 1.4; }
+.bugfix-preflight > svg { flex: none; }
+.bugfix-preflight > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bugfix-preflight.is-ready { border-color: #b9d9c5; background: #edf7f0; color: #24614a; }
+.bugfix-preflight.is-error { border-color: #e8c6be; background: #fff4f1; color: #8d3a32; }
+.bugfix-retry-button { flex: none; border: 0; background: none; padding: 2px 3px; color: inherit; font-size: 10.5px;
+  font-weight: 800; text-decoration: underline; }
+.bugfix-suggest-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  padding: 10px 11px; border: 1px dashed #cbdcd1; border-radius: 8px; background: #f8fbf9; }
+.bugfix-suggest-row > div { min-width: 0; display: grid; gap: 2px; }
+.bugfix-suggest-row strong { font-size: 11.5px; font-weight: 800; color: #334d42; }
+.bugfix-suggest-row small { color: #5b7166; font-size: 10.5px; line-height: 1.4; }
+.bugfix-suggest-row .button { min-height: 32px; padding: 0 10px; font-size: 10.5px; border-color: #b9d2c3;
+  background: #fff; color: #275c48; }
+.bugfix-suggest-row .button:hover:not(:disabled) { background: #edf6f0; }
+.bugfix-suggest-note { margin: 0; color: #3f6253; font-size: 10.5px; line-height: 1.45; }
 .feature-recovery .bugfix-form label { display: grid; gap: 5px; font-size: 11.5px; font-weight: 750; color: #334d42; }
 .bugfix-form input, .bugfix-form textarea { width: 100%; border: 1px solid #ccd9d0; border-radius: 7px;
   padding: 8px 10px; font: inherit; font-size: 12px; font-weight: 500; color: var(--ink); background: #fff; resize: vertical; }

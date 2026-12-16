@@ -25,12 +25,12 @@ class FeatureInfrastructureError(RuntimeError):
         super().__init__(message)
 
 
-def resolve_check_image(image: str) -> str:
+def _inspect_check_image(image: str) -> str | None:
     try:
         result = subprocess.run(
             ["docker", "image", "inspect", "--format", "{{.Id}}", image],
             capture_output=True,
-            check=True,
+            check=False,
             text=True,
             timeout=10,
         )
@@ -38,12 +38,115 @@ def resolve_check_image(image: str) -> str:
         raise FeatureInfrastructureError(
             "The configured Docker check image is unavailable locally"
         ) from None
+    if result.returncode != 0:
+        return None
     identifier = result.stdout.strip()
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", identifier):
         raise FeatureInfrastructureError(
             "Docker did not report an immutable check image ID"
         )
     return identifier
+
+
+def _docker_daemon_ready() -> bool:
+    try:
+        result = subprocess.run(
+            ["docker", "info", "--format", "{{.ServerVersion}}"],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def _pull_check_image(image: str) -> None:
+    if not _docker_daemon_ready():
+        raise FeatureInfrastructureError("Docker daemon is not reachable")
+    try:
+        result = subprocess.run(
+            ["docker", "pull", "--quiet", image],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        raise FeatureInfrastructureError(
+            "Docker timed out pulling the configured check image"
+        ) from None
+    except (OSError, subprocess.SubprocessError):
+        raise FeatureInfrastructureError(
+            "Docker could not pull the configured check image"
+        ) from None
+    if result.returncode != 0:
+        raise FeatureInfrastructureError(
+            "Docker could not pull the configured check image"
+        )
+
+
+def resolve_check_image(image: str, *, pull_missing: bool = False) -> str:
+    identifier = _inspect_check_image(image)
+    if identifier is None and pull_missing:
+        _pull_check_image(image)
+        identifier = _inspect_check_image(image)
+    if identifier is None:
+        raise FeatureInfrastructureError(
+            "The configured Docker check image is unavailable locally"
+        )
+    return identifier
+
+
+def preflight_bugfix_image(image: str) -> dict[str, str | bool]:
+    """Ensure a Bugfix check image is local and includes pytest."""
+    identifier = resolve_check_image(image, pull_missing=True)
+    probe = [
+        "docker",
+        "run",
+        "--rm",
+        "--pull",
+        "never",
+        "--network",
+        "none",
+        "--read-only",
+        "--security-opt",
+        "no-new-privileges",
+        "--cap-drop",
+        "ALL",
+        "--pids-limit",
+        "64",
+        "--memory",
+        "512m",
+        "--cpus",
+        "1",
+        "--user",
+        "65534:65534",
+        "--tmpfs",
+        "/tmp:rw,exec,nosuid,mode=1777,size=64m",
+        "--env",
+        "HOME=/tmp",
+        "--entrypoint",
+        "python",
+        identifier,
+        "-m",
+        "pytest",
+        "--version",
+    ]
+    try:
+        result = subprocess.run(probe, capture_output=True, check=False, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        raise FeatureInfrastructureError(
+            "Docker timed out checking whether the Bugfix check image includes pytest"
+        ) from None
+    except (OSError, subprocess.SubprocessError):
+        raise FeatureInfrastructureError("Docker is required to run Bugfix checks") from None
+    if result.returncode != 0:
+        raise FeatureInfrastructureError(
+            "The project check image must include pytest before starting a Bugfix"
+        )
+    return {"ready": True, "image": identifier, "image_name": image}
 
 
 def isolated_check(
