@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  ArrowUpRight, Box, CircleHelp, GitBranch, History as HistoryIcon, Layers2, LockKeyhole, Play, RotateCcw, Square, Workflow,
+  ArrowUpRight, Box, CircleHelp, GitBranch, History as HistoryIcon, Layers2, LockKeyhole, Play, RotateCcw, Sparkles, Square, Workflow,
 } from "lucide-react";
 
 import { api, isFeatureFlow, runnerLabels, runLabels, type FeatureProject, type FeatureSpec, type Mode, type NodeModels, type Planner, type Runner, type RunnerOption, type RunHistoryEntry, type RunSummary, type Snapshot, type WorkflowGraph } from "./api";
@@ -141,6 +141,10 @@ export function App() {
   const plannerAvailable = planners.includes("magenticbrain") &&
     Object.values(launchGraph?.nodes ?? {}).some(({ handler }) => handler === "plan");
   const runModel = current?.run.inputs?._sdlc_planner?.model;
+  const godMode = !!current?.run.inputs?._sdlc_feature?.god_mode;
+  const godAttempts = current?.run.inputs?._sdlc_feature?.god_attempts ?? 0;
+  const godRecovery = [...(current?.events ?? [])].reverse().find(({ kind }) => kind === "god_mode.recovery")?.data;
+  const godContinuation = typeof godRecovery?.run_id === "string" ? godRecovery.run_id : null;
   const state = useMemo(() => graph ? summarizeGraph(graph, current?.events ?? []) : null, [graph, current?.events]);
   const waiting = current?.approvals.filter(({ status }) => status === "pending").length ?? 0;
   const completedApprovals = current?.approvals.filter(({ status }) => status === "approved").length ?? 0;
@@ -245,6 +249,18 @@ export function App() {
               <span className={`run-status status-${status ?? "ready"}`} data-testid="run-status" aria-live="polite">
                 <i />{status ? runLabels[status] : runId ? "Loading run" : "Ready"}
               </span>
+              {godMode && (godContinuation ?
+                <button type="button" className="god-mode-pill is-clickable" data-testid="god-mode-pill"
+                  title="Open the next God mode continuation run"
+                  onClick={() => selectRun(godContinuation)}>
+                  <Sparkles size={13} /><strong>God mode</strong>
+                  <small>continuing in a new run</small><ArrowUpRight size={12} />
+                </button> :
+                <span className="god-mode-pill" data-testid="god-mode-pill"
+                  title="God mode automatically diagnoses, retries and repairs failures within budget. Final approval and handoff remain manual.">
+                  <Sparkles size={13} /><strong>God mode</strong>
+                  <small>attempt {Math.min(godAttempts + 1, 3)} of 3</small>
+                </span>)}
             </div>
           </div>
           <div className="run-controls">
@@ -379,7 +395,7 @@ export function App() {
                     else delete next[selected];
                     return { ...drafts, [modelKey]: next };
                   })} />) : undefined}
-              onRefresh={() => setRefresh((value) => value + 1)} />
+              onRefresh={() => setRefresh((value) => value + 1)} onSelectRun={(id) => selectRun(id)} />
           </div>
         </> : <section className="page-empty"><Workflow size={30} /><h2>{loaded ? "No workflow available" : "Loading workflows…"}</h2></section>}
       </main>

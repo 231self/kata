@@ -25,8 +25,8 @@ from pydantic import (
 )
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import runtime
-from .bugfix_assist import BugfixSuggestion, suggest_fields
+from . import run_outcome, runtime
+from .bugfix_assist import BugfixSuggestion, NoBugfixSuggestion, suggest_fields
 from .feature import (
     FEATURE_INPUT,
     FeatureCandidateError,
@@ -34,6 +34,7 @@ from .feature import (
     FeatureSpec,
     ProjectId,
     WorkspaceDirectory,
+    _project_base,
     add_workspace,
     browse_workspace,
     bugfix_intake,
@@ -82,6 +83,8 @@ from .runner_models import (
 )
 from .runner_stream import read_events as read_runner_events
 from .runners import DEFAULT_RUNNER, RunnerName, available, catalog, runner_for
+from .spec_progress import recorded_progress
+from .store import TERMINAL_STATUSES
 from .telemetry import configure_tracing, tracer
 
 _SPEC_DRAFT_SLOTS = BoundedSemaphore(2)
@@ -153,6 +156,7 @@ class FeatureRequest(Payload):
     flow_version: int | None = Field(default=None, ge=1)
     run_in: ProjectId | None = None
     expected_base_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    god_mode: bool | None = None
     node_models: dict[Identifier, ModelChoice] = Field(
         default_factory=dict, max_length=32
     )
@@ -394,6 +398,10 @@ def _history_entry(row: dict, names: dict[str, str]) -> dict:
             for item in approvals
         ],
         "artifact_count": row.get("artifact_count", 0),
+        "god_mode": bool(feature.get("god_mode")),
+        "god_attempts": int(feature.get("god_attempts", 0))
+        if isinstance(feature.get("god_attempts"), int)
+        else 0,
     }
 
 
@@ -408,6 +416,163 @@ def run_history(limit: Annotated[int, Query(ge=1, le=200)] = 100):
         _history_entry(row, names)
         for row in runtime.get_store().list_run_history(limit=limit)
     ]
+
+
+@app.get("/api/runs/{run_id}/chain")
+def run_chain(run_id: UUID) -> dict:
+    target = require_run(run_id)
+    try:
+        names = {key: project.name for key, project in projects().items()}
+    except FeatureConfigurationError:
+        names = {}
+    store = runtime.get_store()
+    by_id = {
+        entry["id"]: entry
+        for entry in (
+            _history_entry(row, names) for row in store.list_run_history(limit=200)
+        )
+    }
+    target_id = str(target["id"])
+    if target_id not in by_id:
+        raise HTTPException(status_code=404, detail="The run is not in recent history")
+    def source(entry: dict) -> str | None:
+        lineage = entry.get("lineage")
+        return lineage["source_run"] if isinstance(lineage, dict) else None
+    root = target_id
+    seen = set()
+    while root not in seen:
+        seen.add(root)
+        parent = source(by_id[root])
+        if not parent or parent not in by_id:
+            break
+        root = parent
+    children: dict[str, list[str]] = {}
+    for rid, entry in by_id.items():
+        parent = source(entry)
+        if parent in by_id:
+            children.setdefault(parent, []).append(rid)
+    order = []
+    queue = [root]
+    visited = set()
+    while queue:
+        rid = queue.pop(0)
+        if rid in visited:
+            continue
+        visited.add(rid)
+        order.append(rid)
+        queue.extend(sorted(children.get(rid, []), key=lambda item: by_id[item]["created_at"]))
+    runs_out = []
+    correction_refs: dict[str, list[dict]] = {}
+
+    def set_correction_status(ids: list[str], status: str) -> None:
+        for correction_id in ids:
+            for correction in correction_refs.get(correction_id, []):
+                correction["status"] = status
+
+    for rid in order:
+        entry = by_id[rid]
+        events = store.get_events(rid)
+        god = next(
+            (event for event in reversed(events)
+             if event.get("kind") in {"god_mode.recovery", "god_mode.stopped"}),
+            None,
+        )
+        artifacts = getattr(store, "get_artifacts", lambda _run_id: [])(rid)
+        repairs = []
+        latest_ledger = None
+        for artifact in artifacts:
+            kind = artifact.get("kind")
+            data = artifact.get("data") if isinstance(artifact.get("data"), dict) else {}
+            if kind == "feature-repair-progress":
+                corrections = []
+                for raw in data.get("corrections", [])[:24]:
+                    if not isinstance(raw, dict):
+                        continue
+                    correction = {
+                        "id": raw.get("id"),
+                        "criterion": raw.get("criterion"),
+                        "requested_outcome": raw.get("requested_outcome"),
+                        "status": "repair_attempted",
+                    }
+                    if isinstance(correction["id"], str):
+                        correction_refs.setdefault(correction["id"], []).append(correction)
+                    corrections.append(correction)
+                repairs.append({
+                    "attempt": data.get("attempt"),
+                    "strategy": data.get("strategy"),
+                    "commit_before": data.get("commit_before"),
+                    "commit_sha": data.get("commit_sha"),
+                    "changed_paths": [
+                        path for path in data.get("changed_paths", [])[:40]
+                        if isinstance(path, str)
+                    ],
+                    "corrections": corrections,
+                })
+            elif kind == "feature-review-route" and isinstance(data.get("blocker_ledger"), dict):
+                ledger = data["blocker_ledger"]
+                latest_ledger = ledger
+                resolved_ids = [
+                    item.get("id") for item in ledger.get("cleared", [])
+                    if isinstance(item, dict) and isinstance(item.get("id"), str)
+                ]
+                set_correction_status(resolved_ids, "resolved")
+                open_ids = {
+                    item.get("id") for item in ledger.get("open", [])
+                    if isinstance(item, dict)
+                }
+                for item in ledger.get("open", []):
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        set_correction_status(
+                            [item["id"]],
+                            "still_failing"
+                            if item.get("last_seen_sha") == ledger.get("commit_sha")
+                            else "reported",
+                        )
+                if not ledger.get("partial_reviewers"):
+                    for correction_id, refs in correction_refs.items():
+                        if correction_id in open_ids:
+                            continue
+                        for correction in refs:
+                            if correction["status"] == "repair_attempted":
+                                correction["status"] = "resolved"
+        blockers = None
+        if latest_ledger is not None:
+            open_items = [
+                item for item in latest_ledger.get("open", []) if isinstance(item, dict)
+            ]
+            blockers = {
+                "commit_sha": latest_ledger.get("commit_sha"),
+                "open": len(open_items),
+                "recurring": sum(
+                    1 for item in open_items if item.get("review_count", 0) > 1
+                ),
+                "resolved": len(latest_ledger.get("cleared", [])),
+                "partial_reviewers": latest_ledger.get("partial_reviewers", []),
+            }
+        runs_out.append({
+            "id": rid,
+            "status": entry["status"],
+            "step_count": entry.get("step_count", 0),
+            "graph_id": entry["graph_id"],
+            "graph_name": entry.get("graph_name"),
+            "title": entry.get("title"),
+            "created_at": entry["created_at"],
+            "updated_at": entry["updated_at"],
+            "error": entry.get("error"),
+            "lineage": entry.get("lineage"),
+            "god_mode": bool(entry.get("god_mode")),
+            "god_attempts": entry.get("god_attempts", 0),
+            "god_event": None if god is None else {
+                "kind": god["kind"],
+                "run_id": god["data"].get("run_id"),
+                "action": god["data"].get("action"),
+                "attempt": god["data"].get("attempt"),
+                "reason": god["data"].get("reason"),
+            },
+            "repairs": repairs,
+            "blockers": blockers,
+        })
+    return {"root": root, "runs": runs_out}
 
 
 @app.post("/api/runs/delete")
@@ -729,8 +894,15 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
                 node: choice.model_dump()
                 for node, choice in payload.node_models.items()
             }
+        god_mode = payload.god_mode if payload.god_mode is not None else workflow.god_mode
+        if god_mode:
+            request["god_mode"] = True
+            request["god_attempts"] = 0
         if source is not None:
             request["openspec_source"] = source.model_dump(exclude={"markdown"})
+            request["openspec_source"]["excluded_requirements"] = run_outcome.excluded_requirements(
+                change, source.requirements
+            )
             if source.markdown is not None:
                 request["openspec_source"]["origin"] = "provided_markdown"
     except KeyError as exc:
@@ -819,6 +991,8 @@ def bugfix_suggest(run_id: UUID, payload: BugfixSuggestRequest) -> BugfixSuggest
                 store.get_artifacts(source["id"]),
                 store.get_events(source["id"]),
             )
+    except NoBugfixSuggestion as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except HarnessError:
         raise HTTPException(
             status_code=502,
@@ -927,6 +1101,8 @@ def retry_feature(run_id: UUID, payload: FeatureRetryRequest) -> dict[str, str]:
     if payload.timeout_seconds is not None:
         request["runner_timeout_seconds"] = payload.timeout_seconds
     request.update(retry_of=str(run_id), review_policy=REVIEW_POLICY)
+    if previous.get("god_mode"):
+        request.update(god_mode=True, god_attempts=int(previous.get("god_attempts", 0)))
     return {
         "id": runtime.start_run(
             workflow, mode="feature", inputs={FEATURE_INPUT: request}, run_id=retry_id
@@ -964,12 +1140,20 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
     source = require_run(run_id)
     snapshot = source.get("inputs", {}).get(FEATURE_INPUT)
     template = WorkflowGraph.model_validate(source["graph"])
+    if template.id == FEATURE_GRAPH:
+        # A continuation is a new run and adopts the current built-in budget
+        # and routes. Custom flows keep the revision captured by their source.
+        try:
+            template = graph(FEATURE_GRAPH)
+        except HTTPException:
+            pass
+    bugfix_retry = bool(snapshot and snapshot.get("bugfix") and template.id == BUGFIX_GRAPH)
     if (
         source["mode"] != "feature"
         or source["status"] != "failed"
         or not snapshot
         or "resume" in snapshot
-        or "bugfix" in snapshot
+        or ("bugfix" in snapshot and not bugfix_retry)
         or "intake" not in template.nodes
     ):
         raise HTTPException(
@@ -988,12 +1172,22 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
         else None
     )
     outputs = (source.get("result") or {}).get("outputs") or {}
+    if bugfix_retry and (
+        terminal != "evidence_failed"
+        or outputs.get("review_route", {}).get("route") != "evidence_failure"
+        or outputs.get("reproduce", {}).get("status") != "reproduced"
+        or outputs.get("checks", {}).get("passed") is not True
+        or payload.bugfix_run is not None
+    ):
+        raise HTTPException(status_code=409, detail="Retry review requires a reproduced Bugfix with passing checks and a review evidence error.")
     entry = "checks" if payload.bugfix_run else proceed_entry(
         failed_node=failed.get("node_id") if failed else None,
         terminal=terminal,
         nodes=template.nodes,
         outputs=outputs,
     )
+    if bugfix_retry:
+        entry = "checks"
     if entry is None:
         raise HTTPException(
             status_code=409,
@@ -1091,7 +1285,24 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
         review_policy=REVIEW_POLICY,
         proceed={"source_run": str(run_id), "candidate": candidate},
     )
+    if snapshot.get("god_mode"):
+        request.update(god_mode=True, god_attempts=int(snapshot.get("god_attempts", 0)))
     seed = continuation_seed(outputs)
+    if bugfix_retry:
+        origin = snapshot["proceed"]["source_run"] if "implement" not in template.nodes else str(run_id)
+        original_child = require_run(UUID(origin)) if origin != str(run_id) else source
+        if (
+            candidate != _sealed_parent_candidate(original_child)
+            or outputs["checks"].get("commit_sha") != candidate
+            or outputs["review_route"].get("commit_sha") != candidate
+        ):
+            raise HTTPException(status_code=409, detail="The review error does not match the sealed Bugfix candidate.")
+        request["bugfix"] = snapshot["bugfix"]
+        request["proceed"]["source_run"] = origin
+        seed = {
+            "implement": {"commit_sha": candidate},
+            "reproduce": outputs["reproduce"],
+        }
     if adopted_candidate is not None:
         request["proceed"].update(candidate=adopted_candidate, candidate_source_run=str(payload.bugfix_run))
         # The child proof validates only the narrow bugfix. Re-run the full
@@ -1227,6 +1438,91 @@ def feature_patch(run_id: UUID) -> Response:
             "Content-Disposition": f'attachment; filename="feature-{run_id}.patch"',
         },
     )
+
+
+def _out_of_scope(feature: dict) -> list[dict]:
+    source = feature.get("openspec_source") or {}
+    if "excluded_requirements" in source:
+        return source["excluded_requirements"]
+    # Older workspace imports did not save the excluded items. Only recover them
+    # from the workspace if it still matches the source recorded by this run.
+    if source.get("change") and source.get("origin") != "provided_markdown":
+        try:
+            change = _read_openspec(feature["project"], source["change"])
+        except HTTPException:
+            return []
+        if change.digest == source.get("digest"):
+            return run_outcome.excluded_requirements(change, source["requirements"])
+    return []
+
+
+@app.get("/api/runs/{run_id}/outcome")
+def feature_run_outcome(
+    run_id: UUID,
+    file: Annotated[int | None, Query(ge=0, lt=run_outcome.FILE_LIMIT)] = None,
+):
+    run = require_run(run_id)
+    feature = (run.get("inputs") or {}).get(FEATURE_INPUT)
+    if run["mode"] != "feature" or not feature or run["status"] not in TERMINAL_STATUSES:
+        raise HTTPException(status_code=404, detail="No completed feature outcome is available")
+    outputs = (run.get("result") or {}).get("outputs") or {}
+    base, candidate = run_outcome.revisions(feature, outputs)
+    repo = Path(os.getenv("SDLC_WORK_ROOT", ".sdlc")) / "features" / str(run_id) / "repository.git"
+    files = None
+    if base and candidate and repo.is_dir():
+        try:
+            files = run_outcome.changed_files(repo, base, candidate)
+        except HarnessError:
+            pass
+    if file is not None:
+        if base is None or candidate is None or files is None or file >= len(files):
+            raise HTTPException(status_code=404, detail="This file diff is unavailable")
+        _, path, previous = files[file]
+        try:
+            return run_outcome.file_diff(repo, base, candidate, path, previous)
+        except HarnessError:
+            raise HTTPException(status_code=404, detail="This file diff is unavailable") from None
+
+    artifacts = runtime.get_store().get_artifacts(str(run_id))
+    accepted = next(
+        (item["data"] for item in reversed(artifacts)
+         if item["kind"] == "feature-outcome" and item["data"].get("commit_sha") == candidate),
+        {},
+    )
+    progress = next(
+        (item["data"] for item in reversed(artifacts)
+         if item["kind"] == "feature-spec-progress"),
+        None,
+    )
+    if progress is None and "openspec_source" in feature:
+        try:
+            project = projects().get(feature.get("project"))
+            if project is not None:
+                progress = recorded_progress(project.checkout, feature, str(run_id))
+        except (FeatureConfigurationError, OSError, ValueError):
+            progress = None
+    if progress is None:
+        progress = {
+            "status": "not_recorded",
+            "requirements": [],
+            "checked_tasks": [],
+            "reason": "No spec progress was recorded for this run.",
+        }
+    return {
+        **run_outcome.requirement_outcome(feature, outputs, candidate, artifacts),
+        "out_of_scope": _out_of_scope(feature),
+        "base": base,
+        "candidate": candidate,
+        "handoff": accepted.get("handoff"),
+        "spec_progress": progress,
+        "pull_request": accepted.get("url") if accepted.get("handoff") == "pr" else None,
+        "files": None if files is None else [
+            {"status": status, "path": run_outcome.display_path(path),
+             "previous": run_outcome.display_path(previous) if previous is not None else None}
+            for status, path, previous in files[:run_outcome.FILE_LIMIT]
+        ],
+        "file_count": len(files) if files is not None else None,
+    }
 
 
 @app.post("/api/runs/{run_id}/stop", status_code=202)
@@ -1369,15 +1665,31 @@ def _validate_handoff(run_id: str, approval_id: str, handoff: str) -> None:
             status_code=409,
             detail="The source workspace for this run is no longer registered",
         )
+    try:
+        current_base = _project_base(project)
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    if (
+        current_base != feature_input.get("base_sha")
+        or project.fingerprint() != feature_input.get("project_fingerprint")
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The base commit or workspace policy changed. Edit the requirements to start from the current baseline.",
+        )
     if handoff == "pr" and not project.github_repo:
         raise HTTPException(
             status_code=409,
             detail="This project has no configured GitHub repository for a draft pull request",
         )
-    if handoff == "commit" and project.base_branch.startswith("jj:"):
+    if (
+        handoff == "commit"
+        and project.base_branch.startswith("jj:")
+        and project.base_branch != "jj:@-"
+    ):
         raise HTTPException(
             status_code=409,
-            detail="Apply and commit requires a Git branch as the project base branch",
+            detail="Apply and commit supports jj:@- or a Git branch as the project base branch",
         )
 
 

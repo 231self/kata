@@ -147,7 +147,8 @@ def validate_feature_flow(candidate: WorkflowGraph, template: WorkflowGraph) -> 
     _require_targets("review", outgoing["review"], {"acceptance", "maintainability"})
     if len(succeeded) != 1:
         raise ValueError("The flow needs a single accepted terminal")
-    _require_targets("accept", outgoing["accept"], succeeded)
+    _require_targets("accept", outgoing["accept"], {"spec_progress"})
+    _require_targets("spec_progress", outgoing["spec_progress"], succeeded)
     for source in sorted(_GATES):
         expected = [edge for edge in template.edges if edge.source == source]
         routes = outgoing[source]
@@ -259,9 +260,16 @@ def proceed_flow(template: WorkflowGraph, entry: str) -> WorkflowGraph:
     if template.nodes[entry].kind in {"join", "terminal"}:
         raise ValueError("A continuation cannot start at a join or terminal stage")
     graph = template.model_dump()
-    graph.update(name=f"Feature continuation from {template.nodes[entry].label}")
+    bugfix_review = template.id == BUGFIX_GRAPH and entry == "checks"
+    graph.update(name="Bugfix review retry" if bugfix_review else f"Feature continuation from {template.nodes[entry].label}")
+    if bugfix_review:
+        # Recheck the exact candidate and end on either failed gate; never edit it.
+        graph["edges"] = [edge for edge in graph["edges"] if edge["target"] != "repair"]
     rerouted = False
     for edge in graph["edges"]:
+        if bugfix_review and edge["source"] == "intake":
+            edge["target"] = "checks"
+            rerouted = True
         if edge["source"] == "baseline" and edge["target"] != "base_failed":
             edge["target"] = entry
             rerouted = True

@@ -108,6 +108,26 @@ def test_api_launches_bugfix_and_rechecks_parent_after_acceptance(monkeypatch, t
         child_input = inputs["_sdlc_feature"]
         assert child_input["proceed"] == {"source_run": parent, "candidate": _PARENT}
         validated = {"commit_sha": _FIX, "passed": True}
+        records[child] = {
+            "id": child, "mode": "feature", "status": "failed",
+            "graph": bugfix_graph.model_dump(mode="json"), "inputs": inputs,
+            "error": "Workflow reached terminal evidence_failed.",
+            "result": {"outputs": {
+                "implement": {"commit_sha": _PARENT},
+                "reproduce": {"status": "reproduced"},
+                "checks": {"commit_sha": _PARENT, "passed": True},
+                "review_route": {"commit_sha": _PARENT, "route": "evidence_failure"},
+            }},
+        }
+        if terminal_failure:
+            retry = client.post(f"/api/runs/{child}/proceed", json={"request_id": str(uuid4())})
+            assert retry.status_code == 202, retry.text
+            retry_graph, retry_inputs = captured[-1]
+            assert "implement" not in retry_graph.nodes and "repair" not in retry_graph.nodes
+            assert retry_graph.transitions("intake", {})[0].target == "checks"
+            assert retry_inputs["_sdlc_feature"]["bugfix"] == child_input["bugfix"]
+            assert retry_inputs["_sdlc_feature"]["proceed"] == {"source_run": child, "candidate": _PARENT}
+            assert set(retry_inputs[runtime.SEED_INPUT]) == {"reproduce", "implement"}
         records[child] = {"id": child, "graph_id": BUGFIX_GRAPH, "status": "waiting_approval",
                           "inputs": inputs, "result": {"outputs": {
                               "reproduce": {"status": "reproduced"},

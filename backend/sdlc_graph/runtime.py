@@ -20,7 +20,7 @@ from dbos import (
 )
 from sqlalchemy.engine import URL, Connection
 
-from . import auto_bugfix
+from . import auto_bugfix, god_mode
 from .feature import FEATURE_INPUT, FeatureConfigurationError
 from .feature_flows import BUGFIX_GRAPH, FEATURE_GRAPH, FLOW_PREFIX
 from .graph import Edge, Node, WorkflowGraph, load_graph
@@ -265,6 +265,7 @@ class ExecutionFailure(Exception):
     def __init__(self, message: str, *, code: str | None = None):
         super().__init__(message)
         self.code = code
+        self.node_id: str | None = None
 
 
 @dataclass
@@ -406,6 +407,66 @@ def _launch_bugfix(parent: str, previous: dict, proposal: auto_bugfix.BugfixProp
 @DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=0.25)
 async def _enqueue_bugfix(parent: str, previous: dict, proposal: dict) -> None:
     await asyncio.to_thread(_launch_bugfix, parent, previous, auto_bugfix.BugfixProposal(**proposal))
+
+
+def _launch_god_recovery(
+    parent: str,
+    previous: dict,
+    result: dict,
+    error: str | None,
+    failed_node: str | None,
+    failure_code: str | None,
+) -> dict:
+    assert _work_root is not None
+    store = get_store()
+    parent_run = store.get_run(parent)
+    if parent_run is None:
+        return {"stopped": True}
+    template = WorkflowGraph.model_validate(parent_run["graph"])
+    if template.id == FEATURE_GRAPH and FEATURE_GRAPH in _graphs:
+        template = _graphs[FEATURE_GRAPH].model_copy(deep=True)
+    plan = god_mode.build_recovery(
+        parent_id=parent,
+        template=template,
+        previous=previous,
+        result=result,
+        error=error,
+        failed_node=failed_node,
+        failure_code=failure_code,
+    )
+    if "stop" in plan:
+        store.record_event(
+            parent, "god_mode.stopped", "god_mode.stopped", None, None,
+            {"reason": plan["stop"]},
+        )
+        return {"stopped": True}
+    child = plan["run_id"]
+    if store.get_run(child) is None:
+        start_run(
+            plan["workflow"], mode="feature",
+            inputs={FEATURE_INPUT: plan["request"], SEED_INPUT: plan["seed"]},
+            run_id=child,
+        )
+    store.record_event(
+        parent, f"god_mode.recovery:{plan['attempt']}", "god_mode.recovery", None, None,
+        {"run_id": child, "action": plan["action"], "entry": plan["entry"],
+         "attempt": plan["attempt"], "reason": plan["reason"]},
+    )
+    return {"run_id": child}
+
+
+@DBOS.step()
+async def _enqueue_god_recovery(
+    parent: str,
+    previous: dict,
+    result: dict,
+    error: str | None,
+    failed_node: str | None,
+    failure_code: str | None,
+) -> dict:
+    return await asyncio.to_thread(
+        _launch_god_recovery, parent, previous, result, error, failed_node, failure_code
+    )
 
 
 @DBOS.step()
@@ -786,6 +847,7 @@ async def _walk(
             await _select_edge(run_id, step_id, edge)
             entered_from, node_id = node_id, edge.target
         except ExecutionFailure as exc:
+            exc.node_id = node_id
             await _event(
                 run_id,
                 f"{step_id}:failed",
@@ -803,6 +865,8 @@ async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
     graph = WorkflowGraph.model_validate(graph_data)
     state = _initial_state(inputs)
     repair_budget = False
+    failed_node: str | None = None
+    failure_code: str | None = None
     await _started(run_id)
     try:
         result = await _walk(
@@ -832,6 +896,8 @@ async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
     except ExecutionFailure as exc:
         status, result, error = "failed", {}, str(exc)
         repair_budget = exc.code == "repair_visit_budget"
+        failure_code = exc.code
+        failed_node = exc.node_id
     except Exception as exc:  # noqa: BLE001 - top-level operational failure
         # DBOS workflow-control exceptions inherit BaseException and propagate.
         status, result, error = (
@@ -847,7 +913,23 @@ async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
     }
     stored_status = await _finish(run_id, status, result, error)
     previous = inputs.get(FEATURE_INPUT, {})
-    if stored_status == "failed" and mode == "feature" and previous and "bugfix" not in previous:
+    if (
+        stored_status == "failed"
+        and mode == "feature"
+        and previous
+        and "bugfix" not in previous
+        and previous.get("god_mode")
+    ):
+        await _enqueue_god_recovery(
+            run_id, previous, result, error, failed_node, failure_code
+        )
+    if (
+        stored_status == "failed"
+        and mode == "feature"
+        and previous
+        and "bugfix" not in previous
+        and not previous.get("god_mode")
+    ):
         proposal = auto_bugfix.propose(graph, result, repair_budget=repair_budget, fresh=set(state.changes))
         if proposal is not None:
             await _enqueue_bugfix(run_id, previous, asdict(proposal))

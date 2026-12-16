@@ -2,7 +2,7 @@ id: feature-bootstrap
 name: Feature delivery
 version: 2
 entry: intake
-max_steps: 45
+max_steps: 80
 
 nodes:
   intake: {kind: action, label: Snapshot feature spec, handler: feature_intake}
@@ -35,7 +35,7 @@ nodes:
     params: {requires_decision: needs_decision}
   evidence_failed: {kind: terminal, label: Verification evidence failed, params: {status: failed}}
   decision_expired: {kind: terminal, label: Review decision expired, params: {status: failed}}
-  repair: {kind: action, label: Repair candidate, handler: feature_repair, max_visits: 3}
+  repair: {kind: action, label: Repair candidate, handler: feature_repair, max_visits: 6}
   package: {kind: action, label: Package verified candidate, handler: feature_package}
   draft: {kind: action, label: Prepare review handoff, handler: feature_draft}
   outcome_review:
@@ -47,6 +47,7 @@ nodes:
     label: Record accepted outcome
     handler: feature_accept
     params: {requires_approval: outcome_review}
+  spec_progress: {kind: action, label: Record spec progress, handler: feature_spec_progress}
   done: {kind: terminal, label: Feature accepted, params: {status: succeeded}}
   declined: {kind: terminal, label: Outcome declined or expired, params: {status: failed}}
   base_failed: {kind: terminal, label: Base checks failed, params: {status: failed}}
@@ -102,4 +103,5 @@ edges:
     target: accept
     condition: {path: output.approved, op: eq, value: true}
   - {source: outcome_review, target: declined}
-  - {source: accept, target: done}
+  - {source: accept, target: spec_progress}
+  - {source: spec_progress, target: done}

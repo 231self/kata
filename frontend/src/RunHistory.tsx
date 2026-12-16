@@ -315,6 +315,9 @@ export function RunHistory({ entries, loading, currentRunId, onSelect, onClose, 
                             <span className="history-badges">
                               <span>{entry.step_count} steps</span>
                               <span>{entry.artifact_count} artifacts</span>
+                              {entry.god_mode && <span className="history-god-mode">
+                                God mode{entry.god_attempts ? ` · attempt ${Math.min(entry.god_attempts + 1, 3)} of 3` : ""}
+                              </span>}
                               {pending > 0 && <span className="history-pending">{pending} pending</span>}
                               {approved > 0 && <span>{approved} approved</span>}
                               {rejected > 0 && <span className="history-rejected">{rejected} declined</span>}

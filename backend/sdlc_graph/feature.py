@@ -34,11 +34,14 @@ from .feature_io import (
 from .feature_review import (
     PYTEST_FILE,
     REVIEW_POLICY,
+    REVIEWERS,
     CandidateReview,
     ReviewEvidenceError,
     blocker_guidance,
+    blocker_identity,
     checklist,
     locate_evidence,
+    parse_review,
     route_reviews,
     update_blocker_ledger,
 )
@@ -54,6 +57,7 @@ from .models import ActionResult, ArtifactDraft
 from .openspec import design_documents, spec_documents
 from .runner_models import ModelChoice
 from .runners import DEFAULT_RUNNER, RunnerName, runner_for
+from .spec_progress import record_progress
 
 FEATURE_INPUT = "_sdlc_feature"
 ProjectId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,63}$")]
@@ -1043,7 +1047,34 @@ class FeatureActions:
                 )
             prompt += (
                 f"\nFix these findings on the current candidate: {json.dumps(feedback)}"
+                "\nAuthorization rule: repair only the validated findings listed above. "
+                "If incomplete reviewer evidence is listed, do not infer or act on findings from it."
+                "\nFor each validated correction, add or update a focused automated test that exercises "
+                "the real entry point when the project supports it. State before finishing what behavior "
+                "changed, which files implement it, and which check proves it. The orchestrator will "
+                "run fresh project checks and both independent reviews on your new commit."
             )
+            strategy = feedback.get("repair_strategy") if isinstance(feedback, dict) else None
+            if isinstance(strategy, dict) and strategy.get("mode") in {"root_cause", "stuck_recovery"}:
+                prompt += (
+                    "\nRoot-cause investigation: one or more findings recurred after a previous repair. "
+                    "Do not repeat the same local edit. Trace the actual user-visible flow from the "
+                    "accepted requirement's entry point through every layer it touches. Fix missing "
+                    "integration across all affected files in the authorized scope, not only the cited "
+                    "helper. Verify the requested behavior through the real entry point, and do not "
+                    "change the acceptance criteria or bypass the project's checks."
+                )
+            if isinstance(strategy, dict) and strategy.get("mode") == "stuck_recovery":
+                prompt += (
+                    "\nStuck repair escalation: the same validated blockers survived multiple repair "
+                    "attempts. Previous attempts are listed in previous_attempts. Do not respond by adding "
+                    "or refining only interfaces, type signatures, optional methods, stubs, or tests that "
+                    "inject in-memory mocks. Inspect the actual production entry point and follow every "
+                    "required call to executable code. Implement the concrete runtime behavior, storage "
+                    "transaction, and migrations needed by the cited criterion, bind them into the real "
+                    "entry point, and make project checks exercise that concrete path rather than only a "
+                    "fake. If a blocker says a method is interface-only, implement the real operation."
+                )
         bugfix = self.request.get("bugfix")
         if bugfix:
             prompt += (
@@ -1244,7 +1275,7 @@ class FeatureActions:
             changed_files = [
                 path.decode("utf-8", errors="replace") for path in changed_paths if path
             ]
-            instructions = (
+            base_instructions = (
                 f"Independently verify candidate {candidate} as the {focus} reviewer. "
                 "Review every supplied diff chunk against the agreed criteria. The checkout is "
                 "the complete candidate; use read tools to inspect surrounding code and related "
@@ -1263,73 +1294,112 @@ class FeatureActions:
                 + "\n".join(f"- {path}" for path in changed_files)
             )
             if self.request.get("auto_bugfix"):
-                instructions += (
+                base_instructions += (
                     "\n\nSet offline_bugfix only for a precise defect in Python behavior that can be reproduced "
                     "with synthetic inputs and an offline pytest assertion. Give the existing related test file "
                     "under tests/ and the expected behavior. Leave it null for missing approvals, documentation, "
                     "external evidence, unavailable dependencies, policy decisions, or broader scope changes."
                 )
             if "bugfix" in self.request:
-                instructions += (
+                base_instructions += (
                     "\n\nReview only the narrow bugfix delta from the retained parent candidate. "
                     "Check the sealed regression tests the reported behavior, and look for introduced regressions. "
                     "Do not require unrelated parent-feature deliverables, publication, or activation.\n\n"
                     + self._spec_context()
                 )
             elif "openspec_source" in self.request:
-                instructions += "\n\n" + self._spec_context()
+                base_instructions += "\n\n" + self._spec_context()
             if (ledger := self._open_blocker_ledger(agreed)) and ledger["open"]:
-                instructions += (
+                base_instructions += (
                     "\n\nPrior blockers are context, not evidence on this candidate. Use the `key` as "
                     "blocker_key if that blocker still applies: " + json.dumps(blocker_guidance(ledger))
                 )
-            findings = []
-            for index, chunk in enumerate(chunks, start=1):
-                prompt = (
-                    instructions
-                    + f"\n\nCandidate diff chunk {index}/{len(chunks)} (review this excerpt):\n"
-                    + chunk.decode("utf-8", errors="replace")
-                )
-                review_request = CodingRequest(
-                    operation_id=f"{self._operation()}/review-{focus}-chunk-{index}",
-                    base_ref=candidate,
-                    prompt=prompt,
-                )
-                findings.extend(
-                    self.runner.inspect(review_request, CandidateReview).findings
-                )
-            deduplicated = {}
-            for finding in findings:
-                # The same evidence anchor found in several chunks is one finding;
-                # only the first wording is repaired.
-                evidence = finding.evidence
-                signature = json.dumps(
-                    [finding.criterion, evidence.path, evidence.line, evidence.quote],
-                    ensure_ascii=False,
-                )
-                deduplicated.setdefault(signature, finding)
-            if len(deduplicated) > _finding_limit(len(chunks)):
-                raise ReviewEvidenceError("too_many_findings")
-            review = CandidateReview(findings=list(deduplicated.values()))
-            files: dict[str, list[str]] = {}
-            for finding in review.findings:
-                if finding.criterion not in agreed["criteria"]:
-                    raise ReviewEvidenceError("unknown_criterion")
-                proof = finding.evidence
-                if proof.path not in files:
-                    files[proof.path] = (
-                        WorktreeHarness(self.repo, self.home / "worktrees")
-                        .read_file(candidate, proof.path)
-                        .splitlines()
+            feedback = (self.request.get("review_feedback") or {}).get(focus)
+            max_attempts = 2 if self.request.get("god_mode") else 1
+            for attempt_index in range(1, max_attempts + 1):
+                instructions = base_instructions
+                if isinstance(feedback, (str, dict)):
+                    instructions += (
+                        "\n\nA previous review attempt on this candidate was rejected as invalid evidence: "
+                        + json.dumps(feedback, ensure_ascii=False)
+                        + ". Re-read the candidate files on this exact commit before answering. Cite only "
+                        "existing paths, exact 1-based line numbers, verbatim trimmed lines from those files, "
+                        "and criterion IDs listed in the agreed checklist. Do not reuse the rejected evidence."
                     )
-                proof.line = locate_evidence(proof, files[proof.path])
-            status = "block" if review.findings else "pass"
-            report.update(
-                status=status,
-                passed=not review.findings,
-                diff_chunks=len(chunks),
-                **review.model_dump(),
-            )
+                findings = []
+                for index, chunk in enumerate(chunks, start=1):
+                    prompt = (
+                        instructions
+                        + f"\n\nCandidate diff chunk {index}/{len(chunks)} (review this excerpt):\n"
+                        + chunk.decode("utf-8", errors="replace")
+                    )
+                    suffix = "" if attempt_index == 1 else f"/evidence-retry-{attempt_index - 1}"
+                    review_request = CodingRequest(
+                        operation_id=f"{self._operation()}/review-{focus}-chunk-{index}{suffix}",
+                        base_ref=candidate,
+                        prompt=prompt,
+                    )
+                    findings.extend(
+                        self.runner.inspect(review_request, CandidateReview).findings
+                    )
+                try:
+                    deduplicated = {}
+                    for finding in findings:
+                        # The same evidence anchor found in several chunks is one finding;
+                        # only the first wording is repaired.
+                        evidence = finding.evidence
+                        signature = json.dumps(
+                            [finding.criterion, evidence.path, evidence.line, evidence.quote],
+                            ensure_ascii=False,
+                        )
+                        deduplicated.setdefault(signature, finding)
+                    if len(deduplicated) > _finding_limit(len(chunks)):
+                        raise ReviewEvidenceError("too_many_findings")
+                    review = CandidateReview(findings=list(deduplicated.values()))
+                    files: dict[str, list[str]] = {}
+                    for finding in review.findings:
+                        if finding.criterion not in agreed["criteria"]:
+                            report["unknown_criterion"] = finding.criterion
+                            report["allowed_criteria"] = list(agreed["criteria"])
+                            raise ReviewEvidenceError("unknown_criterion")
+                        proof = finding.evidence
+                        if proof.path not in files:
+                            files[proof.path] = (
+                                WorktreeHarness(self.repo, self.home / "worktrees")
+                                .read_file(candidate, proof.path)
+                                .splitlines()
+                            )
+                        try:
+                            proof.line = locate_evidence(proof, files[proof.path])
+                        except ReviewEvidenceError:
+                            report["rejected_evidence"] = {
+                                "path": proof.path,
+                                "line": proof.line,
+                                "quote": proof.quote,
+                            }
+                            raise
+                    status = "block" if review.findings else "pass"
+                    report.update(
+                        status=status,
+                        passed=not review.findings,
+                        diff_chunks=len(chunks),
+                        **review.model_dump(),
+                    )
+                    return _result("feature-review", f"{focus.capitalize()} review", report)
+                except ReviewEvidenceError as exc:
+                    if attempt_index >= max_attempts:
+                        report.update(
+                            status="evidence_failure", passed=False, findings=[], reason=str(exc)
+                        )
+                        return _result("feature-review", f"{focus.capitalize()} review", report)
+                    feedback = {
+                        "reason": str(exc),
+                        "allowed_criteria": list(agreed["criteria"]),
+                    }
+                    for key in ("unknown_criterion", "rejected_evidence", "allowed_criteria"):
+                        if key in report:
+                            feedback[key] = report.pop(key)
+            raise AssertionError("review retry loop did not complete")
         except RunnerAuthenticationError:
             raise
         except (HarnessError, ValueError) as exc:
@@ -1392,36 +1462,192 @@ class FeatureActions:
 
     def repair(self) -> ActionResult:
         commit = self._candidate()
-        current = {
-            node: {
-                key: value
-                for key, value in self.outputs[node].items()
-                if key != "commit_sha"
-            }
-            for node in ("checks", "acceptance", "maintainability")
-            if self.outputs.get(node, {}).get("commit_sha") == commit
-            and not self.outputs[node]["passed"]
-        }
+        agreed = self._agreed_checklist()
+        ledger = self._open_blocker_ledger(agreed)
+        repair_output = self.outputs.get("repair") or {}
+        previous_progress = repair_output.get("repair_progress")
+        attempt = (
+            int(previous_progress.get("attempt", 0)) + 1
+            if isinstance(previous_progress, dict)
+            else 1
+        )
+        raw_history = repair_output.get("repair_history")
+        history = list(raw_history[-6:]) if isinstance(raw_history, list) else []
+        if not history and isinstance(previous_progress, dict):
+            previous_corrections = previous_progress.get("corrections")
+            history = [{
+                "attempt": previous_progress.get("attempt"),
+                "strategy": previous_progress.get("strategy"),
+                "changed_paths": previous_progress.get("changed_paths", []),
+                "criteria": sorted({
+                    item.get("criterion")
+                    for item in previous_corrections
+                    if isinstance(item, dict) and isinstance(item.get("criterion"), str)
+                }) if isinstance(previous_corrections, list) else [],
+            }]
+        current: dict = {}
+        corrections: list[dict] = []
+        strategy = "direct"
         if self.structured_review:
-            agreed = self._agreed_checklist()
-            ledger = self._open_blocker_ledger(agreed)
-            if self.outputs["checks"].get("status") == "actionable_failure":
-                current = {"checks": current["checks"]} if "checks" in current else {}
-                if current and ledger and ledger["open"]:
+            checks = self.outputs.get("checks", {})
+            if checks.get("status") == "actionable_failure":
+                strategy = "fix_checks"
+                current = {
+                    "checks": {
+                        key: value for key, value in checks.items() if key != "commit_sha"
+                    }
+                }
+                corrections = [
+                    {
+                        "id": f"check:{item.get('name', index)}",
+                        "criterion": "checks",
+                        "requested_outcome": f"Make project check '{item.get('name', index)}' pass.",
+                        "status": "reported",
+                    }
+                    for index, item in enumerate(checks.get("checks", []), start=1)
+                    if item.get("exit_code") != 0
+                ]
+                if ledger and ledger["open"]:
                     current["prior_blockers"] = blocker_guidance(ledger)
                     current["priority"] = (
                         "Fix the failing checks first. Prior blockers are recheck notes, not evidence on this commit. "
                         "Do not undo an earlier blocker fix just to make a test pass."
                     )
-            elif route_reviews(commit, agreed, self.outputs["checks"], self.outputs)["route"] != "actionable_failure":
-                current = {}
-            elif ledger and ledger["open"] and ledger["commit_sha"] == commit:
-                current = {"blockers": blocker_guidance(ledger)}
+            else:
+                route = route_reviews(commit, agreed, checks, self.outputs)
+                if route["route"] != "actionable_failure":
+                    current = {}
+                else:
+                    validated: dict[str, list[dict]] = {}
+                    invalid: dict[str, str] = {}
+                    for reviewer in REVIEWERS:
+                        report = self.outputs.get(reviewer, {})
+                        findings, error = parse_review(reviewer, commit, agreed, report)
+                        if error is not None:
+                            invalid[reviewer] = error
+                            continue
+                        assert findings is not None
+                        if not findings:
+                            continue
+                        validated[reviewer] = [item.model_dump() for item in findings]
+                        for item in findings:
+                            corrections.append(
+                                {
+                                    "id": blocker_identity(item),
+                                    "criterion": item.criterion,
+                                    "requested_outcome": item.requested_outcome,
+                                    "evidence": item.evidence.model_dump(),
+                                    "status": "reported",
+                                }
+                            )
+                    if validated:
+                        current = {"validated_findings": validated}
+                        if invalid:
+                            current["incomplete_review_evidence"] = invalid
+                        if ledger and ledger["open"]:
+                            current["prior_blockers"] = blocker_guidance(ledger)
+                        repeated = [
+                            {
+                                "id": entry["id"],
+                                "criterion": entry["criterion"],
+                                "requested_outcome": entry["requested_outcome"],
+                                "review_count": entry["review_count"],
+                                "evidence": entry["evidence"],
+                            }
+                            for entry in (ledger or {}).get("open", [])
+                            if entry.get("last_seen_sha") == commit
+                            and entry.get("review_count", 0) > 1
+                        ]
+                        if repeated:
+                            max_repeats = max(
+                                item["review_count"] for item in repeated
+                            )
+                            if max_repeats >= 3:
+                                strategy = "stuck_recovery"
+                                current["repair_strategy"] = {
+                                    "mode": "stuck_recovery",
+                                    "reason": "The same validated blockers survived at least two repair attempts.",
+                                    "stuck_findings": repeated,
+                                    "previous_attempts": history[-6:],
+                                }
+                            else:
+                                strategy = "root_cause"
+                                current["repair_strategy"] = {
+                                    "mode": "root_cause",
+                                    "reason": "A validated finding recurred after a prior repair attempt.",
+                                    "repeated_findings": repeated,
+                                    "previous_attempts": history[-6:],
+                                }
+                        else:
+                            current["repair_strategy"] = {"mode": "direct"}
+        else:
+            current = {
+                node: {
+                    key: value
+                    for key, value in self.outputs[node].items()
+                    if key != "commit_sha"
+                }
+                for node in ("checks", "acceptance", "maintainability")
+                if self.outputs.get(node, {}).get("commit_sha") == commit
+                and not self.outputs[node]["passed"]
+            }
         if not current:
             raise FeatureCandidateError(
                 "No current check or review finding exists for the repair"
             )
-        return self._edit(commit, current)
+        result = self._edit(commit, current)
+        new_commit = result.output["commit_sha"]
+        changed_paths = list(result.output.get("changed_paths", []))
+        record = {
+            "attempt": attempt,
+            "strategy": strategy,
+            "commit_before": commit,
+            "commit_sha": new_commit,
+            "changed_paths": changed_paths,
+            "corrections": [
+                {**item, "status": "repair_attempted"} for item in corrections
+            ],
+            "verification": {
+                "status": "pending",
+                "commit_sha": new_commit,
+                "required": [
+                    "project checks",
+                    "acceptance review",
+                    "maintainability review",
+                ],
+            },
+        }
+        history_summary = {
+            "attempt": attempt,
+            "strategy": strategy,
+            "changed_paths": changed_paths,
+            "criteria": sorted({
+                item.get("criterion")
+                for item in corrections
+                if isinstance(item.get("criterion"), str)
+            }),
+        }
+        label = {
+            "stuck_recovery": "Stuck repair escalation",
+            "root_cause": "Root-cause repair",
+            "fix_checks": "Check failure repair",
+            "direct": "Review repair",
+        }.get(strategy, "Repair")
+        return ActionResult(
+            output={
+                **result.output,
+                "repair_progress": record,
+                "repair_history": [*history[-5:], history_summary],
+            },
+            artifacts=[
+                *result.artifacts,
+                ArtifactDraft(
+                    kind="feature-repair-progress",
+                    name=f"{label} {attempt}",
+                    data=record,
+                ),
+            ],
+        )
 
     def package(self) -> ActionResult:
         self._require_current_base()
@@ -1496,6 +1722,35 @@ class FeatureActions:
             candidate,
             uri=f"/api/runs/{self.run_id}/feature-patch",
         )
+
+
+    def spec_progress(self) -> ActionResult:
+        accepted = self.outputs.get("accept")
+        if not isinstance(accepted, dict):
+            data = {
+                "status": "skipped",
+                "reason": "No accepted handoff is available for spec progress.",
+                "requirements": [],
+                "checked_tasks": [],
+            }
+        else:
+            try:
+                data = record_progress(
+                    self.policy.checkout, self.request, self.run_id, accepted
+                )
+            except Exception as exc:  # noqa: BLE001 - progress reporting must not undo an applied handoff
+                data = {
+                    "status": "failed",
+                    "reason": f"Spec progress could not be recorded ({type(exc).__name__}).",
+                    "requirements": [],
+                    "checked_tasks": [],
+                }
+        label = {
+            "updated": "Spec progress recorded",
+            "skipped": "Spec progress skipped",
+            "failed": "Spec progress failed",
+        }.get(data.get("status"), "Spec progress")
+        return _result("feature-spec-progress", label, data)
 
     def accept(self) -> ActionResult:
         self._require_current_base()
@@ -1581,4 +1836,5 @@ FEATURE_ACTIONS = {
     "feature_package": FeatureActions.package,
     "feature_draft": FeatureActions.draft,
     "feature_accept": FeatureActions.accept,
+    "feature_spec_progress": FeatureActions.spec_progress,
 }

@@ -9,6 +9,7 @@ import tarfile
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -262,10 +263,68 @@ def test_apply_and_commit_refuses_dirty_or_wrong_branch(tmp_path):
     ):
         feature_io.apply_and_commit(source, patch, branch="main", **options)
     with pytest.raises(
-        feature_io.FeatureInfrastructureError, match="requires a Git branch"
+        feature_io.FeatureInfrastructureError, match="supports jj:@- or a Git branch"
     ):
-        feature_io.apply_and_commit(source, patch, branch="jj:@-", **options)
+        feature_io.apply_and_commit(source, patch, branch="jj:main", **options)
     assert git(source, "rev-parse", "HEAD").strip().decode() == base
+
+
+def test_apply_and_commit_creates_a_jj_change_on_jj_working_copy(tmp_path):
+    import shutil
+    if shutil.which("jj") is None:
+        pytest.skip("jj is not installed")
+    source = tmp_path / "jj-source"
+    def jj(*args: str) -> bytes:
+        return subprocess.run(
+            [
+                "jj", "--no-pager", "--repository", str(source),
+                "--config", "user.name=Test", "--config", "user.email=test@example.invalid",
+                *args,
+            ],
+            check=True, capture_output=True, timeout=30,
+        ).stdout
+    subprocess.run(
+        ["jj", "git", "init", "--colocate", str(source)],
+        check=True, capture_output=True, timeout=30,
+    )
+    (source / "modules").mkdir()
+    (source / "modules" / "example.py").write_text("VALUE = 1\n")
+    (source / "notes.txt").write_text("keep me\n")
+    jj("commit", "-m", "Base")
+    base = jj("log", "--no-graph", "-r", "@-", "-T", "commit_id").decode().strip()
+    patch_bytes = (
+        b"diff --git a/modules/example.py b/modules/example.py\n"
+        b"--- a/modules/example.py\n"
+        b"+++ b/modules/example.py\n"
+        b"@@ -1 +1 @@\n"
+        b"-VALUE = 1\n"
+        b"+VALUE = 2\n"
+    )
+    patch = tmp_path / "jj.patch"
+    patch.write_bytes(patch_bytes)
+    digest = hashlib.sha256(patch_bytes).hexdigest()
+
+    committed = feature_io.apply_and_commit(
+        source, patch, expected_sha=digest, branch="jj:@-",
+        candidate_sha="c" * 40, title="Set the example target", run_id="run-jj",
+    )
+    assert committed["files"] == ["modules/example.py"]
+    assert committed["commit_sha"] != base
+    assert jj("log", "--no-graph", "-r", "@-", "-T", "commit_id").decode().strip() == committed["commit_sha"]
+    assert jj("log", "--no-graph", "-r", "@--", "-T", "commit_id").decode().strip() == base
+    assert jj("diff", "--name-only") == b""
+    assert (source / "modules" / "example.py").read_text() == "VALUE = 2\n"
+    message = jj("log", "--no-graph", "-r", "@-", "-T", "description").decode()
+    assert "Set the example target" in message
+    assert f"Verified candidate: {'c' * 40}" in message
+    assert "Feature run: run-jj" in message
+
+    (source / "notes.txt").write_text("dirty\n")
+    with pytest.raises(feature_io.FeatureInfrastructureError, match="clean source workspace"):
+        feature_io.apply_and_commit(
+            source, patch, expected_sha=digest, branch="jj:@-",
+            candidate_sha="c" * 40, title="Set", run_id="run-jj",
+        )
 
 
 def test_apply_and_commit_restores_checkout_when_commit_fails(tmp_path, monkeypatch):
@@ -930,3 +989,36 @@ def test_draft_replay_reuses_same_candidate(monkeypatch, tmp_path):
             body="Evidence",
         )
     assert sum("push" in command for command in calls) == 1
+
+
+def test_validate_handoff_rejects_changed_base_before_recording(monkeypatch):
+    from fastapi import HTTPException
+    from sdlc_graph import api
+
+    approval = {"id": "approval-1", "node_id": "outcome_review"}
+    run = {
+        "inputs": {
+            "_sdlc_feature": {
+                "project": "example",
+                "base_sha": "a" * 40,
+                "project_fingerprint": "old-policy",
+            }
+        }
+    }
+    store = SimpleNamespace(
+        list_approvals=lambda _run_id: [approval],
+        get_run=lambda _run_id: run,
+    )
+    project = SimpleNamespace(
+        id="example",
+        base_branch="main",
+        github_repo=None,
+        fingerprint=lambda: "old-policy",
+    )
+    monkeypatch.setattr(api.runtime, "get_store", lambda: store)
+    monkeypatch.setattr(api, "projects", lambda: {"example": project})
+    monkeypatch.setattr(api, "_project_base", lambda _project: "b" * 40)
+    with pytest.raises(HTTPException) as raised:
+        api._validate_handoff("run-1", "approval-1", "apply")
+    assert raised.value.status_code == 409
+    assert "base commit or workspace policy changed" in raised.value.detail

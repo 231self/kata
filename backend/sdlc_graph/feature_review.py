@@ -77,8 +77,70 @@ def checklist(acceptance: list[str], decisions: list[dict] | None = None) -> dic
     return {**data, "digest": digest}
 
 
+def _parse_review(
+    reviewer: str,
+    candidate: str,
+    digest: str,
+    criteria: dict | None,
+    report: dict,
+) -> tuple[list[Finding] | None, str | None]:
+    if not isinstance(report, dict):
+        return None, f"Missing current {reviewer} evidence"
+    if report.get("status") == "evidence_failure":
+        reason = report.get("reason")
+        return None, reason if isinstance(reason, str) else "Review evidence failed validation"
+    if (
+        report.get("reviewer") != reviewer
+        or report.get("commit_sha") != candidate
+        or report.get("checklist_digest") != digest
+        or report.get("status") not in {"pass", "block"}
+    ):
+        return None, f"Missing current {reviewer} evidence"
+    try:
+        items = CandidateReview.model_validate({"findings": report["findings"]}).findings
+    except (KeyError, ValidationError):
+        return None, f"Malformed {reviewer} evidence"
+    if (
+        report.get("passed") is not (not items)
+        or (report["status"] == "pass") != (not items)
+        or (
+            criteria is not None
+            and any(item.criterion not in criteria for item in items)
+        )
+    ):
+        return None, f"Inconsistent {reviewer} evidence"
+    return items, None
+
+
+def parse_review(
+    reviewer: str,
+    candidate: str,
+    agreed: dict,
+    report: dict,
+) -> tuple[list[Finding] | None, str | None]:
+    """Validate one candidate-bound review report and return findings or a reason."""
+    return _parse_review(
+        reviewer, candidate, agreed["digest"], agreed["criteria"], report
+    )
+
+
+def blocker_identity(item: Finding) -> str:
+    constraint = item.constraint.model_dump() if item.constraint else None
+    subject = item.blocker_key or [
+        item.evidence.path, item.evidence.quote,
+        re.sub(r"[^\w]+", " ", item.requested_outcome.casefold()).strip(),
+    ]
+    data = json.dumps([item.criterion, subject, constraint], sort_keys=True)
+    return "b-" + hashlib.sha256(data.encode()).hexdigest()[:16]
+
+
 def route_reviews(candidate: str, agreed: dict, checks: dict, reviews: dict) -> dict:
-    """Route only a complete, current set of deterministic checks and review evidence."""
+    """Route checks and review evidence.
+
+    Both valid passing reviews are required for approval and for clearing prior
+    blockers. A valid blocking review can still authorize a bounded repair while
+    the other reviewer's evidence is incomplete.
+    """
     result = {"commit_sha": candidate, "checklist_digest": agreed["digest"]}
     if (
         checks.get("commit_sha") != candidate
@@ -90,56 +152,19 @@ def route_reviews(candidate: str, agreed: dict, checks: dict, reviews: dict) -> 
             "route": "evidence_failure",
             "reason": "Missing passing checks for this candidate",
         }
-    failures = {
-        reviewer: reviews[reviewer]["reason"]
-        for reviewer in REVIEWERS
-        if reviews.get(reviewer, {}).get("status") == "evidence_failure"
-        and isinstance(reviews[reviewer].get("reason"), str)
-    }
-    if failures:
-        return {
-            **result,
-            "route": "evidence_failure",
-            "reason": "Review evidence failed validation",
-            "review_errors": failures,
-        }
     findings: dict[str, list[Finding]] = {}
+    invalid: dict[str, str] = {}
+    evidence_failures = False
     for reviewer in REVIEWERS:
         report = reviews.get(reviewer, {})
-        if (
-            report.get("reviewer") != reviewer
-            or report.get("commit_sha") != candidate
-            or report.get("checklist_digest") != agreed["digest"]
-            or report.get("status") not in {"pass", "block"}
-        ):
-            return {
-                **result,
-                "route": "evidence_failure",
-                "reason": f"Missing current {reviewer} evidence",
-            }
-        try:
-            items = CandidateReview.model_validate(
-                {"findings": report["findings"]}
-            ).findings
-        except (KeyError, ValidationError):
-            return {
-                **result,
-                "route": "evidence_failure",
-                "reason": f"Malformed {reviewer} evidence",
-            }
-        if (
-            report.get("passed") is not (not items)
-            or (report["status"] == "pass") != (not items)
-            or any(item.criterion not in agreed["criteria"] for item in items)
-        ):
-            return {
-                **result,
-                "route": "evidence_failure",
-                "reason": f"Inconsistent {reviewer} evidence",
-            }
+        items, error = parse_review(reviewer, candidate, agreed, report)
+        if error is not None:
+            invalid[reviewer] = error
+            if isinstance(report, dict) and report.get("status") == "evidence_failure":
+                evidence_failures = True
+            continue
+        assert items is not None
         findings[reviewer] = items
-    if not any(findings.values()):
-        return {**result, "route": "pass"}
 
     chosen = {
         (item["criterion"], item["subject"], item["when"]): item["direction"]
@@ -147,15 +172,39 @@ def route_reviews(candidate: str, agreed: dict, checks: dict, reviews: dict) -> 
     }
     # Previously adjudicated opposing interpretations are evidence failures.
     # The two reviewers must explicitly pass the revised checklist themselves.
-    for item in (*findings["acceptance"], *findings["maintainability"]):
-        if item.constraint:
-            key = (item.criterion, item.constraint.subject, item.constraint.when)
-            if key in chosen and chosen[key] != item.constraint.direction:
-                return {
-                    **result,
-                    "route": "evidence_failure",
-                    "reason": "A review disputes the recorded decision",
-                }
+    for items in findings.values():
+        for item in items:
+            if item.constraint:
+                key = (item.criterion, item.constraint.subject, item.constraint.when)
+                if key in chosen and chosen[key] != item.constraint.direction:
+                    return {
+                        **result,
+                        "route": "evidence_failure",
+                        "reason": "A review disputes the recorded decision",
+                    }
+    if invalid:
+        if not any(findings.values()):
+            return {
+                **result,
+                "route": "evidence_failure",
+                **(
+                    {
+                        "reason": "Review evidence failed validation",
+                        "review_errors": invalid,
+                    }
+                    if evidence_failures
+                    else {"reason": next(iter(invalid.values()))}
+                ),
+            }
+        return {
+            **result,
+            "route": "actionable_failure",
+            "partial_evidence": True,
+            "review_errors": invalid,
+            "valid_reviewers": [reviewer for reviewer in REVIEWERS if reviewer in findings],
+        }
+    if not any(findings.values()):
+        return {**result, "route": "pass"}
     for left, right in product(findings["acceptance"], findings["maintainability"]):
         if (
             not left.constraint
@@ -177,18 +226,51 @@ def route_reviews(candidate: str, agreed: dict, checks: dict, reviews: dict) -> 
     return {**result, "route": "actionable_failure"}
 
 
-def _blocker_identity(item: Finding) -> str:
+def _merge_blocker(
+    open_items: dict[str, dict],
+    prior: dict[str, dict],
+    reviewer: str,
+    item: Finding,
+    candidate: str,
+) -> None:
     constraint = item.constraint.model_dump() if item.constraint else None
-    subject = item.blocker_key or [
-        item.evidence.path, item.evidence.quote,
-        re.sub(r"[^\w]+", " ", item.requested_outcome.casefold()).strip(),
-    ]
-    data = json.dumps([item.criterion, subject, constraint], sort_keys=True)
-    return "b-" + hashlib.sha256(data.encode()).hexdigest()[:16]
+    blocker_id = blocker_identity(item)
+    recalled = prior.get(item.blocker_key or "")
+    if recalled and recalled["criterion"] == item.criterion and recalled["constraint"] == constraint:
+        blocker_id = recalled["id"]
+    if blocker_id in open_items:
+        entry = open_items[blocker_id]
+        if reviewer not in entry["reviewers"]:
+            entry["reviewers"].append(reviewer)
+        if entry["last_seen_sha"] != candidate:
+            entry.update(
+                requested_outcome=item.requested_outcome,
+                evidence=item.evidence.model_dump(),
+                constraint=constraint,
+                last_seen_sha=candidate,
+                review_count=entry["review_count"] + 1,
+            )
+        return
+    earlier = prior.get(blocker_id)
+    open_items[blocker_id] = {
+        "id": blocker_id,
+        "criterion": item.criterion,
+        "requested_outcome": item.requested_outcome,
+        "evidence": item.evidence.model_dump(),
+        "constraint": constraint,
+        "reviewers": [reviewer],
+        "first_seen_sha": earlier["first_seen_sha"] if earlier else candidate,
+        "last_seen_sha": candidate,
+        "review_count": (earlier["review_count"] + (earlier["last_seen_sha"] != candidate)) if earlier else 1,
+    }
 
 
 def update_blocker_ledger(decision: dict, reports: dict, previous: dict | None = None) -> dict | None:
-    """Reconcile advisory blockers only from two valid, candidate-bound reviews."""
+    """Reconcile advisory blockers from candidate-bound valid review evidence.
+
+    Complete reviews clear resolved blockers. A partial review may add or refresh
+    validated findings but never clears a prior blocker.
+    """
     candidate, digest = decision.get("commit_sha"), decision.get("checklist_digest")
     if previous is not None and previous.get("checklist_digest") != digest:
         previous = None
@@ -197,43 +279,53 @@ def update_blocker_ledger(decision: dict, reports: dict, previous: dict | None =
         or decision.get("route") not in {"pass", "actionable_failure", "needs_decision"}
     ):
         return previous
-    prior = {entry["id"]: entry for entry in (previous or {}).get("open", [])}
-    open_items: dict[str, dict] = {}
+    partial = decision.get("partial_evidence") is True
+    if partial and decision.get("route") != "actionable_failure":
+        return previous
+    prior_rows = (previous or {}).get("open", [])
+    prior = {
+        entry["id"]: {
+            **entry,
+            "evidence": dict(entry["evidence"]),
+            "reviewers": list(entry["reviewers"]),
+        }
+        for entry in prior_rows
+    }
+    open_items: dict[str, dict] = (
+        {
+            key: {
+                **entry,
+                "evidence": dict(entry["evidence"]),
+                "reviewers": list(entry["reviewers"]),
+            }
+            for key, entry in prior.items()
+        }
+        if partial
+        else {}
+    )
+    valid_reviewers = []
+    invalid_reviewers: dict[str, str] = {}
     for reviewer in REVIEWERS:
         report = reports.get(reviewer, {})
-        if (
-            report.get("reviewer") != reviewer or report.get("commit_sha") != candidate
-            or report.get("checklist_digest") != digest or report.get("status") not in {"pass", "block"}
-        ):
-            return previous
-        try:
-            findings = CandidateReview.model_validate({"findings": report["findings"]}).findings
-        except (KeyError, ValidationError):
-            return previous
-        if report.get("passed") is not (not findings) or (report["status"] == "pass") != (not findings):
-            return previous
-        for item in findings:
-            constraint = item.constraint.model_dump() if item.constraint else None
-            blocker_id = _blocker_identity(item)
-            recalled = prior.get(item.blocker_key or "")
-            if recalled and recalled["criterion"] == item.criterion and recalled["constraint"] == constraint:
-                blocker_id = recalled["id"]
-            if blocker_id in open_items:
-                if reviewer not in open_items[blocker_id]["reviewers"]:
-                    open_items[blocker_id]["reviewers"].append(reviewer)
-                continue
-            earlier = prior.get(blocker_id)
-            open_items[blocker_id] = {
-                "id": blocker_id,
-                "criterion": item.criterion,
-                "requested_outcome": item.requested_outcome,
-                "evidence": item.evidence.model_dump(),
-                "constraint": constraint,
-                "reviewers": [reviewer],
-                "first_seen_sha": earlier["first_seen_sha"] if earlier else candidate,
-                "last_seen_sha": candidate,
-                "review_count": (earlier["review_count"] + (earlier["last_seen_sha"] != candidate)) if earlier else 1,
-            }
+        items, error = _parse_review(reviewer, candidate, digest, None, report)
+        if error is not None:
+            if not partial:
+                return previous
+            invalid_reviewers[reviewer] = error
+            continue
+        assert items is not None
+        valid_reviewers.append(reviewer)
+        for item in items:
+            _merge_blocker(open_items, prior, reviewer, item, candidate)
+    if partial:
+        return {
+            "commit_sha": candidate,
+            "checklist_digest": digest,
+            "open": sorted(open_items.values(), key=lambda entry: (-entry["review_count"], entry["id"])),
+            "cleared": list((previous or {}).get("cleared", [])),
+            "partial_reviewers": sorted(invalid_reviewers),
+            "valid_reviewers": valid_reviewers,
+        }
     return {
         "commit_sha": candidate,
         "checklist_digest": digest,

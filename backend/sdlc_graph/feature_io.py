@@ -475,6 +475,94 @@ def apply_patch(checkout: Path, patch: Path, *, expected_sha: str) -> dict:
     return {"files": files, "patch_sha256": expected_sha}
 
 
+def _jj(checkout: Path, *args: str) -> bytes:
+    try:
+        result = subprocess.run(
+            [
+                "jj",
+                "--no-pager",
+                "--repository",
+                str(checkout),
+                "--config",
+                "user.name=Kata",
+                "--config",
+                "user.email=kata@example.invalid",
+                *args,
+            ],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise FeatureInfrastructureError("jj is required for this handoff") from None
+    if result.returncode:
+        raise FeatureInfrastructureError("jj command failed") from None
+    return result.stdout
+
+
+def _apply_and_commit_jj(
+    checkout: Path,
+    patch: Path,
+    *,
+    expected_sha: str,
+    branch: str,
+    candidate_sha: str,
+    title: str,
+    run_id: str,
+) -> dict:
+    if branch != "jj:@-":
+        raise FeatureInfrastructureError(
+            "Apply and commit supports jj:@- or a Git branch as the project base branch"
+        )
+    git = WorktreeHarness._git
+    _verified_patch(checkout, patch, expected_sha)
+    try:
+        dirty = _jj(checkout, "diff", "--name-only")
+    except FeatureInfrastructureError:
+        raise FeatureInfrastructureError(
+            "Could not inspect the jj source workspace before applying the patch"
+        ) from None
+    if dirty.strip():
+        raise FeatureInfrastructureError(
+            "Apply and commit requires a clean source workspace; commit or restore "
+            "the working-copy changes first"
+        )
+    try:
+        git(checkout, "apply", "--check", "--whitespace=nowarn", str(patch))
+    except HarnessError:
+        raise FeatureInfrastructureError(
+            "The verified patch does not apply cleanly to the source workspace"
+        ) from None
+    files = _patch_files(checkout, patch)
+    applied = False
+    try:
+        git(checkout, "apply", "--whitespace=nowarn", str(patch))
+        applied = True
+        message = (
+            f"{title}\n\n"
+            f"Verified candidate: {candidate_sha}\n"
+            f"Feature run: {run_id}\n"
+        )
+        _jj(checkout, "commit", "-m", message)
+        commit = _jj(
+            checkout, "log", "--no-graph", "-r", "@-", "-T", "commit_id"
+        ).decode("ascii").strip()
+    except (HarnessError, FeatureInfrastructureError, UnicodeError):
+        if applied:
+            try:
+                git(checkout, "apply", "-R", "--whitespace=nowarn", str(patch))
+            except HarnessError:
+                pass
+        raise FeatureInfrastructureError(
+            "Could not commit the verified patch; the source workspace was restored"
+        ) from None
+    if len(commit) != 40 or any(char not in "0123456789abcdef" for char in commit):
+        raise FeatureInfrastructureError(
+            "Could not read the committed jj change identity"
+        )
+    return {"files": files, "patch_sha256": expected_sha, "commit_sha": commit}
+
+
 def apply_and_commit(
     checkout: Path,
     patch: Path,
@@ -487,15 +575,22 @@ def apply_and_commit(
 ) -> dict:
     """Apply the verified patch and create one local commit on the base branch.
 
-    The checkout must be on the base branch with no modified or staged tracked
-    files. The commit records the verified candidate provenance; untracked files
-    are left alone.
+    Git checkouts must be on the base branch with no modified or staged tracked
+    files. Colocated jj checkouts using jj:@- commit the verified patch as a jj
+    change and leave a new empty working-copy commit. The commit records the
+    verified candidate provenance; untracked files are left alone.
     """
-    git = WorktreeHarness._git
     if branch.startswith("jj:"):
-        raise FeatureInfrastructureError(
-            "Apply and commit requires a Git branch as the project base branch"
+        return _apply_and_commit_jj(
+            checkout,
+            patch,
+            expected_sha=expected_sha,
+            branch=branch,
+            candidate_sha=candidate_sha,
+            title=title,
+            run_id=run_id,
         )
+    git = WorktreeHarness._git
     _verified_patch(checkout, patch, expected_sha)
     try:
         current = git(checkout, "symbolic-ref", "--quiet", "--short", "HEAD")
