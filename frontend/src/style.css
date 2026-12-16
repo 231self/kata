@@ -84,7 +84,7 @@ main { padding-bottom: 30px; }
 .feature-recovery summary { cursor: pointer; }
 .feature-recovery form { display: flex; flex-wrap: wrap; align-items: end; gap: 7px 12px; }
 .feature-recovery form label { display: grid; gap: 4px; font-size: 12px; font-weight: 700; }
-.feature-recovery form > p, .retry-model-panel { flex: 1 0 100%; }
+.feature-recovery form > p, .retry-model-panel, .repair-instructions { flex: 1 0 100%; }
 .retry-model-panel { display: grid; justify-items: start; gap: 6px; }
 .retry-model-panel .node-model-config { border: 1px solid var(--border); border-radius: 6px; width: min(100%, 420px); }
 .artifacts-scope { margin: 8px 12px; }
@@ -207,6 +207,11 @@ select {
 .tabs button span { font: 650 9px var(--font-mono); border-radius: 4px; padding: 1px 4px; background: #edf3ed; color: #476b5b; }
 .tabs .approval-count { background: #f7e8c8; color: #7b541c; animation: attention-glow 1.6s ease-in-out infinite; }
 .inspector-body { flex: 1; overflow: auto; overscroll-behavior: contain; min-height: 0; }
+.blocker-ledger { flex-shrink: 0; max-height: 240px; overflow: auto; padding: 9px 13px; border-bottom: 1px solid var(--border); font-size: 12px; }
+.blocker-ledger summary { cursor: pointer; font-weight: 600; }
+.blocker-ledger p, .blocker-ledger li { margin-block: 6px; overflow-wrap: anywhere; }
+.blocker-ledger ul { padding-inline-start: 19px; }
+.blocker-ledger small { display: block; margin-top: 2px; }
 .node-filter { display: flex; align-items: center; justify-content: space-between; padding: 8px 13px;
   background: #edf6ee; border-bottom: 1px solid #d6e5d9; }
 .node-filter strong, .node-filter small { display: block; font-size: 11px; }
