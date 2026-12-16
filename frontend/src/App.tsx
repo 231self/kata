@@ -26,7 +26,7 @@ export function App() {
   const [runners, setRunners] = useState<RunnerOption[]>([]);
   const [featureRunner, setFeatureRunner] = useState<Runner>("pi");
   const [modelDrafts, setModelDrafts] = useState<Record<string, NodeModels>>({});
-  const [runAction, setRunAction] = useState<"stop" | "discard" | null>(null);
+  const [runAction, setRunAction] = useState<"stop" | "discard" | "resume-parent" | null>(null);
   const [keptRun, setKeptRun] = useState<string | null>(null);
   const [recoveryDraft, setRecoveryDraft] = useState<{ project: string; spec: FeatureSpec; runIn?: string }>();
   const [workspaceRoots, setWorkspaceRoots] = useState<string[]>([]);
@@ -132,6 +132,8 @@ export function App() {
   const launchGraph = graphs.find(({ id }) => id === graphId);
   const graph = current?.run.graph ?? flowPreview ?? launchGraph;
   const featureWorkflow = isFeatureFlow(launchGraph);
+  const bugfixFlow = launchGraph?.id === "feature-bugfix";
+  const bugfix = current?.run.inputs?._sdlc_feature?.bugfix;
   const modelKey = `${launchGraph?.id}:${launchGraph?.version}:${featureRunner}`;
   const nodeModels = modelDrafts[modelKey] ?? {};
   const displayedFeature = isFeatureFlow(graph);
@@ -187,6 +189,21 @@ export function App() {
       setRefresh((value) => value + 1);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not update the run.");
+    } finally {
+      setRunAction(null);
+    }
+  }
+
+  async function resumeBugfixParent() {
+    if (!runId || !bugfix || runAction) return;
+    setRunAction("resume-parent");
+    setActionError(null);
+    try {
+      const next = await api.proceedRun(bugfix.parent_run, runRunner ?? "pi", null, crypto.randomUUID(), {}, undefined, runId,
+        current?.run.inputs?._sdlc_feature?.run_in);
+      selectRun(next.id);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not resume the parent feature.");
     } finally {
       setRunAction(null);
     }
@@ -254,9 +271,12 @@ export function App() {
               disabled={!!runAction || status === "stopping"} onClick={() => void controlRun("stop")}>
               <Square size={14} />{runAction === "stop" || status === "stopping" ? "Stopping…" : "Stop run"}
             </button>}
+            {bugfix && <button className="button quiet-button" type="button" onClick={() => selectRun(bugfix.parent_run)}>View parent run</button>}
+            {bugfix && status === "succeeded" && <button className="button primary" type="button" disabled={!!runAction}
+              onClick={() => void resumeBugfixParent()}>{runAction === "resume-parent" ? "Resuming…" : "Resume parent with this fix"}</button>}
             {featureWorkflow ? (runId ?
               <button className="button primary" type="button" onClick={() => selectRun(null)}>New feature</button> :
-              <button className="button quiet-button" type="button" disabled={editingFlow}
+              !bugfixFlow && <button className="button quiet-button" type="button" disabled={editingFlow}
                 onClick={() => setEditingFlow(true)}><GitBranch size={15} />{launchGraph?.id === "feature-bootstrap" ? "Create flow" : "Edit flow"}</button>) :
               <button className="button primary" type="button" onClick={() => void launch()}
                 disabled={starting || !graphId}><Play size={15} fill="currentColor" />{starting ? "Starting…" : mode === "demo" ? "Run demo" : "Run Codex"}</button>}
@@ -271,7 +291,7 @@ export function App() {
           onRetry={selectRun} onInspect={(node) => {
             setSelected(node);
             setInspectionTarget({ node });
-          }} onEdit={failedInput?.project && failedInput.spec ? () => {
+          }} onEdit={failedInput?.project && failedInput.spec && !failedInput.bugfix ? () => {
             const retryRunner = failedInput.runner ?? "codex";
             const editableFlow = isFeatureFlow(launchGraph) ? launchGraph : graphs.find((item) => item.id === "feature-bootstrap");
             if (!editableFlow || !failedInput.project || !failedInput.spec) return;
@@ -307,7 +327,8 @@ export function App() {
             setGraphId(saved.id);
             selectRun(null);
           }} />}
-        {featureWorkflow && launchGraph && !runId && <div hidden={editingFlow}>
+        {bugfixFlow && !runId && <p className="feature-note">To launch Bugfix, open a failed feature run with a saved candidate and choose <strong>Start a focused Bugfix</strong> in recovery.</p>}
+        {featureWorkflow && !bugfixFlow && launchGraph && !runId && <div hidden={editingFlow}>
           <FeatureIntake projects={featureProjects} runners={runners} runner={featureRunner} onRunner={setFeatureRunner}
             nodeModels={nodeModels} onNodeModels={(models) => setModelDrafts((current) => ({ ...current, [modelKey]: models }))}
             roots={workspaceRoots} initialDraft={recoveryDraft}

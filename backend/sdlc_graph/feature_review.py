@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 REVIEW_POLICY = 2
 REVIEWERS = ("acceptance", "maintainability")
+PYTEST_FILE = r"^tests/(?:[A-Za-z0-9_-]+/)*test_[A-Za-z0-9_]+\.py$"
 ShortText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
 ]
@@ -31,12 +32,18 @@ class Constraint(ReviewModel):
     direction: Literal["require", "forbid"]
 
 
+class OfflineBugfixHint(ReviewModel):
+    test_path: str = Field(max_length=200, pattern=PYTEST_FILE)
+    expected_behavior: ShortText
+
+
 class Finding(ReviewModel):
     criterion: str = Field(pattern=r"^AC-[0-9]{2}$")
     evidence: Evidence
     requested_outcome: ShortText
     constraint: Constraint | None
     blocker_key: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{0,79}$", exclude_if=lambda value: value is None)
+    offline_bugfix: OfflineBugfixHint | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CandidateReview(ReviewModel):

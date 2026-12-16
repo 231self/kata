@@ -6,7 +6,7 @@ import json
 import os
 import shutil
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -20,8 +20,11 @@ from dbos import (
 )
 from sqlalchemy.engine import URL, Connection
 
-from .feature_flows import FEATURE_GRAPH, FLOW_PREFIX
+from . import auto_bugfix
+from .feature import FEATURE_INPUT, FeatureConfigurationError
+from .feature_flows import BUGFIX_GRAPH, FEATURE_GRAPH, FLOW_PREFIX
 from .graph import Edge, Node, WorkflowGraph, load_graph
+from .harness import HarnessError
 from .models import ActionResult
 from .run_stop import StopRequested, stop_checks
 from .runner_stream import finish_run, runner_scope
@@ -166,7 +169,10 @@ def start_run(
             conn, options, run_id, graph_data, mode, run_inputs
         )
 
-    get_store().create_run(run_id, graph_data, mode, inputs or {}, enqueue)
+    run_inputs = inputs or {}
+    if mode == "feature" and graph.auto_bugfix and FEATURE_INPUT in run_inputs:
+        run_inputs = {**run_inputs, FEATURE_INPUT: {**run_inputs[FEATURE_INPUT], "auto_bugfix": True}}
+    get_store().create_run(run_id, graph_data, mode, run_inputs, enqueue)
     return run_id
 
 
@@ -372,6 +378,34 @@ async def _finish(run_id: str, status: str, result: dict, error: str | None) -> 
     stored = await asyncio.to_thread(get_store().finish, run_id, status, result, error)
     finish_run(run_id)
     return stored
+
+
+def _launch_bugfix(parent: str, previous: dict, proposal: auto_bugfix.BugfixProposal) -> None:
+    assert _work_root is not None
+    store = get_store()
+    child = str(uuid5(NAMESPACE_URL, f"sdlc/{parent}/auto-bugfix"))
+    if store.get_run(child) is None:
+        if not any(row["kind"] == "feature-commit" and row["data"].get("commit_sha") == proposal.candidate
+                   for row in store.get_artifacts(parent)):
+            return
+        repo = _work_root / "features" / parent / "repository.git"
+        try:
+            request = auto_bugfix.prepare(parent, previous, proposal, repo)
+            workflow = get_graph(BUGFIX_GRAPH)
+        except (FeatureConfigurationError, HarnessError, KeyError):
+            request = None
+        if request is None:
+            store.record_event(parent, "bugfix.auto_skipped", "bugfix.auto_skipped", None, None,
+                               {"reason": "The retained candidate or offline Bugfix prerequisites are unavailable."})
+            return
+        start_run(workflow, mode="feature", inputs={FEATURE_INPUT: request}, run_id=child)
+    store.record_event(parent, "bugfix.auto_launched", "bugfix.auto_launched", None, None,
+                       {"run_id": child, "candidate": proposal.candidate, "source": proposal.source})
+
+
+@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=0.25)
+async def _enqueue_bugfix(parent: str, previous: dict, proposal: dict) -> None:
+    await asyncio.to_thread(_launch_bugfix, parent, previous, auto_bugfix.BugfixProposal(**proposal))
 
 
 @DBOS.step()
@@ -659,6 +693,7 @@ async def _walk(
     state: WalkState,
 ) -> dict:
     ordinal = 0
+    entered_from: str | None = None
     output: dict[str, Any] = {}
     join_output: dict | None = None
     while node_id != stop:
@@ -672,7 +707,10 @@ async def _walk(
             )
             if error:
                 await _check_stop(run_id)
-                raise ExecutionFailure(error)
+                repair_budget = node_id == "repair" and error == (
+                    f"Node repair exhausted its visit budget of {node.max_visits}."
+                )
+                raise ExecutionFailure(error, code="repair_visit_budget" if repair_budget else None)
             drafts = []
             if node.kind == "action":
                 output, drafts = await _run_action(
@@ -734,7 +772,7 @@ async def _walk(
             await _complete(run_id, node_id, step_id, output, drafts)
             state.record(node_id, output, [draft["id"] for draft in drafts])
             if node.kind == "terminal":
-                return output
+                return {**output, "terminal_from": entered_from} if graph.auto_bugfix else output
             if node.kind == "fork":
                 assert node.join is not None
                 node_id = node.join
@@ -746,7 +784,7 @@ async def _walk(
                 raise ExecutionFailure(f"No edge matched at node {node_id}.")
             edge = transitions[0]
             await _select_edge(run_id, step_id, edge)
-            node_id = edge.target
+            entered_from, node_id = node_id, edge.target
         except ExecutionFailure as exc:
             await _event(
                 run_id,
@@ -764,6 +802,7 @@ async def _walk(
 async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
     graph = WorkflowGraph.model_validate(graph_data)
     state = _initial_state(inputs)
+    repair_budget = False
     await _started(run_id)
     try:
         result = await _walk(
@@ -792,6 +831,7 @@ async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
         return result
     except ExecutionFailure as exc:
         status, result, error = "failed", {}, str(exc)
+        repair_budget = exc.code == "repair_visit_budget"
     except Exception as exc:  # noqa: BLE001 - top-level operational failure
         # DBOS workflow-control exceptions inherit BaseException and propagate.
         status, result, error = (
@@ -806,4 +846,9 @@ async def _run(run_id: str, graph_data: dict, mode: str, inputs: dict) -> dict:
         "artifact_ids": state.artifact_ids,
     }
     stored_status = await _finish(run_id, status, result, error)
+    previous = inputs.get(FEATURE_INPUT, {})
+    if stored_status == "failed" and mode == "feature" and previous and "bugfix" not in previous:
+        proposal = auto_bugfix.propose(graph, result, repair_budget=repair_budget, fresh=set(state.changes))
+        if proposal is not None:
+            await _enqueue_bugfix(run_id, previous, asdict(proposal))
     return {**result, "status": stored_status or status}

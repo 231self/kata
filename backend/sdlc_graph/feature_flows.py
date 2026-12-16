@@ -8,6 +8,7 @@ from .feature_review import update_blocker_ledger
 from .graph import Edge, Node, WorkflowGraph
 
 FEATURE_GRAPH = "feature-bootstrap"
+BUGFIX_GRAPH = "feature-bugfix"
 FLOW_PREFIX = "feature-flow-"
 
 _FORWARD = {
