@@ -10,6 +10,7 @@ import {
   type WorkflowGraph,
 } from "./api";
 import { statusLabels, type NodeState } from "./graph-state";
+import { LiveOutput } from "./LiveOutput";
 
 function timeLabel(value: string) {
   return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
@@ -218,7 +219,7 @@ function ArtifactDetails({ artifact, artifacts, discarded, onArtifact }: {
   );
 }
 
-type Tab = "Trace" | "Artifacts" | "Approvals";
+type Tab = "Trace" | "Artifacts" | "Approvals" | "Live output";
 
 export function RunInspector({ graph, snapshot, projects, selected, nodeState, nodeControls, inspectionTarget, onClear, onRefresh }: {
   graph: WorkflowGraph;
@@ -243,6 +244,8 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
   const pending = halted ? [] : approvals.filter(({ status, id }) => status === "pending" && !submitted.includes(id));
   const history = approvals.filter(({ status }) => status !== "pending");
   const events = (snapshot?.events ?? []).filter((event) => !selected || event.node_id === selected);
+  const selectedVisit = selected ? [...events].reverse().find(({ kind, step_id }) => kind === "node.started" && step_id) : undefined;
+  const selectedStep = selectedVisit?.step_id && selectedVisit.node_id ? { id: selectedVisit.step_id, nodeId: selectedVisit.node_id } : undefined;
   const active = artifacts.find(({ id }) => id === activeArtifact);
   const listedArtifacts = [...artifacts].reverse();
   const featureProject = snapshot?.run.inputs?._sdlc_feature?.project;
@@ -278,7 +281,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
         {snapshot && <code className="run-short" title={snapshot.run.id}>{snapshot.run.id.slice(0, 8)}</code>}
       </div>
       <div className="tabs" aria-label="Inspector views">
-        {(["Trace", "Artifacts", "Approvals"] as const).map((label) => (
+        {(["Trace", "Artifacts", "Approvals", ...(snapshot ? ["Live output"] : [])] as Tab[]).map((label) => (
           <button key={label} type="button" aria-pressed={label === tab} onClick={() => setTab(label)}>
             {label}
             {label === "Artifacts" && <span aria-hidden="true">{artifacts.length}</span>}
@@ -292,7 +295,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
       </div>}
       {nodeControls}
       <div className="inspector-body" key={tab + (selected ?? "")}>
-        {!!snapshot && tab !== "Artifacts" && pending.map((approval) => (
+        {!!snapshot && (tab === "Trace" || tab === "Approvals") && pending.map((approval) => (
           <ApprovalForm key={approval.id} approval={approval} runId={snapshot.run.id} artifacts={artifacts}
             prAvailable={prAvailable}
             onArtifact={openArtifact} onDecided={() => {
@@ -301,6 +304,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
             }} />
         ))}
         {tab === "Trace" && <TraceFeed graph={graph} events={events} />}
+        {tab === "Live output" && snapshot && <LiveOutput runId={snapshot.run.id} graph={graph} selectedStep={selectedStep} />}
         {tab === "Artifacts" && <div data-testid="artifact-panel">
           {selected && <p className="feature-note artifacts-scope">Showing artifacts from all steps in this run.</p>}
           {active && <div className="active-artifact" ref={artifactDetails} tabIndex={-1}>

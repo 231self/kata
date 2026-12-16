@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from math import isfinite
@@ -24,6 +24,7 @@ from typing import Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from .run_stop import POLL_SECONDS, StopRequested, check_stop, communicate
+from .runner_stream import RunnerStream, consume_stdout, stream_enabled
 
 _LOG = logging.getLogger(__name__)
 _GIT_IDENTITY = "SDLC Graph Lab"
@@ -610,12 +611,14 @@ class CodexHarness:
         sandbox: str,
         options: tuple[str, ...] = (),
     ) -> None:
+        live = RunnerStream("codex") if stream_enabled() else None
         command = [
             self.executable,
             "--no-daemon",
             "--ask-for-approval",
             "never",
             "exec",
+            *(("--json",) if live is not None else ()),
             "--sandbox",
             sandbox,
             "--ignore-user-config",
@@ -642,25 +645,34 @@ class CodexHarness:
             if key in os.environ
         }
         try:
-            with subprocess.Popen(
-                command,
-                cwd=checkout,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                encoding="utf-8",
-            ) as job:
-                try:
-                    communicate(job, prompt, self.timeout_seconds)
-                except BaseException:
-                    with suppress(ProcessLookupError):
-                        os.killpg(job.pid, signal.SIGKILL)
-                    job.wait()
-                    raise
-                if job.returncode:
-                    raise HarnessError(f"Codex exited with status {job.returncode}")
+            # A temporary descriptor avoids writing a large prompt to a pipe while
+            # the child can already be producing stdout that must be drained.
+            with (tempfile.TemporaryFile() if live is not None else nullcontext()) as prompt_file:
+                if prompt_file is not None:
+                    prompt_file.write(prompt.encode("utf-8"))
+                    prompt_file.seek(0)
+                with subprocess.Popen(
+                    command,
+                    cwd=checkout,
+                    env=env,
+                    stdin=prompt_file if prompt_file is not None else subprocess.PIPE,
+                    stdout=subprocess.PIPE if live is not None else subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    encoding="utf-8",
+                ) as job:
+                    try:
+                        if live is not None:
+                            consume_stdout(job, live, self.timeout_seconds)
+                        else:
+                            communicate(job, prompt, self.timeout_seconds)
+                    except BaseException:
+                        with suppress(ProcessLookupError):
+                            os.killpg(job.pid, signal.SIGKILL)
+                        job.wait()
+                        raise
+                    if job.returncode:
+                        raise HarnessError(f"Codex exited with status {job.returncode}")
         except subprocess.TimeoutExpired as exc:
             raise RunnerTimeout("Codex exceeded its time budget") from exc
         except (OSError, ValueError) as exc:
