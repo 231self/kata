@@ -37,6 +37,7 @@ export interface FeatureInput {
   spec?: FeatureSpec;
   runner_timeout_seconds?: number;
   repair_instructions?: string;
+  bugfix?: { parent_run: string; candidate: string; test_path: string };
   resume?: unknown;
 }
 export interface OpenSpecRequirement { id: number; path: string; operation: string; name: string; markdown: string }
@@ -67,6 +68,7 @@ export interface WorkflowGraph {
   entry: string;
   max_steps: number;
   max_parallel_depth: number;
+  auto_bugfix?: boolean;
   nodes: Record<string, NodeSpec>;
   edges: EdgeSpec[];
 }
@@ -226,8 +228,10 @@ export const api = {
   retryFeature: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string, node_models: Record<string, ModelChoice | null>) =>
     post<{ id: string }>(`/runs/${run}/retry-feature`, { runner, timeout_seconds, request_id, node_models }),
   proceedRun: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string,
-    node_models: Record<string, ModelChoice | null>, repair_instructions?: string) =>
-    post<{ id: string }>(`/runs/${run}/proceed`, { runner, timeout_seconds, request_id, node_models, repair_instructions }),
+    node_models: Record<string, ModelChoice | null>, repair_instructions?: string, bugfix_run?: string, run_in?: string) =>
+    post<{ id: string }>(`/runs/${run}/proceed`, { runner, timeout_seconds, request_id, node_models, repair_instructions, bugfix_run, run_in }),
+  startBugfix: (parent: string, spec: FeatureSpec, test_path: string, runner: Runner, timeout_seconds: number | null, request_id: string) =>
+    post<{ id: string }>(`/runs/${parent}/bugfix`, { spec, test_path, runner, timeout_seconds, request_id }),
   stopRun: (run: string) => post<{ status: "stopping" | "stopped" }>(`/runs/${run}/stop`, {}),
   discardChanges: (run: string) => post<{ status: "discarded" }>(`/runs/${run}/discard-changes`, {}),
   previewFlow: (graph: unknown) => post<WorkflowGraph>("/feature-flows/validate", graph),
@@ -249,7 +253,7 @@ export const api = {
 };
 
 export const isFeatureFlow = (graph: WorkflowGraph | undefined) =>
-  graph?.id === "feature-bootstrap" || !!graph?.id.startsWith("feature-flow-");
+  graph?.id === "feature-bootstrap" || graph?.id === "feature-bugfix" || !!graph?.id.startsWith("feature-flow-");
 
 export const runnerLabels: Record<Runner, string> = { pi: "Pi", opencode: "OpenCode", codex: "Codex", claude: "Claude Code" };
 

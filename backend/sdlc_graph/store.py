@@ -714,8 +714,8 @@ class RunStore:
         run_id: str,
         event_key: str,
         kind: str,
-        node_id: str,
-        step_id: str,
+        node_id: str | None,
+        step_id: str | None,
         data: dict,
     ) -> None:
         with self._write() as conn:

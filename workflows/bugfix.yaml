@@ -1,0 +1,80 @@
+id: feature-bugfix
+name: Bugfix
+version: 1
+entry: intake
+max_steps: 32
+
+nodes:
+  intake: {kind: action, label: Pin parent candidate, handler: feature_intake}
+  reproduce: {kind: action, label: Reproduce with a failing regression, handler: bugfix_reproduce}
+  not_reproduced: {kind: terminal, label: Regression not reproduced, params: {status: failed}}
+  implement: {kind: action, label: Fix the reproduced bug, handler: feature_implement}
+  checks: {kind: action, label: Run the same regression and project checks, handler: feature_checks, max_visits: 3}
+  review: {kind: fork, label: Independent bugfix review, join: review_join}
+  acceptance:
+    kind: action
+    label: Bugfix acceptance review
+    handler: feature_review
+    params: {focus: acceptance}
+  maintainability:
+    kind: action
+    label: Bugfix maintainability review
+    handler: feature_review
+    params: {focus: maintainability}
+  review_join: {kind: join, label: Bugfix review verdicts}
+  review_route: {kind: action, label: Classify bugfix evidence, handler: feature_review_route}
+  repair: {kind: action, label: Repair bugfix candidate, handler: feature_repair, max_visits: 2}
+  evidence_failed: {kind: terminal, label: Bugfix evidence failed, params: {status: failed}}
+  needs_clarification: {kind: terminal, label: Bugfix scope needs clarification, params: {status: failed}}
+  package: {kind: action, label: Package verified bugfix, handler: feature_package}
+  draft: {kind: action, label: Prepare bugfix handoff, handler: feature_draft}
+  outcome_review:
+    kind: approval
+    label: Review bugfix outcome
+    params: {timeout_seconds: 604800}
+  accept:
+    kind: action
+    label: Record accepted bugfix
+    handler: feature_accept
+    params: {requires_approval: outcome_review}
+  done: {kind: terminal, label: Bugfix accepted, params: {status: succeeded}}
+  declined: {kind: terminal, label: Bugfix declined or expired, params: {status: failed}}
+
+edges:
+  - {source: intake, target: reproduce}
+  - source: reproduce
+    target: implement
+    label: Regression fails on parent
+    condition: {path: output.status, op: eq, value: reproduced}
+  - {source: reproduce, target: not_reproduced}
+  - {source: implement, target: checks}
+  - source: checks
+    target: review
+    condition: {path: output.status, op: eq, value: pass}
+  - source: checks
+    target: repair
+    condition: {path: output.status, op: eq, value: actionable_failure}
+  - {source: checks, target: evidence_failed}
+  - {source: review, target: acceptance}
+  - {source: review, target: maintainability}
+  - {source: acceptance, target: review_join}
+  - {source: maintainability, target: review_join}
+  - {source: review_join, target: review_route}
+  - source: review_route
+    target: package
+    condition: {path: output.route, op: eq, value: pass}
+  - source: review_route
+    target: repair
+    condition: {path: output.route, op: eq, value: actionable_failure}
+  - source: review_route
+    target: needs_clarification
+    condition: {path: output.route, op: eq, value: needs_decision}
+  - {source: review_route, target: evidence_failed}
+  - {source: repair, target: checks}
+  - {source: package, target: draft}
+  - {source: draft, target: outcome_review}
+  - source: outcome_review
+    target: accept
+    condition: {path: output.approved, op: eq, value: true}
+  - {source: outcome_review, target: declined}
+  - {source: accept, target: done}

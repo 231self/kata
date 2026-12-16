@@ -35,6 +35,7 @@ from .feature import (
     WorkspaceDirectory,
     add_workspace,
     browse_workspace,
+    bugfix_intake,
     intake,
     prepare_resume,
     projects,
@@ -43,6 +44,7 @@ from .feature import (
     workspace_settings,
 )
 from .feature_flows import (
+    BUGFIX_GRAPH,
     FEATURE_GRAPH,
     FLOW_PREFIX,
     continuation_missing,
@@ -53,7 +55,7 @@ from .feature_flows import (
     validate_feature_flow,
 )
 from .feature_io import FeatureInfrastructureError
-from .feature_review import REVIEW_POLICY, checklist
+from .feature_review import PYTEST_FILE, REVIEW_POLICY, checklist
 from .graph import Identifier, WorkflowGraph
 from .harness import HarnessError
 from .openspec import change_archive
@@ -147,6 +149,16 @@ class FeatureRequest(Payload):
         return self
 
 
+class BugfixRequest(Payload):
+    request_id: UUID
+    spec: FeatureSpec
+    test_path: str = Field(max_length=240, pattern=PYTEST_FILE)
+    runner: RunnerName = DEFAULT_RUNNER
+    run_in: ProjectId | None = None
+    timeout_seconds: int | None = Field(default=None, ge=60, le=3600)
+    node_models: dict[Identifier, ModelChoice] = Field(default_factory=dict, max_length=32)
+
+
 class FeatureRetryRequest(Payload):
     request_id: UUID
     runner: RunnerName
@@ -166,6 +178,8 @@ class FeatureProceedRequest(Payload):
     runner: RunnerName = DEFAULT_RUNNER
     timeout_seconds: int | None = Field(default=None, ge=60, le=3600)
     repair_instructions: str | None = Field(default=None, min_length=1, max_length=3500)
+    bugfix_run: UUID | None = None
+    run_in: ProjectId | None = None
     node_models: dict[Identifier, ModelChoice | None] = Field(
         default_factory=dict, max_length=32
     )
@@ -379,7 +393,7 @@ def run_history(limit: Annotated[int, Query(ge=1, le=200)] = 100):
 
 @app.post("/api/runs", status_code=202)
 def start(payload: RunRequest) -> dict[str, str]:
-    if payload.graph_id == FEATURE_GRAPH or payload.graph_id.startswith(FLOW_PREFIX):
+    if payload.graph_id in {FEATURE_GRAPH, BUGFIX_GRAPH} or payload.graph_id.startswith(FLOW_PREFIX):
         raise HTTPException(
             status_code=422, detail="Submit a feature spec through /api/features"
         )
@@ -718,6 +732,50 @@ def start_feature(payload: FeatureRequest) -> dict[str, str]:
     return {"id": run_id}
 
 
+def _sealed_parent_candidate(source: dict) -> str:
+    outputs = (source.get("result") or {}).get("outputs") or {}
+    candidate = next((
+        item["commit_sha"] for key in ("repair", "implement")
+        if isinstance(item := outputs.get(key), dict) and isinstance(item.get("commit_sha"), str)
+    ), None)
+    if candidate and any(
+        item["kind"] == "feature-commit" and item["data"].get("commit_sha") == candidate
+        for item in runtime.get_store().get_artifacts(source["id"])
+    ):
+        return candidate
+    raise HTTPException(status_code=409, detail="The parent run has no sealed implementation candidate.")
+
+
+@app.post("/api/runs/{run_id}/bugfix", status_code=202)
+def start_bugfix(run_id: UUID, payload: BugfixRequest) -> dict[str, str]:
+    source = require_run(run_id)
+    previous = source.get("inputs", {}).get(FEATURE_INPUT)
+    if source["mode"] != "feature" or source["status"] != "failed" or not previous or "bugfix" in previous:
+        raise HTTPException(status_code=409, detail="Start Bugfix from a failed feature with a saved candidate.")
+    bugfix_id = str(uuid5(NAMESPACE_URL, f"sdlc/{run_id}/bugfix/{payload.request_id}"))
+    if runtime.get_store().get_run(bugfix_id) is not None:
+        return {"id": bugfix_id}
+    candidate = _sealed_parent_candidate(source)
+    _require_runner(payload.runner)
+    workflow = graph(BUGFIX_GRAPH)
+    _verify_node_models(workflow, FeatureRequest(
+        project=previous["project"], spec=payload.spec, runner=payload.runner, node_models=payload.node_models,
+    ))
+    try:
+        request = bugfix_intake(parent_id=str(run_id), previous=previous, candidate=candidate,
+                                spec=payload.spec, test_path=payload.test_path, runner=payload.runner,
+                                run_in=payload.run_in)
+    except FeatureConfigurationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except (KeyError, HarnessError):
+        raise HTTPException(status_code=409, detail="The parent project or execution workspace is unavailable.") from None
+    if payload.timeout_seconds is not None:
+        request["runner_timeout_seconds"] = payload.timeout_seconds
+    if payload.node_models:
+        request["node_models"] = {node: model.model_dump() for node, model in payload.node_models.items()}
+    return {"id": runtime.start_run(workflow, mode="feature", inputs={FEATURE_INPUT: request}, run_id=bugfix_id)}
+
+
 @app.post("/api/runs/{run_id}/retry-feature", status_code=202)
 def retry_feature(run_id: UUID, payload: FeatureRetryRequest) -> dict[str, str]:
     source = require_run(run_id)
@@ -727,6 +785,7 @@ def retry_feature(run_id: UUID, payload: FeatureRetryRequest) -> dict[str, str]:
         or source["status"] != "failed"
         or not previous
         or "resume" in previous
+        or "bugfix" in previous
     ):
         raise HTTPException(
             status_code=409,
@@ -795,6 +854,30 @@ def retry_feature(run_id: UUID, payload: FeatureRetryRequest) -> dict[str, str]:
     }
 
 
+def _accepted_bugfix(parent: dict, bugfix_run: UUID) -> str:
+    child = require_run(bugfix_run)
+    original = parent["inputs"][FEATURE_INPUT]
+    fixed = (child.get("inputs") or {}).get(FEATURE_INPUT) or {}
+    bugfix = fixed.get("bugfix", {})
+    outputs = (child.get("result") or {}).get("outputs") or {}
+    package = outputs.get("package", {})
+    accepted = outputs.get("accept", {})
+    candidate = package.get("commit_sha")
+    parent_candidate = _sealed_parent_candidate(parent)
+    if (
+        child.get("graph_id") != BUGFIX_GRAPH or child.get("status") != "succeeded"
+        or bugfix.get("parent_run") != parent["id"] or bugfix.get("candidate") != parent_candidate
+        or any(fixed.get(key) != original.get(key) for key in ("project", "base_sha", "project_fingerprint"))
+        or not isinstance(candidate, str) or package.get("base_sha") != parent_candidate
+        or accepted.get("commit_sha") != candidate or accepted.get("handoff") != "patch"
+        or outputs.get("reproduce", {}).get("status") != "reproduced"
+        or any(outputs.get(node, {}).get("passed") is not True or outputs[node].get("commit_sha") != candidate
+               for node in ("checks", "acceptance", "maintainability"))
+    ):
+        raise HTTPException(status_code=409, detail="Accept a verified Bugfix for this exact parent candidate first.")
+    return candidate
+
+
 @app.post("/api/runs/{run_id}/proceed", status_code=202)
 def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, str]:
     """Continue a failed run from the stage that stopped it, reusing its outputs."""
@@ -806,6 +889,7 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
         or source["status"] != "failed"
         or not snapshot
         or "resume" in snapshot
+        or "bugfix" in snapshot
         or "intake" not in template.nodes
     ):
         raise HTTPException(
@@ -824,7 +908,7 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
         else None
     )
     outputs = (source.get("result") or {}).get("outputs") or {}
-    entry = proceed_entry(
+    entry = "checks" if payload.bugfix_run else proceed_entry(
         failed_node=failed.get("node_id") if failed else None,
         terminal=terminal,
         nodes=template.nodes,
@@ -835,6 +919,8 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
             status_code=409,
             detail="This run did not stop at a stage that can be continued. Retry from the start instead.",
         )
+    if payload.run_in is not None and payload.bugfix_run is None:
+        raise HTTPException(status_code=422, detail="Choose a different workspace only when adopting a Bugfix.")
     if payload.repair_instructions is not None and entry != "repair":
         raise HTTPException(
             status_code=422, detail="Repair instructions require continuing from the repair step."
@@ -844,6 +930,7 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
     )
     if runtime.get_store().get_run(proceed_id) is not None:
         return {"id": proceed_id}
+    adopted_candidate = _accepted_bugfix(source, payload.bugfix_run) if payload.bugfix_run else None
     if missing := continuation_missing(entry, outputs):
         raise HTTPException(
             status_code=409,
@@ -857,7 +944,7 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
     spec = FeatureSpec.model_validate(snapshot["spec"])
     try:
         request = intake(
-            snapshot["project"], spec, payload.runner, run_in=snapshotted_run_in(snapshot)
+            snapshot["project"], spec, payload.runner, run_in=payload.run_in or snapshotted_run_in(snapshot)
         )
     except (KeyError, HarnessError, FeatureConfigurationError):
         raise HTTPException(
@@ -925,6 +1012,13 @@ def proceed_feature(run_id: UUID, payload: FeatureProceedRequest) -> dict[str, s
         proceed={"source_run": str(run_id), "candidate": candidate},
     )
     seed = continuation_seed(outputs)
+    if adopted_candidate is not None:
+        request["proceed"].update(candidate=adopted_candidate, candidate_source_run=str(payload.bugfix_run))
+        # The child proof validates only the narrow bugfix. Re-run the full
+        # parent checks and both parent reviews against its new candidate.
+        for node in ("checks", "acceptance", "maintainability"):
+            seed.pop(node, None)
+        seed["repair"] = {"commit_sha": adopted_candidate}
     return {
         "id": runtime.start_run(
             workflow,
@@ -1173,6 +1267,8 @@ def _validate_handoff(run_id: str, approval_id: str, handoff: str) -> None:
         )
     run = store.get_run(run_id) or {}
     feature_input = (run.get("inputs") or {}).get(FEATURE_INPUT) or {}
+    if "bugfix" in feature_input and handoff != "patch":
+        raise HTTPException(status_code=409, detail="Bugfix handoff only downloads the verified patch.")
     try:
         project = projects().get(feature_input.get("project"))
     except FeatureConfigurationError as exc:

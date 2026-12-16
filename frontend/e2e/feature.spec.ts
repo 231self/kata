@@ -102,6 +102,7 @@ test("shows recurring blockers and sends instructions for a repair continuation"
   const id = "88c758e2-57ca-4361-a409-a86600f98bd2";
   const now = new Date().toISOString();
   const error = "Node repair exhausted its visit budget of 3.";
+  const child = "89c758e2-57ca-4361-a409-a86600f98bd2";
   await page.route("**/api/feature-runners", (route) => route.fulfill({ json: { default: "pi", runners: [{ id: "pi", name: "Pi", available: true }] } }));
   await page.route(`**/api/runs/${id}`, (route) => route.fulfill({ json: {
     id, graph, graph_id: graph.id, graph_version: graph.version, mode: "feature", status: "failed", step_count: 3,
@@ -116,6 +117,7 @@ test("shows recurring blockers and sends instructions for a repair continuation"
   } }));
   await page.route(`**/api/runs/${id}/events`, (route) => route.fulfill({ json: [
     { id: 1, node_id: "repair", step_id: "repair-4", kind: "node.failed", data: { error }, created_at: now },
+    { id: 2, node_id: null, step_id: null, kind: "bugfix.auto_launched", data: { run_id: child }, created_at: now },
   ] }));
   for (const path of ["approvals", "artifacts"]) {
     await page.route(`**/api/runs/${id}/${path}`, (route) => route.fulfill({ json: [] }));
@@ -132,6 +134,8 @@ test("shows recurring blockers and sends instructions for a repair continuation"
   const submitted = page.waitForRequest((request) => new URL(request.url()).pathname === proceedPath);
   await page.getByRole("button", { name: "Proceed from Repair candidate" }).click();
   expect((await submitted).postDataJSON()).toMatchObject({ runner: "pi", repair_instructions: instructions });
+  await page.getByRole("button", { name: "View automatic Bugfix" }).click();
+  await expect(page).toHaveURL(new RegExp(`run=${child}`));
 });
 
 test("browses and registers a Git project folder", async ({ page }) => {
@@ -314,6 +318,9 @@ test("authors an OpenSpec change, saves a flow, registers a workspace, and choos
   await page.getByRole("button", { name: "Create flow", exact: true }).click();
   await page.getByLabel("Flow ID").fill(flowId);
   await page.getByLabel("Flow name").fill("Invoice delivery");
+  const autoBugfix = page.getByRole("checkbox", { name: /Automatically start a Bugfix/ });
+  await expect(autoBugfix).not.toBeChecked();
+  await autoBugfix.check();
   await page.getByLabel("When checks fail").selectOption("verification_failed");
   await page.getByLabel("When review fails").selectOption("verification_failed");
   await page.getByRole("button", { name: "Preview flow" }).click();
@@ -323,7 +330,7 @@ test("authors an OpenSpec change, saves a flow, registers a workspace, and choos
   await page.getByRole("button", { name: "Save flow", exact: true }).click();
   await expect(page.getByRole("combobox", { name: "Workflow", exact: true })).toHaveValue(flowId);
   const saved = await page.request.get("/api/graphs/" + flowId);
-  expect((await saved.json()).version).toBe(1);
+  expect(await saved.json()).toMatchObject({ version: 1, auto_bugfix: true });
 
   const form = page.getByRole("region", { name: "OpenSpec change" });
   await form.getByRole("button", { name: "Add workspace" }).click();
