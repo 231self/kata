@@ -225,6 +225,85 @@ class ExistingWorkspace:
                         git("read-tree", "--reset", "-u", original)
 
 
+def discover_workspaces(source: Path) -> list[ExistingWorkspace]:
+    """List other working directories registered with this project's Git or jj repository."""
+    git = WorktreeHarness._git
+    source = source.resolve()
+    primary: Path | None = None
+
+    def directory(raw: bytes) -> Path | None:
+        try:
+            path = Path(os.fsdecode(raw))
+            if not path.is_absolute():
+                return None
+            path = path.resolve(strict=True)
+            if path.is_dir() and path != primary and not source.is_relative_to(path):
+                return path
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
+    git_worktrees: set[Path] = set()
+    try:
+        listing = git(source, "worktree", "list", "--porcelain", "-z")
+    except HarnessError:
+        return []
+    for index, block in enumerate(listing.split(b"\0\0")):
+        first, *attributes = block.split(b"\0")
+        if index == 0 and first.startswith(b"worktree "):
+            # The primary checkout is never an automatically offered scratch directory.
+            primary = directory(first.removeprefix(b"worktree "))
+            continue
+        if not first.startswith(b"worktree ") or any(
+            attr.split(b" ", 1)[0] in {b"bare", b"prunable"} for attr in attributes
+        ):
+            continue
+        if path := directory(first.removeprefix(b"worktree ")):
+            git_worktrees.add(path)
+
+    jj_workspaces: dict[Path, str] = {}
+    probes = (source, *((primary,) if primary is not None else ()), *sorted(git_worktrees))
+    for probe in probes:
+        if not (probe / ".jj").is_dir():
+            continue
+        workspace = ExistingWorkspace(source, probe)
+        try:
+            common = git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            jj_root = workspace._jj("git", "root")
+            if Path(os.fsdecode(common.rstrip(b"\n"))).resolve() != Path(os.fsdecode(jj_root.rstrip(b"\n"))).resolve():
+                continue
+            listing = workspace._jj("workspace", "list", "-T", r'name ++ "\0" ++ root ++ "\0"')
+        except (HarnessError, OSError, RuntimeError, ValueError):
+            continue
+        # A colocated jj checkout can also appear in `git worktree list`.
+        entries = listing.split(b"\0")
+        for raw_name, raw_path in zip(entries[::2], entries[1::2], strict=False):
+            name = raw_name.decode("utf-8", errors="replace")
+            if (
+                0 < len(name) <= 120 and "\n" not in name and "\r" not in name
+                and (path := directory(raw_path)) and (path / ".jj").is_dir()
+            ):
+                jj_workspaces[path] = name
+        break
+
+    found = {path: ExistingWorkspace(source, path, name) for path, name in jj_workspaces.items()}
+    found.update({
+        path: ExistingWorkspace(source, path)
+        for path in git_worktrees
+        if path not in found and not (path / ".jj").exists()
+    })
+    # Git and jj keep records for directories that can no longer be used.
+    # Inspect registration metadata without snapshotting the working copy.
+    available = []
+    for workspace in found.values():
+        try:
+            workspace.locate()
+        except (HarnessError, OSError, RuntimeError, ValueError):
+            continue
+        available.append(workspace)
+    return sorted(available, key=lambda item: (item.jj_name or item.directory.name, str(item.directory)))
+
+
 class WorktreeHarness:
     """Create candidates from a local Git repository without moving its branches."""
 

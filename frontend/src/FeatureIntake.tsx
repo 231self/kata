@@ -132,15 +132,18 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
             {option.name}{option.available ? "" : " · unavailable"}
           </option>) : <option value="pi">Pi</option>}
         </select></label>
-        {selected && <label>Run in<select aria-label="Run in" value={runOption?.id ?? ""}
+        {selected && <label>Run in<select aria-label="Run in" aria-describedby="run-location-help" value={runOption?.id ?? ""}
           disabled={!!busy || !runOptions} onChange={(event) => {
             const value = event.target.value;
             setRunSelections((choices) => ({ ...choices, [selected.id]: value }));
           }}>
           {!runOption && <option value="">{current?.error ? "Unavailable" : runOptions ? "Choose a workspace" : "Loading…"}</option>}
-          {runOptions?.options.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+          {runOptions?.options.map(({ id, name, discovered }) => <option key={id} value={id}>
+            {name}{discovered ? ` · ${discovered === "jj" ? "jj workspace" : "Git worktree"}` : ""}
+          </option>)}
         </select></label>}
         {selected && <div className="run-location">
+          <p id="run-location-help" className="feature-note">Kata finds Git worktrees and jj workspaces attached to this project. Create one in Git or jj, then refresh run options.</p>
           {runOptions && <p className="feature-note">Base: <code>{runOptions.base_ref}</code> · <code title={runOptions.base_sha}>{runOptions.base_sha.slice(0, 12)}</code></p>}
           {runOption?.directory && <p className="feature-note">Directory: <code>{runOption.directory}</code></p>}
           {workspaceBlocker && <p className="feature-note" role={current?.error ? "alert" : "status"}>{workspaceBlocker}</p>}

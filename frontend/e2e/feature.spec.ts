@@ -241,10 +241,13 @@ test("imports the chosen requirement and submits the clicked node’s model and 
 test("authors an OpenSpec change, saves a flow, registers a workspace, and chooses a runner", async ({ page }) => {
   const workspace = { id: "workspace-invoices", name: "Invoices", draft_pr: false };
   const flowId = "feature-flow-browser-" + Date.now();
+  let workspaceCreated = false;
   await page.route("**/api/feature-projects", (route) => route.fulfill({ json: [] }));
   await page.route(`**/api/feature-projects/${workspace.id}/run-options`, (route) => route.fulfill({ json: {
     ...runOptions, base_ref: "invoice-staging",
-    options: [...runOptions.options, { id: "staging", name: "Staging workspace", directory: "/projects/invoices-staging" }],
+    options: [...runOptions.options, ...(workspaceCreated ? [{
+      id: "discovered-staging", name: "Staging workspace", directory: "/projects/invoices-staging", discovered: "jj",
+    }] : [])],
   } }));
   await page.route("**/api/feature-runners", (route) => route.fulfill({
     json: { default: "pi", runners: [
@@ -302,7 +305,10 @@ test("authors an OpenSpec change, saves a flow, registers a workspace, and choos
   await form.getByLabel("Runner", { exact: true }).selectOption("opencode");
   const runIn = form.getByLabel("Run in", { exact: true });
   await expect(runIn).toHaveValue("managed");
-  await runIn.selectOption("staging");
+  workspaceCreated = true;
+  await form.getByRole("button", { name: "Refresh run options" }).click();
+  await expect(runIn.getByRole("option", { name: "Staging workspace · jj workspace" })).toHaveCount(1);
+  await runIn.selectOption("discovered-staging");
   await expect(form.getByText("/projects/invoices-staging", { exact: true })).toBeVisible();
   await expect(form.getByText("invoice-staging", { exact: true })).toBeVisible();
   await expect(form.getByText(baseSha.slice(0, 12), { exact: true })).toBeVisible();
@@ -313,7 +319,7 @@ test("authors an OpenSpec change, saves a flow, registers a workspace, and choos
   expect((await submitted).postDataJSON()).toEqual({
     project: workspace.id,
     runner: "opencode",
-    run_in: "staging",
+    run_in: "discovered-staging",
     expected_base_sha: baseSha,
     flow_id: flowId,
     flow_version: 1,
