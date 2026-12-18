@@ -1,0 +1,44 @@
+name: CI
+on:
+  push:
+    branches: [main, master, 0.x]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  rust:
+    name: Rust (isolated SQLite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: laravel-rust
+    env:
+      CARGO_TERM_COLOR: always
+      DB_CONNECTION: sqlite
+      DATABASE_URL: sqlite:/tmp/kata-laravel-rust-ci.sqlite
+      DB_URL: ''
+      DB_DATABASE: ''
+      APP_ENV: testing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.11.1
+      # Populate locked dependencies on a cold hosted runner, then all checks run offline.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            laravel-rust/node_modules
+          key: deps-${{ runner.os }}-${{ hashFiles('laravel-rust/Cargo.lock', 'laravel-rust/package-lock.json') }}
+      - run: npm ci --ignore-scripts
+      - run: cargo fetch --locked
+      - run: scripts/check-offline.sh
+      - run: tests/foundation_config.sh
