@@ -1,4 +1,10 @@
-## 1. Application foundation
+## 1. Required tooling
+
+- [ ] Verify and pin the official Laravel Rust scaffold source and install its supported Rust/Cargo toolchain and required frontend and SQLite/PostgreSQL tooling in the Kata run environment [requirement:1]
+- [ ] Build and start the official scaffold and verify its starter route responds; record the source, versions, commands, and results [requirement:1]
+- [ ] Prepare Kata's isolated check image with the pinned tools and locked dependencies; verify the check policy builds frontend assets and runs the Rust build and tests against the scaffold offline before starting application work [requirement:1]
+
+## 2. Application foundation
 
 - [ ] Scaffold the official Laravel Rust full-stack application with routes, validation, configuration, and a documented start/test command [requirement:1]
 - [ ] Add Inertia React and Vite asset delivery served from the Rust application [requirement:1]
