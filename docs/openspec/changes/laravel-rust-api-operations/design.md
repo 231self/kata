@@ -1,0 +1,9 @@
+## Design
+
+Implement in Laravel Rust under `laravel-rust/` using the framework routes, validation, models, migrations, and `#[laravel::test]` HTTP tests described in `/opt/starter/.agents/skills/` and `/opt/cargo-vendor/laravel-rust/docs`. Do not copy parameter names or validation from FastAPI code; preserve the dashboard's JSON contract and status codes. Use the configured SQLite/PostgreSQL database; no ad hoc files for workflow state.
+
+Flow routes validate graph id, unique node ids, entry node, edge endpoints, terminal reachability, budgets within the existing bounds, and 128 KiB payload size. `POST /api/feature-flows/validate` returns the checked graph. `POST /api/feature-flows` takes `{graph, expected_version}`, writes version `expected_version + 1`, and returns 409 on version mismatch. Flow reads come from the discovery slice.
+
+Recovery routes validate continuation inputs, source-run status, saved candidate/sealed evidence where required, project policy and base commitment, and idempotency request ids. `proceed` and `retry-feature` return 202 `{id}` and persist a new linked run with lineage and fresh checks/reviews. `stop` transitions active runs to stopping/stopped and cancels pending approvals; stopping a terminal run or unknown run is an explicit error. `discard-changes` only works after a stopped run and records the event. Single `DELETE /api/runs/{run_id}` and bulk `POST /api/runs/delete` remove only terminal runs and return deleted/skipped results. `POST /api/runs/{run_id}/feedback` validates and stores feedback.
+
+`GET /api/runs/{run_id}/feature-patch` serves the verified candidate patch only after validating stored digest, candidate, patch size, and path, with explicit 404/409 responses when unavailable. Tests use disposable SQLite and deterministic fixture state; assert status codes, response bodies, persisted rows, lineage, and that rejected operations do not mutate state. Do not scan source text.

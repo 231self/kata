@@ -1,0 +1,11 @@
+## Design
+
+Implement only in Laravel Rust under `laravel-rust/`, following `/opt/starter/.agents/skills/` and `/opt/cargo-vendor/laravel-rust/docs`. Keep handlers thin and put workflow transitions and persistence in domain actions using the framework models and transactions. Do not use FastAPI, DBOS, SQLAlchemy, raw SQLite files, or crates absent from the offline Cargo vendor.
+
+`POST /api/features` accepts the existing dashboard payload (`project`, `runner`, `flow_id`, `flow_version`, `run_in`, `expected_base_sha`, `openspec` or `spec`, optional `node_models`, `super_god_mode`, `god_mode`, `execution`) and returns 202 `{id}`. Validate selected flow/build nodes, registered project, base commitment, OpenSpec digest, runner availability, allowed execution mode, and node models before creating state. Reject stale base/policy or changed flow with 409 and invalid input with 422. Persist a run with lineage/title inputs and advance it through the workflow engine until it reaches a gate, failure, or completion.
+
+Runner, check, and handoff effects are dependencies of the workflow service. Production uses configured adapters and must return an explicit failure when one is unavailable. Under an explicit test-only environment setting, an HTTP integration test may use a deterministic local fixture so checks/reviews reach waiting approval consistently; requests still use the real router, handlers, database, and workflow state. Do not simulate routes or intercept responses.
+
+Approvals validate the run id, approval id, pending status, approved flag, actor, reason, and optional handoff `patch|apply|commit|pr`. A handoff is valid only for an approved outcome of the current baseline and project fingerprint; `pr` requires a configured repository and `commit` follows the project base rules. Record decisions transactionally. For accepted `apply` or `commit`, update only tasks mapped to the accepted requirement without changing requirement text; record the outcome, spec progress, and handoff result so `GET /outcome` returns them. Conflicts return 409. Tests use temporary project/checkout/repository fixtures and disposable SQLite.
+
+The offline browser check must remain green; do not weaken it.

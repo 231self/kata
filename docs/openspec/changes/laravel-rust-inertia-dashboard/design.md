@@ -6,4 +6,4 @@ The check image preinstalls the locked Laravel Rust npm dependencies and system 
 
 The browser suite must use the real same-origin Rust HTTP routes and durable SQLite state. It may use deterministic runner, check, and handoff fixtures so the test is repeatable offline, but it must not call `page.route` or intercept or replace API responses. Source-string scans of React files are not browser coverage, and the browser check must fail if the workflow test does not run or cannot complete. The baseline browser smoke test only proves the Inertia page and assets load; the dashboard change must replace it with workflow coverage while keeping the same configured check.
 
-Complete `laravel-rust-workflow-api` before starting this change. A page that displays controls but calls routes the Rust application does not serve is not parity.
+Complete the `laravel-rust-api-discovery`, `laravel-rust-api-run-reads`, `laravel-rust-api-run-lifecycle`, `laravel-rust-api-operations`, and `laravel-rust-api-postgres-parity` changes before starting this change. A page that displays controls but calls routes the Rust application does not serve is not parity.

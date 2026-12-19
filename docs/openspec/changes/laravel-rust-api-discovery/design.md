@@ -1,0 +1,9 @@
+## Design
+
+Implement this slice only in the official Laravel Rust application under `laravel-rust/`. Read `/opt/starter/.agents/skills/writing-laravel-rust-apps`, `database-and-models`, `validation-and-input`, and `testing-laravel-rust-apps`, and the installed framework docs under `/opt/cargo-vendor/laravel-rust/docs`. Use Laravel Rust routes, typed handlers, `Valid`/`Query` input, and `#[laravel::test]` HTTP tests. Do not copy FastAPI, DBOS, or SQLAlchemy code or add crates missing from the offline Cargo vendor.
+
+The registry comes from `SDLC_FEATURE_PROJECTS` (JSON mapping project id to the existing Kata project fields) plus registered workspace rows when available. If the configured file is missing or invalid, return 503 with an explicit error; do not silently invent a project from the process directory. Run options compute the current base revision from the configured checkout and `base_branch`. Workspace browsing is bounded to configured roots and rejects traversal and symlinks.
+
+OpenSpec discovery reads `openspec/changes` and `docs/openspec/changes` without following symlinks, excludes `archive`, enforces the existing 250-entry and 32 KiB limits, and returns `{changes:[...]}` or `{digest, requirements:[{id, path, operation, name, markdown}]}`. The digest must match `backend/sdlc_graph/openspec_import.py`: SHA-256 over compact JSON of `[source, requirements]` where `source` is `docs/openspec/changes/{change}` or `openspec/changes/{change}`, and each requirement has id, path, operation, name, markdown in that order. Unknown projects, changes, graphs, and unavailable runners return 404 or 409; invalid input returns 422.
+
+Runner availability reflects configured executables on PATH; model catalogs and feature flow graphs come from configured definitions rather than hard-coded placeholders. Keep existing `/api/version` and `/` behavior.
