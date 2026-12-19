@@ -12,3 +12,4 @@ pub mod testing;
 
 pub use app::{configure, create};
 pub mod workflows;
+pub mod repository;
