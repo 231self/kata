@@ -74,6 +74,33 @@
             "sha256": "137b40a059d9aafe661395b7b56dc57344faddf1f315d195f9d90a15c0237bf6"
           }
         ]
+      },
+      {
+        "name": "Laravel Rust openspec discovery contract",
+        "argv": [
+          "sh",
+          "-c",
+          "cd laravel-rust && python3 contracts/openspec_discovery_contract.py \"$HOME/target/debug/kata-laravel-rust\""
+        ],
+        "timeout": 600,
+        "integrity": [
+          {
+            "path": "laravel-rust/contracts/openspec_discovery_contract.py",
+            "sha256": "5576b7cbea3acaa196b1b5c3057ab8a226e6a970399dbfd07a45dcc4bf884a82"
+          },
+          {
+            "path": "laravel-rust/tests/fixtures/discovery/expected-openspec.json",
+            "sha256": "0fa00332f6a99f65367ba620ee65608221640d3f24aae0ac40a9c68b8c691404"
+          },
+          {
+            "path": "laravel-rust/tests/fixtures/discovery/checkout/docs/openspec/changes/demo-change/specs/demo/spec.md",
+            "sha256": "b54fce75c782cbfcdfe84c8fd814bc9757c609c5127a0e48223c567fe8e2f893"
+          },
+          {
+            "path": "laravel-rust/tests/fixtures/discovery/checkout/docs/openspec/changes/second-change/specs/demo/spec.md",
+            "sha256": "70911ff922ff239350411eb570253c784055ee2b21396322ecdfb3522013f596"
+          }
+        ]
       }
     ]
   }
