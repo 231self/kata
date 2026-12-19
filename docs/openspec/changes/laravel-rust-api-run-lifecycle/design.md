@@ -8,4 +8,4 @@ Runner, check, and handoff effects are dependencies of the workflow service. Pro
 
 Approvals validate the run id, approval id, pending status, approved flag, actor, reason, and optional handoff `patch|apply|commit|pr`. A handoff is valid only for an approved outcome of the current baseline and project fingerprint; `pr` requires a configured repository and `commit` follows the project base rules. Record decisions transactionally. For accepted `apply` or `commit`, update only tasks mapped to the accepted requirement without changing requirement text; record the outcome, spec progress, and handoff result so `GET /outcome` returns them. Conflicts return 409. Tests use temporary project/checkout/repository fixtures and disposable SQLite.
 
-The offline browser check must remain green; do not weaken it.
+Select one requirement per run in the order listed: intake, execution, patch approval, local handoffs, then draft PR. Use an isolated SQLite database and real routes for each slice. The full browser workflow belongs to dashboard verification.

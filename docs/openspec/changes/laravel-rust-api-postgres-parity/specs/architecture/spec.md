@@ -15,4 +15,5 @@ Kata's Laravel Rust workflow API SHALL use the framework's configured database c
 #### Scenario: PostgreSQL verification is explicit and disposable
 - **WHEN** a verifier sets `KATA_TEST_POSTGRES_URL` to a separate disposable PostgreSQL database and runs the opt-in PostgreSQL check
 - **THEN** the script rejects non-PostgreSQL URLs and runs migrations plus the HTTP integration workflow suite against that database
+- **AND** the test bootstrap honors the opt-in connection and asserts through a live query that the actual driver and database are PostgreSQL and the intended disposable database; selecting SQLite makes the PostgreSQL check fail
 - **AND** it does not fall back to a development or production database, and the workflow start, approval, read, recovery, and deletion responses match the SQLite behavior

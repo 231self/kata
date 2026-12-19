@@ -1,6 +1,4 @@
 ## 1. Migration and cutover
 
-- [ ] Add backup-first database/work-root migration with identifier preservation, counts, and artifact/reference verification [requirement:1]
-- [ ] Test migrated history, approvals, outcomes, spec progress, and representative workflow continuation on SQLite and PostgreSQL [requirement:1]
-- [ ] Remove Python backend, standalone frontend server, old dependencies/scripts, and document the single Rust start and operating path [requirement:1]
-- [ ] Update CI to build, lint, and test the Rust application plus migration fixtures [requirement:1]
+- [ ] Build and rehearse backup, migration, verification, and restoration on disposable SQLite and PostgreSQL, including migrated history, approvals, outcomes, spec progress, and continuation [requirement:1]
+- [ ] Prepare and verify the single Rust start path, CI and cutover/restore procedure; remove old runtime entry points and dependencies in the authorized cutover [requirement:2]

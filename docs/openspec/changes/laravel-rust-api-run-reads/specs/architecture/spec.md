@@ -1,26 +1,37 @@
 ## ADDED Requirements
 
-### Requirement: Durable workflow storage and run read routes
-Kata's Laravel Rust application SHALL persist workflow state in the configured SQLite or PostgreSQL database through framework models and migrations, and SHALL serve the dashboard run read and event routes from that state.
+### Requirement: Runs persist across restart and are readable through list, detail, and history
+Kata SHALL store run records through Laravel Rust models and migrations on the configured connection and expose them through `GET /api/runs`, `GET /api/runs/{run_id}`, and `GET /api/runs/history`.
 
 #### Scenario: Persisted runs are listed and inspected
-- **WHEN** a client requests `GET /api/runs`, `GET /api/runs/history`, `GET /api/runs/{run_id}`, `GET /api/runs/{run_id}/chain`, `GET /api/runs/{run_id}/events`, `GET /api/runs/{run_id}/artifacts`, `GET /api/runs/{run_id}/approvals`, `GET /api/runs/{run_id}/feedback`, or `GET /api/runs/{run_id}/outcome`
-- **THEN** the application returns the persisted runs, ordered history, run detail with graph and title, lineage chain, ordered events, artifacts, approvals, feedback, outcome, and spec progress
-- **AND** state survives application recreation and database-backed ordering is deterministic
+- **WHEN** a test writes runs through the application database layer, recreates the application using the same disposable SQLite database, and calls the three routes
+- **THEN** it sees the same IDs, status, graph, and title, deterministic list/history order, 404 for an unknown run, and 422 for an invalid limit
 
-#### Scenario: Live output reads persisted events
-- **WHEN** a client opens `GET /api/runs/{run_id}/runner-output` with or without a cursor
-- **THEN** the application streams persisted events after that cursor as server-sent events and closes the stream for terminal runs
+### Requirement: Run chain, evidence, and outcome are readable from persisted state
+Kata SHALL expose lineage, artifacts, approvals, outcome, changed-file diffs, and spec progress through `/chain`, `/artifacts`, `/approvals`, and `/outcome` under `GET /api/runs/{run_id}`.
 
-#### Scenario: Unknown and invalid reads fail explicitly
-- **WHEN** a client requests an unknown run, uses an invalid limit, or requests an outcome before one exists
-- **THEN** the application returns 404 or 422 with a JSON error and does not return a partial success object
+#### Scenario: A linked run exposes its own evidence and outcome
+- **WHEN** a real HTTP test seeds linked runs and candidate-bound evidence in disposable SQLite
+- **THEN** the routes return the correct chain, run-scoped evidence, outcome, file diff, and spec progress, and return 404 for an unknown run or unavailable outcome or diff
+
+### Requirement: Workflow event history and live runner output use distinct endpoints
+Kata SHALL return ordered persisted workflow events from `/events?after=…` and stream runner output, rather than workflow events, from `/runner-output` under `GET /api/runs/{run_id}`.
+
+#### Scenario: Live output reconnects without replaying delivered records
+- **WHEN** an HTTP test records workflow events and runner output, then reconnects with `Last-Event-ID`
+- **THEN** event history and runner output remain distinct, the stream sends only later output for a valid cursor, and a terminal stream ends
+
+### Requirement: Workspace registration persists safely
+Kata SHALL store validated workspace registrations through the configured database and expose them in project discovery.
 
 #### Scenario: Workspace registration persists safely
 - **WHEN** a client sends `POST /api/feature-workspaces` for a valid path under configured roots
 - **THEN** the application validates the path, stores the registration in the database, and returns the registered `{id,name,draft_pr}` object
-- **AND** traversal, symlink, out-of-root, duplicate, and invalid inputs return an explicit 422 error
+- **AND** real HTTP tests verify discovery after application recreation and a 422 for traversal, symlink, out-of-root, duplicate, or invalid input
 
-#### Scenario: Read routes are tested through real HTTP
-- **WHEN** the integration tests seed disposable SQLite state and call each read route
-- **THEN** they assert response data, ordering, SSE output, persistence across app recreation, and error responses without reading source text or using an external database
+### Requirement: Run feedback can be submitted and read back
+Kata SHALL persist validated feedback through `POST /api/runs/{run_id}/feedback` and return it through `GET` on the same route.
+
+#### Scenario: Feedback remains scoped to its run
+- **WHEN** an HTTP test submits feedback to one of two runs in disposable SQLite
+- **THEN** the post returns 201, only that run returns the feedback, and invalid input or an unknown run returns 422 or 404 without storing a row

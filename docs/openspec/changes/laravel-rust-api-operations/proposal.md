@@ -7,5 +7,5 @@ Discovery, reads, starting runs, and approvals are not enough for the dashboard.
 ## What Changes
 
 - Add flow validation and optimistic-version flow saving routes.
-- Add recovery proceed/retry, stop, discard changes, finished-run deletion, bulk deletion, and feedback routes with durable state and conflict rules.
+- Add recovery proceed/retry, stop, discard changes, finished-run deletion, and bulk deletion routes with durable state and conflict rules.
 - Add verified feature patch download and HTTP integration tests for every operation and its failure cases.

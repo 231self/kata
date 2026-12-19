@@ -1,6 +1,5 @@
 ## 1. Configuration and security parity
 
-- [ ] Centralize and validate Rust configuration for projects, workspace roots, policies, check images, runners, timeouts, allowed hosts, work root, and tracing [requirement:1]
-- [ ] Add trusted-host checks, safe path resolution, artifact boundary enforcement, and approval/workspace validation [requirement:1]
-- [ ] Add runner environment filtering, secret redaction, bounded diagnostics, and offline check enforcement [requirement:1]
-- [ ] Add security tests for host rejection, traversal/symlink paths, secret redaction, and runner environment filtering [requirement:1]
+- [ ] Centralize host and tracing configuration, enforce trusted hosts, and test allowed and rejected HTTP requests [requirement:1]
+- [ ] Validate project/workspace policies, work-root and artifact boundaries, and approval targets; test traversal, symlinks, and invalid targets [requirement:2]
+- [ ] Validate runner/check configuration, enforce filtered environments, timeouts and offline checks, and test bounded, redacted diagnostics with synthetic secrets [requirement:3]

@@ -6,7 +6,7 @@ The Laravel Rust foundation has runtime primitives, but Kata’s delivery behavi
 
 ## What Changes
 
-- Define migrations and models for runs, steps, events, artifacts, approvals, feedback, feature flows, workspace registrations, lineage, and spec progress.
-- Port feature, Bugfix, and demo graphs, OpenSpec intake, planning, implementation, isolated checks, parallel reviews, repair budgets, God mode recovery, approvals, and handoffs.
-- Preserve run history, deletion, outcome reporting, artifacts, events, live-output contracts, and replay-safe continuation semantics.
+- Verify durable step execution, graph validation, fork/join behavior, and replay-safe continuation.
+- Verify the feature, Bugfix, and demo actions and the checks, reviews, repair budgets, and God mode routing that drive them.
+- Leave HTTP contracts and their persistence models to the API changes listed in the design.
 - Keep runner and repository effects behind adapters supplied by the repository/runner change.
