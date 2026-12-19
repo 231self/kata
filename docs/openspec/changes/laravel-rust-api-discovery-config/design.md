@@ -1,0 +1,15 @@
+## Design
+
+Implement only in the official Laravel Rust application under `laravel-rust/`, following the starter skills in `/opt/starter/.agents/skills/` and the installed framework docs in `/opt/cargo-vendor/laravel-rust/docs`. Use Laravel Rust routes, typed handlers, `Valid`/`Query` inputs, and `#[laravel::test]` HTTP feature tests. Do not add crates absent from the offline vendor.
+
+Configuration contract (no other fallback sources are allowed):
+
+- `SDLC_FEATURE_PROJECTS`: absolute path to a JSON object mapping project id to the registry entry already used by Kata (`name`, absolute `checkout`, `base_branch`, `allowed_paths`, `check_image`, `github_repo`, `checks`, optional `workspace_dir`, optional `run_workspaces`). A missing variable, relative path, unreadable file, or invalid entry returns 503. `draft_pr` is true exactly when `github_repo` is non-null, matching the current API. Never default the path relative to the process working directory.
+- `SDLC_FEATURE_WORKSPACE_ROOTS`: colon-separated absolute root directories. If unset, `/api/feature-workspaces/config` returns `{"roots":[]}` and directory browsing returns 409. If set but invalid or unavailable, return 503. Directory browsing canonicalizes the requested path inside a configured root, rejects traversal, hidden path components, symlinks, non-directories, and out-of-root paths with 422, skips hidden entries and symlink entries, caps scanning at 2000 entries/200 folders and reports `limited`, sorts folders case-insensitively, detects `.git` directory or file as `is_checkout`, and returns `{path,parent,folders,is_checkout,limited}`.
+- `KATA_DISCOVERY_CONFIG`: absolute path to JSON `{default_runner, modes, planners, runners:[{id,name,available}], models:{runner:[{id,label,efforts}]}, flows:[WorkflowGraph]}`. Missing or malformed configuration returns 503 for `/api/config`, `/api/graphs`, and runner routes. Model lists and graph arrays are returned exactly from this object, not hard-coded.
+
+Base checkout revision resolution uses the configured checkout and `base_branch` without shell interpolation. It must resolve normal branches, packed refs, and linked Git worktrees; a missing checkout/ref or failed lookup returns 503. Run options always include managed, plus configured `workspace_dir` and `run_workspaces` entries; extra jj workspace discovery is out of scope for this slice.
+
+Exact status codes: unknown project/runner/graph 404; known unavailable runner 409; invalid path/query/body 422; missing or invalid required configuration 503. JSON errors use `{"detail":"..."}`. `/api/health` checks database readiness only and returns 200 `{"status":"ready"}` or 503 `{"detail":"Database unavailable"}`.
+
+Fixed fixtures live under `laravel-rust/tests/fixtures/discovery/`: `projects.template.json` replaces `__CHECKOUT__` with a temporary Git checkout created by the test; `discovery-config.json` is the exact config fixture. Tests set configuration through the test application environment and copy fixtures into temporary directories. Keep `/api/version` and `/` working. The browser check must remain green.

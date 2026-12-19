@@ -1,0 +1,42 @@
+{
+    "change": {
+        "digest": "70c8bebcb104a5c508a98cb99321c9c8a99962caa6b3caff2925527fd8f794bf",
+        "requirements": [
+            {
+                "id": 1,
+                "path": "specs/demo/spec.md",
+                "operation": "ADDED",
+                "name": "Export invoices",
+                "markdown": "### Requirement: Export invoices\n\n#### Scenario: Unicode title\n- **WHEN** the title is \"Café — 支払い\"\n- **THEN** the row is exported"
+            },
+            {
+                "id": 2,
+                "path": "specs/demo/spec.md",
+                "operation": "ADDED",
+                "name": "Download receipt",
+                "markdown": "### Requirement: Download receipt\n\n#### Scenario: Download receipt\n- **WHEN** an operator requests the receipt\n- **THEN** the receipt downloads"
+            }
+        ],
+        "source": "docs/openspec/changes/demo-change"
+    },
+    "preview": {
+        "digest": "dd032311f5f10104028211419b679454d9c49b7443bb2a94b3d2a68f8a22e194",
+        "requirements": [
+            {
+                "id": 1,
+                "path": "provided Markdown",
+                "operation": "ADDED",
+                "name": "Export invoices",
+                "markdown": "### Requirement: Export invoices\n\n#### Scenario: Unicode title\n- **WHEN** the title is \"Café — 支払い\"\n- **THEN** the row is exported"
+            },
+            {
+                "id": 2,
+                "path": "provided Markdown",
+                "operation": "ADDED",
+                "name": "Download receipt",
+                "markdown": "### Requirement: Download receipt\n\n#### Scenario: Download receipt\n- **WHEN** an operator requests the receipt\n- **THEN** the receipt downloads"
+            }
+        ],
+        "source": null
+    }
+}

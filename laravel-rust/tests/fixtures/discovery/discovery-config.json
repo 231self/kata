@@ -1,0 +1,50 @@
+{
+    "default_runner": "pi",
+    "modes": ["demo"],
+    "planners": ["deterministic"],
+    "runners": [
+        { "id": "pi", "name": "Pi", "available": true },
+        { "id": "opencode", "name": "OpenCode", "available": false }
+    ],
+    "models": {
+        "pi": [
+            { "id": "fixture/model", "label": "Fixture Model", "efforts": ["low", "high"] }
+        ],
+        "opencode": []
+    },
+    "flows": [
+        {
+            "id": "fixture-flow",
+            "name": "Fixture Flow",
+            "version": 1,
+            "entry": "start",
+            "max_steps": 10,
+            "max_parallel_depth": 1,
+            "auto_bugfix": false,
+            "god_mode": false,
+            "nodes": {
+                "start": {
+                    "kind": "action",
+                    "label": "Start",
+                    "handler": "fixture",
+                    "join": null,
+                    "max_attempts": 1,
+                    "max_visits": null,
+                    "params": {}
+                },
+                "done": {
+                    "kind": "terminal",
+                    "label": "Done",
+                    "handler": null,
+                    "join": null,
+                    "max_attempts": 1,
+                    "max_visits": null,
+                    "params": {}
+                }
+            },
+            "edges": [
+                { "source": "start", "target": "done", "label": "Finish", "condition": null }
+            ]
+        }
+    ]
+}

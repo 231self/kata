@@ -1,0 +1,17 @@
+{
+    "fixture": {
+        "name": "Fixture Project",
+        "checkout": "__CHECKOUT__",
+        "base_branch": "main",
+        "allowed_paths": ["*"],
+        "check_image": "fixture-check",
+        "github_repo": "owner/fixture",
+        "checks": [
+            {
+                "name": "Fixture check",
+                "argv": ["true"],
+                "timeout": 30
+            }
+        ]
+    }
+}
