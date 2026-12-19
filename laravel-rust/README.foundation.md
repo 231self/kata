@@ -12,6 +12,10 @@ Provision the pinned frontend and Cargo dependencies from the approved offline d
 
 PostgreSQL verification is an explicit separate opt-in: set `KATA_TEST_POSTGRES_URL` to a disposable database separate from development/production and run `scripts/check-postgres.sh`.
 
+## Candidate contract checks
+
+`contracts/discovery_config_contract.py` is a fixed HTTP contract for the configured discovery slice. Its hash is pinned in Kata's `Laravel Rust discovery config contract` candidate-only check, so baseline checks still pass on the old base but every candidate must satisfy the fixture-backed routes, statuses, workspace bounds, worktree refs, and health behavior.
+
 ## Offline browser check
 
 Kata's `Laravel Rust browser` check builds the frontend and the compiled Rust binary offline, then runs `./node_modules/.bin/playwright test tests/browser`. `playwright.config.ts` starts the compiled binary at `http://127.0.0.1:8000` with a fresh disposable SQLite database under `/tmp`, system Chromium (`/usr/bin/chromium`) when present, and test-only application settings. The check image preinstalls Playwright from `package-lock.json` and system Chromium. New browser suites belong in `tests/browser` and must call real same-origin Rust routes; do not intercept or mock API responses in Playwright. The initial smoke test only proves the Inertia page and its local assets render; the dashboard change replaces it with workflow coverage.
