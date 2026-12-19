@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "stack": {
+    "name": "laravel-rust",
+    "root": "laravel-rust",
+    "docs": [
+      "/opt/cargo-vendor/laravel-rust/docs"
+    ],
+    "skills": "/opt/starter/.agents/skills",
+    "forbid": [
+      "FastAPI",
+      "DBOS",
+      "SQLAlchemy",
+      "rusqlite"
+    ]
+  },
+  "architecture": {
+    "routes": [
+      "laravel-rust/src/routes",
+      "laravel-rust/src/http/handlers"
+    ],
+    "domain": [
+      "laravel-rust/src/workflows",
+      "laravel-rust/src/repository.rs"
+    ],
+    "models": [
+      "laravel-rust/src/models",
+      "laravel-rust/database/migrations"
+    ],
+    "contracts": [
+      "laravel-rust/contracts",
+      "laravel-rust/tests/fixtures"
+    ],
+    "tests": [
+      "laravel-rust/tests"
+    ]
+  },
+  "slicing": {
+    "requirements_per_run": 1,
+    "max_routes_per_requirement": 3,
+    "max_changed_files": 8,
+    "stop_after_repeated_blocker": 2,
+    "stop_on_no_change": true
+  },
+  "definition_of_done": {
+    "require": [
+      "real boundary tests with exact responses and statuses",
+      "fixture-backed candidate-only checks",
+      "error and conflict cases"
+    ],
+    "forbid": [
+      "source-text assertions instead of behavior tests",
+      "mocked HTTP routes",
+      "placeholder values or direct file persistence when the framework provides the API"
+    ]
+  },
+  "checks": {
+    "candidate_only": [
+      {
+        "name": "Laravel Rust discovery config contract",
+        "argv": [
+          "sh",
+          "-c",
+          "cd laravel-rust && sh contracts/run_discovery_config_contract.sh"
+        ],
+        "timeout": 600,
+        "integrity": [
+          {
+            "path": "laravel-rust/contracts/run_discovery_config_contract.sh",
+            "sha256": "4437e213b213a8e09b1d97e8bb6e33f7f13e22b662d95ff54c6f3549675eb8aa"
+          },
+          {
+            "path": "laravel-rust/contracts/discovery_config_contract.py",
+            "sha256": "137b40a059d9aafe661395b7b56dc57344faddf1f315d195f9d90a15c0237bf6"
+          }
+        ]
+      }
+    ]
+  }
+}
