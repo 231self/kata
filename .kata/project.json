@@ -80,10 +80,14 @@
         "argv": [
           "sh",
           "-c",
-          "cd laravel-rust && python3 contracts/openspec_discovery_contract.py \"$HOME/target/debug/kata-laravel-rust\""
+          "cd laravel-rust && sh contracts/run_openspec_discovery_contract.sh"
         ],
         "timeout": 600,
         "integrity": [
+          {
+            "path": "laravel-rust/contracts/run_openspec_discovery_contract.sh",
+            "sha256": "d2ea0867cb66a8c52ab7e84f7cb3385ef1c6455777540006bfa4855e4308dfca"
+          },
           {
             "path": "laravel-rust/contracts/openspec_discovery_contract.py",
             "sha256": "5576b7cbea3acaa196b1b5c3057ab8a226e6a970399dbfd07a45dcc4bf884a82"
