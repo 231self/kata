@@ -17,4 +17,6 @@
 /public/hot
 /storage/framework/sessions/
 /target
+/playwright-report
+/test-results
 Thumbs.db
