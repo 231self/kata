@@ -35,6 +35,13 @@ pub fn routes(route: &mut Router) {
     route.post("/runs/{run_id}/stop", runs::stop);
     route.delete("/runs/{run_id}", runs::delete);
     route.post("/runs/{run_id}/feedback", runs::add_feedback);
+    route.post("/runs/{run_id}/proceed", runs::proceed);
+    route.post("/runs/{run_id}/retry-feature", runs::retry_feature);
+    route.post("/runs/{run_id}/discard-changes", runs::discard_changes);
+    route.get("/runs/{run_id}/feature-patch", runs::feature_patch);
+    route.post("/runs/delete", runs::bulk_delete);
+    route.post("/feature-flows/validate", runs::validate_flow);
+    route.post("/feature-flows", runs::save_flow);
     route.post("/features", runs::start_feature);
     route.get("/feature-workspaces/config", workspace_config);
     route.get("/feature-workspaces/directories", directories);

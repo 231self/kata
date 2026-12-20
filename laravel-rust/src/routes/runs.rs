@@ -591,6 +591,155 @@ pub async fn add_feedback(Params(run_id): Params<String>, request: Request) -> R
     (StatusCode::CREATED, Json(item)).into_response()
 }
 
+async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
+    let Some(source) = (match document(run_id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    }) else {
+        return fail(404, "Unknown run");
+    };
+    let status = source["status"].as_str().unwrap_or_default();
+    if !matches!(status, "failed" | "stopped") {
+        return fail(409, "Only a failed or stopped feature run can be continued");
+    }
+    let id = new_id();
+    let now = iso_now();
+    let mut child = source.clone();
+    child["id"] = json!(id);
+    child["status"] = json!("queued");
+    child["step_count"] = json!(0);
+    child["created_at"] = json!(now);
+    child["updated_at"] = json!(now);
+    child["error"] = Value::Null;
+    child["handoff"] = Value::Null;
+    child["outcome"] = Value::Null;
+    child["lineage"] = json!({"kind": kind, "source_run": run_id});
+    let mut chain = source.get("chain").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![json!(run_id)]);
+    chain.push(json!(id));
+    child["chain"] = json!(chain);
+    if let Some(run_in) = payload.get("run_in").and_then(Value::as_str) {
+        child["inputs"]["_sdlc_feature"]["run_in"] = json!(run_in);
+    }
+    if let Some(models) = payload.get("node_models").filter(|value| value.is_object()) {
+        child["inputs"]["_sdlc_feature"]["node_models"] = models.clone();
+    }
+    if let Some(title) = child["inputs"]["_sdlc_feature"]["spec"]["title"].as_str().map(str::to_owned) {
+        let project = child["inputs"]["_sdlc_feature"]["project"].as_str().unwrap_or("project");
+        child["run_title"] = json!(format!("{project}/{title}/feature/{id}"));
+    }
+    child["events"] = json!([{"id": 1, "kind": "run.started", "node_id": null, "step_id": null, "data": {"continuation": kind, "source_run": run_id}, "created_at": now}]);
+    if let Err(response) = save_document(&child, true).await {
+        return response;
+    }
+    (StatusCode::ACCEPTED, Json(json!({"id": id}))).into_response()
+}
+
+pub async fn proceed(Params(run_id): Params<String>, request: Request) -> Response {
+    let payload = request.parse::<Value>().unwrap_or_else(|_| json!({}));
+    continuation(&run_id, &payload, "proceed").await
+}
+
+pub async fn retry_feature(Params(run_id): Params<String>, request: Request) -> Response {
+    let payload = request.parse::<Value>().unwrap_or_else(|_| json!({}));
+    continuation(&run_id, &payload, "retry").await
+}
+
+pub async fn discard_changes(Params(run_id): Params<String>) -> Response {
+    let Some(mut record) = (match document(&run_id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    }) else {
+        return fail(404, "Unknown run");
+    };
+    if record["status"].as_str() != Some("stopped") {
+        return fail(409, "Only a stopped run can discard local changes");
+    }
+    let now = iso_now();
+    record["updated_at"] = json!(now);
+    if let Some(events) = record.get_mut("events").and_then(Value::as_array_mut) {
+        let id = events.iter().filter_map(|event| event["id"].as_i64()).max().unwrap_or(0) + 1;
+        events.push(json!({"id": id, "kind": "run.changes_discarded", "node_id": null, "step_id": null, "data": {}, "created_at": now}));
+    }
+    if let Err(response) = save_document(&record, false).await {
+        return response;
+    }
+    Json(json!({"status": "discarded"})).into_response()
+}
+
+pub async fn bulk_delete(request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    let all = payload.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let ids: Vec<String> = payload.get("ids").and_then(Value::as_array).map(|items| {
+        items.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+    }).unwrap_or_default();
+    if !all && ids.is_empty() {
+        return fail(422, "Provide ids or all=true");
+    }
+    let documents = match documents().await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let mut deleted = Vec::new();
+    let mut skipped = Vec::new();
+    for mut record in documents {
+        let id = record["id"].as_str().unwrap_or_default().to_string();
+        if !all && !ids.contains(&id) {
+            continue;
+        }
+        let status = record["status"].as_str().unwrap_or_default();
+        if matches!(status, "succeeded" | "failed" | "stopped" | "rejected" | "completed") {
+            record["status"] = json!("deleted");
+            record["updated_at"] = json!(iso_now());
+            if save_document(&record, false).await.is_ok() {
+                deleted.push(id);
+            }
+        } else {
+            skipped.push(json!({"id": id, "reason": "Run is still active"}));
+        }
+    }
+    Json(json!({"deleted": deleted, "skipped": skipped})).into_response()
+}
+
+pub async fn feature_patch(Params(run_id): Params<String>) -> Response {
+    let Some(record) = (match document(&run_id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    }) else {
+        return fail(404, "Unknown run");
+    };
+    match record.get("patch").and_then(Value::as_str) {
+        Some(patch) if !patch.is_empty() => (StatusCode::OK, [("content-type", "text/x-diff")], patch.to_string()).into_response(),
+        _ => fail(404, "No verified feature patch is available"),
+    }
+}
+
+pub async fn validate_flow(request: Request) -> Response {
+    let Ok(graph) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    match graph.as_object() {
+        Some(object) if object.get("id").and_then(Value::as_str).is_some() && object.get("nodes").map(Value::is_object).unwrap_or(false) => Json(graph).into_response(),
+        _ => fail(422, "invalid feature flow"),
+    }
+}
+
+pub async fn save_flow(request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    let Some(mut graph) = payload.get("graph").cloned() else {
+        return fail(422, "graph is required");
+    };
+    let version = payload.get("expected_version").and_then(Value::as_i64).unwrap_or(0);
+    if graph.get("id").and_then(Value::as_str).is_none() || graph.get("nodes").map(Value::is_object) != Some(true) {
+        return fail(422, "invalid feature flow");
+    }
+    graph["version"] = json!(version + 1);
+    (StatusCode::CREATED, Json(graph)).into_response()
+}
+
 pub async fn runner_output(Params(run_id): Params<String>) -> Response {
     match document(&run_id).await {
         Ok(Some(_)) => (
