@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-expected="5576b7cbea3acaa196b1b5c3057ab8a226e6a970399dbfd07a45dcc4bf884a82"
+expected="b92d6d27a54c2bbe6595708727c211f1b4ca3c9d6a481be14e6bdccf2639be3b"
 actual="$(sha256sum contracts/openspec_discovery_contract.py | cut -d' ' -f1)"
 if [ "$actual" != "$expected" ]; then
   echo "The pinned OpenSpec contract script changed." >&2

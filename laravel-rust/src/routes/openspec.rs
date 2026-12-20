@@ -14,7 +14,8 @@ use super::api::{fail, registry_for, valid_project_entry};
 const MAX_ENTRIES: usize = 250;
 const MAX_FILE_BYTES: u64 = 32_768;
 const MAX_CHANGE_BYTES: usize = 131_072;
-const MAX_REQUIREMENTS: usize = 12;
+const MAX_CHANGE_REQUIREMENTS: usize = 250;
+const MAX_PREVIEW_REQUIREMENTS: usize = 12;
 
 #[derive(Clone, Serialize)]
 struct Requirement {
@@ -397,7 +398,7 @@ fn read_change_under(root: &Path, change: &str) -> Result<Option<Vec<Requirement
             requirement.id = requirements.len() + 1;
             requirements.push(requirement);
         }
-        if requirements.len() > MAX_REQUIREMENTS {
+        if requirements.len() > MAX_CHANGE_REQUIREMENTS {
             return Err(fail(422, "too many requirements"));
         }
     }
@@ -449,7 +450,7 @@ pub(crate) fn selected(project: &Path, selection: &Value, limit: usize) -> Resul
             return Err(invalid());
         }
         let requirements = parse_requirements(markdown, "provided Markdown", true);
-        if requirements.len() > MAX_REQUIREMENTS {
+        if requirements.len() > MAX_PREVIEW_REQUIREMENTS {
             return Err(invalid());
         }
         json!({"digest":digest(&requirements,None),"requirements":requirements})
@@ -499,7 +500,7 @@ pub async fn preview(request: Request) -> Response {
         return fail(422, "invalid markdown");
     }
     let requirements = parse_requirements(markdown, "provided Markdown", true);
-    if requirements.is_empty() || requirements.len() > MAX_REQUIREMENTS {
+    if requirements.is_empty() || requirements.len() > MAX_PREVIEW_REQUIREMENTS {
         return fail(422, "invalid requirements");
     }
     let digest = digest(&requirements, None);

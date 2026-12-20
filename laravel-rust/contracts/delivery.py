@@ -37,6 +37,7 @@ def fixture(root):
     spec.parent.mkdir(parents=True)
     spec.write_text(
         "## ADDED Requirements\n\n### Requirement: Change message\nThe message SHALL change.\n"
+        "\n### Requirement: Other display\nThe other display SHALL stay readable.\n"
     )
     (change / "tasks.md").write_text(
         "- [ ] Change [requirement:1]\n- [ ] Other [requirement:2]\n"
@@ -399,6 +400,7 @@ def exercise(root):
             ({"execution": "host"}, 422),
             ({"node_models": {"plan": {"model": "x"}}}, 422),
             ({"openspec": dict(selection, digest="stale")}, 409),
+            ({"openspec": dict(selection, requirements=[1, 2])}, 422),
         ]:
             post("/api/features", dict(data, **change), code)
         assert request("/api/runs") == initial

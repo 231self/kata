@@ -20,6 +20,11 @@ Kata's Laravel Rust application SHALL list, parse, and digest OpenSpec requireme
 - **AND** missing or extra fields, malformed JSON, empty Markdown, invalid UTF-8, oversized Markdown, or more than 12 requirements return 422
 
 #### Scenario: OpenSpec limits and symlink rules are enforced
+- **WHEN** a repository change contains up to 250 requirements within the byte and path limits
+- **THEN** all requirements retain their source-order IDs and the digest covers the whole change; delivery selects one requirement per run
+- **AND** a repository change with 251 requirements returns 422
+
+#### Scenario: Unsafe change paths are rejected
 - **WHEN** a change contains symlinked checkout components, change directories, capability directories, or `spec.md`, or exceeds directory/file/requirement limits
 - **THEN** the application returns 422 without following links or silently skipping invalid entries
 - **AND** hashing runs inside the application without invoking Python, `sha256sum`, or other external hashing commands

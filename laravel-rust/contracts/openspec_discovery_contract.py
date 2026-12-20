@@ -1,8 +1,8 @@
-#!/usr/bin/env python3
 """Fixed HTTP contract for the OpenSpec discovery slice."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -169,6 +169,23 @@ def main() -> None:
             request("/api/feature-spec/openspec-preview", 422, method="POST", payload={"markdown": oversized})
             too_many = "\n".join(f"### Requirement: R{index}" for index in range(1, 14))
             request("/api/feature-spec/openspec-preview", 422, method="POST", payload={"markdown": too_many})
+
+            source = "docs/openspec/changes/large"
+            endpoint = "/api/feature-projects/fixture/openspec/large"
+            for capability, first, last in (("a", 1, 22), ("b", 23, 250)):
+                spec = checkout / source / "specs" / capability / "spec.md"
+                spec.parent.mkdir(parents=True)
+                spec.write_text("## ADDED Requirements\n" + "".join(
+                    f"### Requirement: R{i}\nBody {i}\n" for i in range(first, last + 1)
+                ))
+            large = request(endpoint, 200)
+            rows = large["requirements"]
+            equal([(r["id"], r["name"]) for r in rows], [(i, f"R{i}") for i in range(1, 251)], "global IDs")
+            equal(rows[22]["path"], "specs/b/spec.md", "second capability")
+            canonical = [{key: row[key] for key in ("id", "path", "operation", "name", "markdown")} for row in rows]
+            equal(large["digest"], hashlib.sha256(json.dumps([source, canonical]).encode()).hexdigest(), "large digest")
+            spec.write_text(spec.read_text() + "### Requirement: R251\nBody 251\n")
+            request(endpoint, 422)
 
         print("symlink and oversized file session")
         with server(env):

@@ -20,6 +20,10 @@ test('serves a working same-origin Inertia page offline', async ({ page }) => {
     await page.getByRole('button', {name:'Import OpenSpec change'}).click();
     await page.getByLabel('Existing OpenSpec change').selectOption('message');
     await page.getByRole('checkbox', {name:/Change message/}).check();
+    await expect(page.getByRole('checkbox', {name:/Other display/})).toBeDisabled();
+    await page.getByRole('button', {name:'Clear selection'}).click();
+    await expect(page.getByRole('checkbox', {name:/Other display/})).toBeEnabled();
+    await page.getByRole('checkbox', {name:/Change message/}).check();
     await page.getByRole('button', {name:'Start feature'}).click();
     await expect(page.getByTestId('run-status')).toContainText('Awaiting approval', {timeout:15000});
     await page.getByText('Live output', {exact:true}).first().click();

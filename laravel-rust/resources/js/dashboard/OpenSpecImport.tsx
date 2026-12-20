@@ -3,7 +3,6 @@ import { Play } from "lucide-react";
 import { api, type OpenSpecChange, type OpenSpecSelection } from "./api";
 import { maxDocumentBytes, readOpenSpecDraft, writeOpenSpecDraft, type OpenSpecDraft } from "./openSpecDraft";
 
-const maxRequirements = 12;
 
 interface ImportActions {
   busy: boolean;
@@ -202,24 +201,20 @@ function RequirementPicker({ data, busy, launchBlocker, initialPicked = [], onSe
   onSelectionChange?: (ids: number[]) => void;
   onPick: (ids: number[]) => void;
 }) {
-  const [picked, setPicked] = useState(() => initialPicked.filter((id) => data.requirements.some((item) => item.id === id)));
+  const [picked, setPicked] = useState(() => initialPicked.length === 1 && data.requirements.some((item) => item.id === initialPicked[0]) ? initialPicked : []);
   function select(ids: number[]) {
     setPicked(ids);
     onSelectionChange?.(ids);
   }
   return <form onSubmit={(event) => {
     event.preventDefault();
-    if (picked.length && !busy && !launchBlocker) onPick(picked);
+    if (picked.length === 1 && !busy && !launchBlocker) onPick(picked);
   }}>
     <fieldset disabled={busy} className="openspec-requirements">
       <legend>Requirements to deliver</legend>
       <div className="feature-intake-actions">
-        <span className="feature-note" role="status">{picked.length} of {data.requirements.length} selected · Up to {maxRequirements} per run</span>
+        <span className="feature-note" role="status">{picked.length} of {data.requirements.length} selected · One requirement per run</span>
         <div className="openspec-selection-actions">
-          {data.requirements.length <= maxRequirements && <button type="button" className="button quiet-button"
-            disabled={picked.length === data.requirements.length} onClick={() => select(data.requirements.map(({ id }) => id))}>
-            Select all
-          </button>}
           <button type="button" className="button quiet-button" disabled={!picked.length} onClick={() => select([])}>Clear selection</button>
         </div>
       </div>
@@ -227,8 +222,8 @@ function RequirementPicker({ data, busy, launchBlocker, initialPicked = [], onSe
         {data.requirements.map(({ id, name, path, operation, markdown }) => {
           const checked = picked.includes(id);
           return <li key={id}>
-            <label><input type="checkbox" checked={checked} disabled={!checked && picked.length >= maxRequirements}
-              onChange={() => select(checked ? picked.filter((value) => value !== id) : [...picked, id])} />
+            <label><input type="checkbox" checked={checked} disabled={!checked && picked.length === 1}
+              onChange={() => select(checked ? [] : [id])} />
               {name} <span>{operation} · {path}</span>
             </label>
             <details><summary>View requirement</summary><pre>{markdown}</pre></details>

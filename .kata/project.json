@@ -95,7 +95,7 @@
           },
           {
             "path": "laravel-rust/contracts/delivery.py",
-            "sha256": "0cdd4c48991f3c7a3fac64da494f13496a4b274bd98abba8b50c410865d1d83a"
+            "sha256": "4df5631b78f28b71576417e25da3d5ec79ae116a9888cdb94c927b49c0094a88"
           },
           {
             "path": "laravel-rust/contracts/browser_server.py",
@@ -103,7 +103,7 @@
           },
           {
             "path": "laravel-rust/tests/browser/smoke.spec.ts",
-            "sha256": "3395d91b5344080c4eba98109729e0e21422c9207e91760ef9eddd74c8f96a67"
+            "sha256": "ca6667c2db3250d5cbd2613508dc94952de0c7535fc719e15cc219e531030e96"
           },
           {
             "path": "laravel-rust/playwright.config.ts",
@@ -141,11 +141,11 @@
         "integrity": [
           {
             "path": "laravel-rust/contracts/run_openspec_discovery_contract.sh",
-            "sha256": "d2ea0867cb66a8c52ab7e84f7cb3385ef1c6455777540006bfa4855e4308dfca"
+            "sha256": "c2da04459ef9e08fcc32f0e5b052e3e78b91d1c0aab7eeedc1d879f77dd11be6"
           },
           {
             "path": "laravel-rust/contracts/openspec_discovery_contract.py",
-            "sha256": "5576b7cbea3acaa196b1b5c3057ab8a226e6a970399dbfd07a45dcc4bf884a82"
+            "sha256": "b92d6d27a54c2bbe6595708727c211f1b4ca3c9d6a481be14e6bdccf2639be3b"
           },
           {
             "path": "laravel-rust/tests/fixtures/discovery/expected-openspec.json",
