@@ -14,7 +14,7 @@ test('serves a working same-origin Inertia page offline', async ({ page }) => {
     await page.goto('/', { waitUntil: 'domcontentloaded' });
 
     await expect(page.locator('main')).toBeVisible();
-    await expect(page.locator('body')).toContainText('Laravel Rust v');
+    await expect(page.locator('body')).toContainText('Kata');
     expect(failedLocalRequests).toEqual([]);
     expect(pageErrors).toEqual([]);
 });
