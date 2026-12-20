@@ -112,6 +112,9 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
     else {
         return Ok("stop".into());
     };
+    if finish_stop(&before).await? {
+        return Ok("stop".into());
+    }
     let steps = before["steps"].as_array().unwrap();
     if let Some(previous) = steps.get(index) {
         if previous["node_id"] != node {
@@ -195,6 +198,9 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
     .map_err(std::io::Error::other)?;
     let (mut record, result) = result;
     let passed = result.is_ok();
+    if node == "review_join" || (!passed && matches!(node, "acceptance" | "maintainability")) {
+        update_blockers(&mut record);
+    }
     activity(
         &mut record,
         node,
@@ -294,16 +300,84 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         events.push(json!({"id":events.len()+1,"node_id":null,"step_id":null,"kind":"run.finished","data":{"status":"failed"},"created_at":now}));
     }
     record["updated_at"] = json!(now);
-    if !passed && route == "stop" && record["inputs"]["_sdlc_feature"]["god_mode"] == true {
-        if let Some(child) = recheck_child(&mut record) {
-            save_recovery(&started, &record, &child).await?;
-            return Ok(route.into());
+    let recovery = (!passed && route == "stop" && record["inputs"]["_sdlc_feature"]["god_mode"] == true)
+        .then(|| recheck_child(&mut record))
+        .flatten();
+    let saved = match recovery {
+        Some(child) => save_recovery(&started, &record, &child).await,
+        None => replace(&started, &record)
+            .await
+            .map_err(|_| std::io::Error::other("Run write conflict").into()),
+    };
+    if let Err(error) = saved {
+        if let Ok(Some(current)) = document(id).await {
+            if finish_stop(&current).await? || current["status"] == "stopped" {
+                return Ok("stop".into());
+            }
+        }
+        return Err(error);
+    }
+    Ok(route.to_owned())
+}
+
+fn update_blockers(record: &mut Value) {
+    let previous = &record["_blockers"];
+    let mut open = serde_json::Map::new();
+    let mut missing = Vec::new();
+    for role in ["acceptance", "maintainability"] {
+        let report = &record["reviews"][role];
+        if report["candidate"] != record["candidate"] || report["reviewer"] != role {
+            missing.push(role);
+            continue;
+        }
+        for finding in report["findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let key = digest(finding.split_whitespace().collect::<Vec<_>>().join(" "));
+            let prior = &previous["open"][&key];
+            let count = prior["count"].as_u64().unwrap_or(0) + u64::from(prior["candidate"] != record["candidate"]);
+            let item = open.entry(key).or_insert_with(
+                || json!({"finding":finding,"candidate":record["candidate"],"count":count,"reviewers":[]}),
+            );
+            let reviewers = item["reviewers"].as_array_mut().unwrap();
+            if !reviewers.contains(&json!(role)) {
+                reviewers.push(json!(role))
+            }
         }
     }
-    replace(&started, &record)
+    let mut resolved = previous["resolved"].as_u64().unwrap_or(0);
+    if let Some(old) = previous["open"].as_object() {
+        for (key, item) in old {
+            if !missing.is_empty() {
+                open.entry(key.clone()).or_insert_with(|| item.clone());
+            } else if !open.contains_key(key) {
+                resolved += 1
+            }
+        }
+    }
+    let recurring = open.values().filter(|v| v["count"].as_u64().unwrap_or(0) > 1).count();
+    record["blockers"] = json!({"commit_sha":record["candidate"],"open":open.len(),"resolved":resolved,"recurring":recurring,"partial_reviewers":missing});
+    record["_blockers"] = json!({"open":open,"resolved":resolved});
+}
+
+async fn finish_stop(before: &Value) -> laravel::Result<bool> {
+    if before["status"] != "stopping" {
+        return Ok(false);
+    }
+    let mut record = before.clone();
+    let now = iso_now();
+    record["status"] = json!("stopped");
+    record["updated_at"] = json!(now);
+    record.as_object_mut().unwrap().remove("_active_step");
+    let events = record["events"].as_array_mut().unwrap();
+    events.push(json!({"id":events.len()+1,"node_id":before["_active_step"]["node"],"step_id":before["_active_step"]["id"],"kind":"run.finished","data":{"status":"stopped"},"created_at":now}));
+    replace(before, &record)
         .await
-        .map_err(|_| std::io::Error::other("Run write conflict"))?;
-    Ok(route.to_owned())
+        .map_err(|_| std::io::Error::other("Stop conflict"))?;
+    Ok(true)
 }
 
 fn recheck_child(parent: &mut Value) -> Option<Value> {
@@ -356,6 +430,7 @@ fn recheck_child(parent: &mut Value) -> Option<Value> {
         "lineage":{"kind":"proceed","source_run":parent["id"]},"chain":chain,"god_event":action,
         "_recheck":parent["candidate"],"_patch":parent["_patch"],"candidate":parent["candidate"],"_files":parent["_files"],
         "_decisions":parent["_decisions"].as_array().cloned().unwrap_or_default(),
+        "_blockers":parent["_blockers"],
         "_blocker_limit":parent["_blocker_limit"],"_blocker_count":parent["_blocker_count"],"_plan":parent["_plan"],
         "step_count":0,"steps":[],"approvals":[],"artifacts":[],"feedback":[],
         "events":[{"id":1,"kind":"run.started","node_id":null,"step_id":null,"data":action,"created_at":now}]});
@@ -775,24 +850,24 @@ mod checkout_tests {
 }
 
 fn bounded(mut command: Command, input: Vec<u8>) -> Result<Vec<u8>> {
+    use std::io::Seek;
+    let mut stdin = tempfile::tempfile().map_err(|_| "Runner input unavailable")?;
+    stdin
+        .write_all(&input)
+        .and_then(|_| stdin.rewind())
+        .map_err(|_| "Cannot prepare runner input")?;
     let mut child = command
-        .stdin(Stdio::piped())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "Adapter unavailable")?;
-    let mut stdin = child.stdin.take().unwrap();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
     let mut bytes = vec![];
     let read = child.stdout.take().unwrap().take(2_000_001).read_to_end(&mut bytes);
     if bytes.len() > 2_000_000 {
         let _ = child.kill();
     }
-    if !child.wait().is_ok_and(|s| s.success())
-        || read.is_err()
-        || bytes.len() > 2_000_000
-        || !matches!(writer.join(), Ok(Ok(())))
-    {
+    if !child.wait().is_ok_and(|s| s.success()) || read.is_err() || bytes.len() > 2_000_000 {
         return Err("Runner failed or exceeded limits");
     }
     Ok(bytes)
@@ -1293,14 +1368,16 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
                 8192,
                 check["timeout"].as_u64().unwrap_or(600),
             ) {
-                record["_diagnostic"] = json!({"check":check["name"],"detail":detail});
-                if detail == "Check timeout" || detail.starts_with("Check interrupted (") {
-                    return Err("Check execution interrupted");
-                }
-                if !detail.starts_with("Offline check failed (") {
-                    return Err("Check infrastructure unavailable");
-                }
-                return Err("Offline check failed");
+                // Check output may contain credentials or source data. Persist only the classification.
+                let reason = if detail == "Check timeout" || detail.starts_with("Check interrupted (") {
+                    "Check execution interrupted"
+                } else if detail.starts_with("Offline check failed (") {
+                    "Offline check failed"
+                } else {
+                    "Check infrastructure unavailable"
+                };
+                record["_diagnostic"] = json!({"check":check["name"],"detail":reason});
+                return Err(reason);
             }
             evidence.push(json!({"name":text(&check["name"])?,"candidate":revision,"passed":true}));
         }

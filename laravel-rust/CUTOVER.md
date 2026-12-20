@@ -48,6 +48,11 @@ when the destination may already have changed. Interrupted runner actions
 also require inspection and an explicit retry. Internal workflow steps can
 resume from the last saved step. Approval deadlines are checked when reading
 a run or submitting a decision. History lists show expiry without writing.
+Workers sharing this directory run one offline check at a time. A stop
+request during a feature action shows `stopping` until the worker finishes
+the isolated action and discards its result. Only then can changes be discarded.
+Check failures expose the check name and failure category. Keep raw output
+private when reproducing a failed check.
 
 ## Backup and rehearsal
 

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const MAX_REPAIR_VISITS: u32 = 6;
 pub const MAX_GOD_ATTEMPTS: u32 = 3;
@@ -199,10 +199,7 @@ impl Run {
             !evidence.commit.trim().is_empty()
                 && evidence.commit != self.baseline
                 && !evidence.changed_paths.is_empty()
-                && evidence
-                    .changed_paths
-                    .iter()
-                    .all(|path| !path.trim().is_empty())
+                && evidence.changed_paths.iter().all(|path| !path.trim().is_empty())
         })
     }
 
@@ -275,15 +272,8 @@ impl Run {
         if self.status == Status::Deleted {
             return;
         }
-        self.planned_specs = specs
-            .iter()
-            .filter(|spec| !spec.trim().is_empty())
-            .cloned()
-            .collect();
-        self.event(
-            "planned",
-            json!({ "planned_specs": self.planned_specs }),
-        );
+        self.planned_specs = specs.iter().filter(|spec| !spec.trim().is_empty()).cloned().collect();
+        self.event("planned", json!({ "planned_specs": self.planned_specs }));
         self.persist();
     }
 
@@ -360,10 +350,7 @@ impl Run {
         self.event("implementation", json!({ "passed": true }));
 
         if !checks_pass {
-            self.fail_stage(
-                "checks",
-                json!({ "stage": "checks", "passed": false }),
-            );
+            self.fail_stage("checks", json!({ "stage": "checks", "passed": false }));
             return false;
         }
         self.steps.push(Step {
@@ -521,20 +508,22 @@ impl Run {
             && resolution != Some(failed_evidence.to_string().as_str())
             && changed_paths.is_some_and(|paths| {
                 !paths.is_empty()
-                    && paths.iter().all(|path| {
-                        path.as_str().is_some_and(|value| !value.trim().is_empty())
-                    })
+                    && paths
+                        .iter()
+                        .all(|path| path.as_str().is_some_and(|value| !value.trim().is_empty()))
             })
             && strategy_valid;
         if !valid {
-            self.event("repair_rejected", json!({ "stage": stage, "reason": "invalid_evidence" }));
+            self.event(
+                "repair_rejected",
+                json!({ "stage": stage, "reason": "invalid_evidence" }),
+            );
             return false;
         }
         self.repair_budget -= 1;
         self.artifacts[blocker_index]["status"] = Value::String("repair_attempted".into());
         self.artifacts[blocker_index]["attempts"] = json!(attempts + 1);
-        self.artifacts[blocker_index]["resolution"] =
-            resolution.map(Value::from).unwrap_or(Value::Null);
+        self.artifacts[blocker_index]["resolution"] = resolution.map(Value::from).unwrap_or(Value::Null);
         self.artifacts.push(json!({
             "type": "repair_evidence",
             "stage": stage,
@@ -569,10 +558,7 @@ impl Run {
             let signature = self.last_failure.clone();
             if signature.is_some() && self.god_last_failure == signature {
                 self.status = Status::Stopped;
-                self.event(
-                    "god_mode_stopped",
-                    json!({ "reason": "same_failure_after_attempt" }),
-                );
+                self.event("god_mode_stopped", json!({ "reason": "same_failure_after_attempt" }));
                 self.persist();
                 return;
             }
@@ -628,9 +614,7 @@ impl Run {
     fn handoff_allowed(&self, name: &str) -> bool {
         match self.kind.as_str() {
             "feature" => match name {
-                "merge" => {
-                    self.inputs.get("clean_workspace").and_then(Value::as_bool) == Some(true)
-                }
+                "merge" => self.inputs.get("clean_workspace").and_then(Value::as_bool) == Some(true),
                 "create-pr" => self
                     .inputs
                     .get("github_repo")
@@ -640,9 +624,7 @@ impl Run {
                 _ => false,
             },
             "bugfix" => match name {
-                "merge" => {
-                    self.inputs.get("clean_workspace").and_then(Value::as_bool) == Some(true)
-                }
+                "merge" => self.inputs.get("clean_workspace").and_then(Value::as_bool) == Some(true),
                 "create-pr" => self
                     .inputs
                     .get("github_repo")
@@ -687,11 +669,9 @@ impl Run {
         let progress: BTreeSet<&String> = self.spec_progress.iter().collect();
         let unique: BTreeSet<&String> = specs.iter().collect();
         if unique.len() != specs.len()
-            || specs.iter().any(|spec| {
-                !planned.contains(spec)
-                    || !requirements.contains(spec)
-                    || progress.contains(spec)
-            })
+            || specs
+                .iter()
+                .any(|spec| !planned.contains(spec) || !requirements.contains(spec) || progress.contains(spec))
         {
             return false;
         }
@@ -808,10 +788,7 @@ impl Run {
         next.lineage.push(self.id.clone());
         next.artifacts
             .retain(|artifact| artifact.get("type").and_then(Value::as_str) != Some("outcome"));
-        next.event(
-            "continued",
-            json!({ "parent": self.id, "parent_event_offset": offset }),
-        );
+        next.event("continued", json!({ "parent": self.id, "parent_event_offset": offset }));
         next
     }
 }
@@ -877,12 +854,7 @@ impl RunStore {
         Ok((run, result))
     }
 
-    pub fn execute(
-        &self,
-        id: &str,
-        checks_pass: bool,
-        reviews: &[bool],
-    ) -> std::io::Result<(Run, bool)> {
+    pub fn execute(&self, id: &str, checks_pass: bool, reviews: &[bool]) -> std::io::Result<(Run, bool)> {
         self.mutate(id, |run| run.execute(checks_pass, reviews))
     }
 
@@ -894,12 +866,7 @@ impl RunStore {
         self.mutate(id, |run| run.repair(evidence))
     }
 
-    pub fn handoff(
-        &self,
-        id: &str,
-        name: &str,
-        specs: &[String],
-    ) -> std::io::Result<(Run, bool)> {
+    pub fn handoff(&self, id: &str, name: &str, specs: &[String]) -> std::io::Result<(Run, bool)> {
         self.mutate(id, |run| run.handoff(name, specs))
     }
 
@@ -908,8 +875,7 @@ impl RunStore {
     }
 
     pub fn plan_specs(&self, id: &str, specs: &[String]) -> std::io::Result<Run> {
-        self.mutate(id, |run| run.plan_specs(specs))
-            .map(|(run, ())| run)
+        self.mutate(id, |run| run.plan_specs(specs)).map(|(run, ())| run)
     }
 
     pub fn record_implementation(

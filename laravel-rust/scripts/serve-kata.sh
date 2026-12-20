@@ -19,6 +19,8 @@ test -r "$SDLC_FEATURE_PROJECTS"
 test -r "$KATA_DISCOVERY_CONFIG"
 export QUEUE_CONNECTION=database WORKFLOW_STORE=database INERTIA_SSR=false APP_DEBUG=false
 export APP_ENV=production
+export SDLC_ALLOWED_HOSTS="${SDLC_ALLOWED_HOSTS-127.0.0.1,localhost,[::1]}"
+export OTEL_SDK_DISABLED="${OTEL_SDK_DISABLED:-true}"
 "$KATA_RUST_BINARY" queue:work --sleep=1 &
 worker=$!
 "$KATA_RUST_BINARY" &

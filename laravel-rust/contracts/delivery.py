@@ -1,6 +1,7 @@
 """Exercise the compiled HTTP server and database queue worker offline."""
 
 import base64
+import fcntl
 import hashlib
 import itertools
 import json
@@ -9,6 +10,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -87,6 +89,7 @@ assert mount.endswith(':/source:ro')
 os.chdir(mount.split(':')[0])
 cmd=a[a.index('kata-check')+1:]
 if cmd==['sh','check'] and open('src/message').read().strip()=='interrupted':
+    print('TOKEN=private-test-credential',file=sys.stderr)
     sys.exit(137)
 os.execvp(cmd[0],cmd)
 """,
@@ -108,6 +111,14 @@ assert 'SECRET' not in os.environ
 data=json.load(sys.stdin)
 assert data['node']==os.path.basename(sys.argv[0])
 title = data['spec']['title']
+if title=='stop-active' and data['node']=='implement':
+    import pathlib,time
+    root=pathlib.Path(sys.argv[0]).parent
+    (root/'started').touch()
+    for _ in range(500):
+        if (root/'release').exists(): break
+        time.sleep(.02)
+    else: sys.exit(1)
 patch = 'diff --git a/src/message b/src/message\n--- a/src/message\n+++ b/src/message\n@@ -1 +1 @@\n-before\n+after\n'
 if title in ('repair','supervised','proposal','stale-plan','repeat') and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
 if data['node']=='supervisor':
@@ -286,6 +297,8 @@ def exercise(root):
         )
     ):
         request("/api/runs", 401)
+        request("/api/health", 200)
+        request("/api/health", 401, method="POST", payload={})
         request(
             "/api/runs/missing/approvals/missing",
             401,
@@ -366,6 +379,8 @@ def exercise(root):
         registration = {"path": str(workspace), "name": "Extra " + suffix}
         folder = root / "ordinary"
         folder.mkdir()
+        for unsafe in (root / "ordinary" / ".." / "extra", root.parent):
+            post("/api/feature-workspaces", dict(registration, path=str(unsafe)), 422)
         post("/api/feature-workspaces", dict(registration, path=str(folder)), 422)
         workspace.chmod(0o777)
         post("/api/feature-workspaces", registration, 422)
@@ -426,6 +441,10 @@ def exercise(root):
             "expected_sha256": loaded["sha256"],
         }
         post(workspace_api + "/contract", dict(save, expected_base_sha="old"), 409)
+        with workspace_contract.open() as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            post(workspace_api + "/contract", save, 409)
+            assert workspace_contract.read_text() == original
         post(workspace_api + "/contract", save, 200)
         post(
             workspace_api + "/contract", dict(save, contract=json.loads(original)), 409
@@ -530,7 +549,33 @@ def exercise(root):
                     run_id,
                 ),
             )
-    work()
+    with server(env):
+        active_path = (
+            "/api/runs/"
+            + post(
+                "/api/features",
+                dict(blocked, spec=dict(blocked["spec"], title="stop-active")),
+            )["id"]
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(work)
+            try:
+                for _ in range(1200):
+                    if (root / "started").exists() or worker.done():
+                        break
+                    time.sleep(0.02)
+                assert (root / "started").exists()
+                assert post(active_path + "/stop", {})["status"] == "stopping"
+                post(active_path + "/discard-changes", {}, 409)
+            finally:
+                (root / "release").touch()
+            worker.result()
+        stopped = request(active_path)
+        assert stopped["status"] == "stopped" and not stopped["approvals"]
+        assert [e["kind"] for e in stopped["events"][-2:]] == [
+            "run.stop_requested",
+            "run.finished",
+        ]
     with server(env):
         exhausted = request(limited_run)
         if env["DB_CONNECTION"] == "sqlite":
@@ -554,6 +599,9 @@ def exercise(root):
         interrupted_chain = request(interrupted + "/chain")["runs"]
         assert len(interrupted_chain) == 2
         second = request("/api/runs/" + interrupted_chain[1]["id"])
+        assert "private-test-credential" not in json.dumps(
+            [second, request(interrupted)]
+        )
         assert second["candidate"] == request(interrupted)["candidate"]
         assert [step["node_id"] for step in second["steps"]] == ["checks"]
         assert (
@@ -612,6 +660,11 @@ def exercise(root):
             wrong + "/approvals"
         )
         chain = request(wrong + "/chain")["runs"]
+        assert "acceptance" in chain[0]["blockers"]["partial_reviewers"]
+        assert (
+            request(supervised["repeat"] + "/chain")["runs"][0]["blockers"]["recurring"]
+            == 1
+        )
         assert len(chain) == 2 and chain[1]["god_attempts"] == 1, chain
         retry = request("/api/runs/" + chain[1]["id"])
         assert retry["status"] == "failed" and not retry["approvals"]
@@ -619,6 +672,14 @@ def exercise(root):
         assert retry["steps"][0]["node_id"] == "checks"
         assert retry["events"][-1]["kind"] == "god_mode.stopped"
         fixed = request(repaired)
+        summary = request(repaired + "/chain")["runs"][0]["blockers"]
+        assert summary == {
+            "commit_sha": fixed["candidate"],
+            "open": 0,
+            "resolved": 1,
+            "recurring": 0,
+            "partial_reviewers": [],
+        }
         assert fixed["status"] == "waiting_approval" and len(fixed["repairs"]) == 1
         assert all(
             e["candidate"] == fixed["candidate"]
@@ -784,6 +845,33 @@ def exercise(root):
             post(
                 uncertain + "/retry-feature", {"request_id": "repeat-publication"}, 409
             )
+        recent = request("/api/runs?limit=10")
+        history = request("/api/runs/history?limit=10")
+    with server(env):
+        assert request("/api/runs?limit=10") == recent
+        assert request("/api/runs/history?limit=10") == history
+        assert len(recent) == 10 and [r["id"] for r in recent] == [
+            r["id"] for r in history
+        ]
+        assert recent == sorted(
+            recent, key=lambda r: (r["created_at"], r["id"]), reverse=True
+        )
+        for row in recent:
+            detail = request("/api/runs/" + row["id"])
+            for key in ("status", "graph_id", "run_title"):
+                assert detail[key] == row[key]
+        request("/api/runs?limit=0", 422)
+        request("/api/runs/history?limit=201", 422)
+        request("/api/runs/missing", 404)
+        assert request(failed + "/feedback") == [item]
+        post("/api/runs/missing/feedback", feedback, 404)
+        assert request(failed + "/feedback") == [item]
+        for entry in request(wrong + "/chain")["runs"]:
+            path = "/api/runs/" + entry["id"]
+            detail = request(path)
+            for key in ("artifacts", "approvals"):
+                assert request(path + "/" + key) == detail[key]
+            request(path + "/outcome", 404)
     print("HTTP lifecycle passed:", env["DB_CONNECTION"])
 
 

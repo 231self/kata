@@ -1,4 +1,4 @@
-use app::workflows::{load_run, save_run, Run, RunStore, Status, MAX_REPAIR_VISITS};
+use app::workflows::{MAX_REPAIR_VISITS, Run, RunStore, Status, load_run, save_run};
 use serde_json::json;
 
 fn feature_run(id: &str) -> Run {
@@ -87,7 +87,11 @@ fn failed_checks_route_to_repair_and_require_a_real_rerun() {
     assert_eq!(run.repair_budget, budget_before - 1);
     assert_eq!(run.status, Status::Running);
     assert!(!run.outcome_ready);
-    assert!(run.artifacts.iter().any(|a| a["type"] == "repair_evidence" && a["verified"] == false));
+    assert!(
+        run.artifacts
+            .iter()
+            .any(|a| a["type"] == "repair_evidence" && a["verified"] == false)
+    );
 }
 
 #[test]
@@ -104,9 +108,16 @@ fn successful_rerun_resolves_blockers_and_creates_approval_gated_outcome() {
     assert!(run.execute(true, &[true, true]));
     assert_eq!(run.status, Status::WaitingApproval);
     assert!(run.outcome_ready);
-    assert!(run.artifacts.iter().filter(|a| a["type"] == "blocker")
-        .all(|a| a["status"] == "resolved"));
-    assert_eq!(run.artifacts.iter().rev().find(|a| a["type"] == "outcome").unwrap()["status"], "awaiting_approval");
+    assert!(
+        run.artifacts
+            .iter()
+            .filter(|a| a["type"] == "blocker")
+            .all(|a| a["status"] == "resolved")
+    );
+    assert_eq!(
+        run.artifacts.iter().rev().find(|a| a["type"] == "outcome").unwrap()["status"],
+        "awaiting_approval"
+    );
 }
 
 #[test]
@@ -129,7 +140,12 @@ fn reviews_handle_invalid_evidence_blocks_and_disagreement() {
     assert_eq!(disagree.status, Status::WaitingDecision);
     assert!(disagree.resolve_disagreement("repair"));
     assert_eq!(disagree.status, Status::WaitingRepair);
-    assert!(disagree.artifacts.iter().any(|a| a["type"] == "blocker" && a["evidence"]["error"] == "reviewers_disagreed"));
+    assert!(
+        disagree
+            .artifacts
+            .iter()
+            .any(|a| a["type"] == "blocker" && a["evidence"]["error"] == "reviewers_disagreed")
+    );
 }
 
 #[test]
@@ -275,8 +291,15 @@ fn continuations_clear_decisions_and_preserve_inspectable_history() {
     assert!(!child.outcome_ready && !child.outcome_approved);
     assert!(child.artifacts.iter().all(|a| a["type"] != "outcome"));
     assert!(child.steps.iter().all(|s| s.status.starts_with("lineage:")));
-    assert_eq!(child.events.iter().take(parent_events.len()).map(|e| e.sequence).collect::<Vec<_>>(),
-        parent_events.iter().map(|e| e.sequence).collect::<Vec<_>>());
+    assert_eq!(
+        child
+            .events
+            .iter()
+            .take(parent_events.len())
+            .map(|e| e.sequence)
+            .collect::<Vec<_>>(),
+        parent_events.iter().map(|e| e.sequence).collect::<Vec<_>>()
+    );
     assert!(child.events.last().unwrap().sequence > parent_events.last().unwrap().sequence);
 
     let mut live = prepared(feature_run("live"));
@@ -308,7 +331,10 @@ fn store_persists_every_lifecycle_transition_across_restart() {
     direct.plan_specs(&["spec-a".into()]);
     let mut stored_direct = store.create(direct).unwrap();
     assert!(!stored_direct.execute(false, &[true, true]));
-    assert_eq!(RunStore::new(&dir).inspect("direct").unwrap().status, Status::WaitingRepair);
+    assert_eq!(
+        RunStore::new(&dir).inspect("direct").unwrap().status,
+        Status::WaitingRepair
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

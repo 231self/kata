@@ -320,26 +320,57 @@ async fn contract_edit(id: &str, request: Request, save: bool) -> Response {
     if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
         return fail(409, "Unsafe contract path");
     }
-    let tmp = directory.join(format!(".{}.tmp", runs::new_id()));
+    use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat, unlinkat};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let tmp = format!(".{}.tmp", runs::new_id());
+    let Ok(fd) = openat(
+        &lock,
+        tmp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ) else {
+        return fail(409, "Cannot stage project contract");
+    };
+    let file = fs::File::from(fd);
     let write = || -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut file = file;
         file.write_all(raw.as_bytes())?;
         file.sync_all()?;
-        let current = match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() <= 65536 => delivery::digest(fs::read(&path)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            _ => return Err(std::io::Error::other("Unsafe contract file")),
-        };
+        let same = |a: fs::Metadata, b: fs::Metadata| a.dev() == b.dev() && a.ino() == b.ino();
         if directory.canonicalize()? != directory
-            || payload["expected_sha256"] != current
             || delivery::base_revision(repo, project["base_branch"].as_str().unwrap()).as_ref() != Ok(&base)
+            || !same(lock.metadata()?, fs::symlink_metadata(&directory)?)
+            || !same(file.metadata()?, fs::symlink_metadata(directory.join(&tmp))?)
         {
             return Err(std::io::Error::other("Checkout changed"));
         }
-        fs::rename(&tmp, &path)
+        if payload["expected_sha256"] == "" {
+            linkat(&lock, tmp.as_str(), &lock, "project.json", AtFlags::empty())?;
+        } else {
+            let current = fs::File::from(openat(
+                &lock,
+                "project.json",
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?);
+            current.try_lock().map_err(|_| std::io::Error::other("Contract busy"))?;
+            let meta = current.metadata()?;
+            if !meta.is_file() || meta.len() > 65536 {
+                return Err(std::io::Error::other("Unsafe contract file"));
+            }
+            let mut bytes = Vec::new();
+            (&current).take(65537).read_to_end(&mut bytes)?;
+            if payload["expected_sha256"] != delivery::digest(bytes) || !same(meta, fs::symlink_metadata(&path)?) {
+                return Err(std::io::Error::other("Contract changed"));
+            }
+            renameat(&lock, tmp.as_str(), &lock, "project.json")?;
+        }
+        Ok(())
     };
-    if write().is_err() {
-        let _ = fs::remove_file(&tmp);
+    let result = write();
+    let _ = unlinkat(&lock, tmp.as_str(), AtFlags::empty());
+    if result.is_err() {
         return fail(
             409,
             "Cannot save project contract. Refresh and check for concurrent edits.",

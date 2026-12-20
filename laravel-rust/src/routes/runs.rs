@@ -662,6 +662,7 @@ pub async fn chain(Params(run_id): Params<String>) -> Response {
             for item in all.iter().filter(|r| r["id"] == root || r["chain"][0] == root) {
                 let mut entry = history_entry(item);
                 entry["repairs"] = item.get("repairs").cloned().unwrap_or(json!([]));
+                entry["blockers"] = item["blockers"].clone();
                 entry["super_god_mode"] = item["inputs"]["_sdlc_feature"]["super_god_mode"].clone();
                 entry["god_event"] = item["god_event"].clone();
                 entry["supervisor"] = item["events"]
@@ -964,6 +965,16 @@ pub async fn stop(Params(run_id): Params<String>) -> Response {
         return fail(409, "Only an active run can be stopped");
     }
     let now = iso_now();
+    if status == "running" && before["_active_step"].is_object() {
+        record["status"] = json!("stopping");
+        record["updated_at"] = json!(now);
+        let events = record["events"].as_array_mut().unwrap();
+        events.push(json!({"id":events.len()+1,"kind":"run.stop_requested","node_id":before["_active_step"]["node"],"step_id":before["_active_step"]["id"],"data":{},"created_at":now}));
+        if let Err(e) = delivery::replace(&before, &record).await {
+            return e;
+        }
+        return (StatusCode::ACCEPTED, Json(json!({"status":"stopping"}))).into_response();
+    }
     record["status"] = json!("stopped");
     record["updated_at"] = json!(now);
     if let Some(approvals) = record.get_mut("approvals").and_then(Value::as_array_mut) {
@@ -1023,7 +1034,10 @@ pub async fn add_feedback(Params(run_id): Params<String>, request: Request) -> R
         return fail(404, "Unknown run");
     };
     let now = iso_now();
-    if matches!(record["status"].as_str(), Some("queued" | "running" | "delivering")) {
+    if matches!(
+        record["status"].as_str(),
+        Some("queued" | "running" | "stopping" | "delivering")
+    ) {
         return fail(409, "Run is active");
     }
     let before = record.clone();
@@ -1182,6 +1196,9 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         "_active_step",
         "_decisions",
         "_blocker_count",
+        "blockers",
+        "_blockers",
+        "_effect_started",
         "_blocker_limit",
         "_recheck",
         "god_event",

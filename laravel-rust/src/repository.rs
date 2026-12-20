@@ -62,6 +62,22 @@ pub fn timed_check(
     if command.is_empty() || image.is_empty() || image.starts_with('-') || !(1..=3600).contains(&seconds) {
         return Err("Invalid offline check".into());
     }
+    // All worker processes on the host use the same private scratch directory.
+    let root = std::env::var_os("KATA_SCRATCH_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let slot = root.join(".kata-check-slot");
+    std::fs::create_dir(&slot)
+        .or_else(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists && !slot.is_symlink() && slot.is_dir() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
+        .map_err(|_| "Check admission unavailable")?;
+    let lock = std::fs::File::open(slot).map_err(|_| "Check admission unavailable")?;
+    lock.lock().map_err(|_| "Check admission unavailable")?;
     let name = format!("kata-check-{}", crate::routes::runs::new_id());
     let mut args = vec![
         "run",
