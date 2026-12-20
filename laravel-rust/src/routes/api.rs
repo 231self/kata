@@ -1,3 +1,4 @@
+use super::openspec;
 use laravel::prelude::*;
 use laravel::routing::Params;
 use serde_json::{Value, json};
@@ -17,13 +18,16 @@ pub fn routes(route: &mut Router) {
     route.get("/feature-runners/{runner}/models", models);
     route.get("/feature-projects", projects);
     route.get("/feature-projects/{project}/run-options", options);
+    route.get("/feature-projects/{project}/openspec", openspec::list);
+    route.get("/feature-projects/{project}/openspec/{change}", openspec::read);
+    route.post("/feature-spec/openspec-preview", openspec::preview);
     route.get("/feature-workspaces/config", workspace_config);
     route.get("/feature-workspaces/directories", directories);
 }
-fn fail(code: u16, message: &str) -> Response {
+pub(crate) fn fail(code: u16, message: &str) -> Response {
     (StatusCode::from_u16(code).unwrap(), Json(json!({"detail":message}))).into_response()
 }
-fn source(name: &str) -> Result<Value, Response> {
+pub(crate) fn source(name: &str) -> Result<Value, Response> {
     let p = env::var(name).map_err(|_| fail(503, "configuration unavailable"))?;
     if !FsPath::new(&p).is_absolute() {
         return Err(fail(503, "configuration path must be absolute"));
@@ -130,7 +134,7 @@ async fn options(Params(id): Params<String>) -> Response {
     }
     Json(json!({"base_ref":branch,"base_sha":String::from_utf8_lossy(&o.stdout).trim(),"default_run_in":"managed","options":[{"id":"managed","name":"Kata-managed worktree","directory":null}]})).into_response()
 }
-fn valid_project_entry(p: &Value) -> bool {
+pub(crate) fn valid_project_entry(p: &Value) -> bool {
     p.is_object()
         && p["name"].as_str().is_some()
         && p["checkout"].as_str().is_some()
