@@ -1,12 +1,14 @@
-"""One-time offline export of the old SQLite projections. Never write to the source."""
+"""Export legacy SQLite data and the frozen local API's rendered outcomes."""
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import shutil
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -71,16 +73,67 @@ def archived_parent(db, root, parent, child):
     workspace = root / "work" / parent
     if not workspace.is_dir() or workspace.is_symlink():
         return False
-    return db.execute(
-        """SELECT 1 FROM workflow_status AS p JOIN workflow_status AS c
+    return (
+        db.execute(
+            """SELECT 1 FROM workflow_status AS p JOIN workflow_status AS c
            ON c.workflow_uuid = ? AND c.name = p.name
            WHERE p.workflow_uuid = ? AND p.name = 'sdlc-graph-run'
              AND p.status = 'SUCCESS' AND p.created_at <= c.created_at""",
-        (child, parent),
-    ).fetchone() is not None
+            (child, parent),
+        ).fetchone()
+        is not None
+    )
 
 
-def export(root):
+def capture_outcome(run, port):
+    run_id = str(UUID(run["id"]))
+    url = "/api/runs/" + run_id
+
+    def read(suffix, limit):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            conn.request("GET", url + suffix)
+            response = conn.getresponse()
+            raw = response.read(limit + 1)
+            if response.status != 200 or len(raw) > limit:
+                raise ValueError(
+                    f"Cannot preserve {run_id}{suffix}: HTTP {response.status} or oversized response"
+                )
+            return json.loads(raw)
+        finally:
+            conn.close()
+
+    current = read("", 32 * 1024 * 1024)
+    if any(
+        current[k] != run[k]
+        for k in (
+            "id",
+            "graph_id",
+            "graph_version",
+            "status",
+            "result",
+            "inputs",
+            "step_count",
+        )
+    ) or datetime.fromisoformat(current["updated_at"]) != datetime.fromisoformat(
+        run["updated_at"]
+    ):
+        raise ValueError(f"Legacy API and snapshot disagree for {run_id}")
+    run["run_title"] = current["run_title"]
+    outcome = read("/outcome", 8 * 1024 * 1024)
+    files = outcome["files"] or []
+    if len(files) > 500 or not isinstance(files, list):
+        raise ValueError("Unexpected file list")
+    run["_diffs"] = [read(f"/outcome?file={i}", 1024 * 1024) for i in range(len(files))]
+    if (
+        read("/outcome", 8 * 1024 * 1024) != outcome
+        or read("", 32 * 1024 * 1024) != current
+    ):
+        raise ValueError(f"Legacy outcome changed for {run_id}")
+    run["outcome"] = outcome
+
+
+def export(root, port=None):
     db = sqlite3.connect(
         (root / "legacy.sqlite").resolve().as_uri() + "?mode=ro&immutable=1", uri=True
     )
@@ -186,6 +239,8 @@ def export(root):
             ),
         }
         r["_legacy"] = True
+        if port is not None and r.get("mode") == "feature" and f:
+            capture_outcome(r, port)
     for r in runs.values():
         chain = [r["id"]]
         while runs[chain[0]]["lineage"]:
@@ -231,9 +286,10 @@ if __name__ == "__main__":
     cli.add_argument("--database", type=Path)
     cli.add_argument("--work", type=Path)
     cli.add_argument("--restore", type=Path)
+    cli.add_argument("--legacy-port", type=int, default=8000)
     args = cli.parse_args()
     if args.restore:
         restore(args.backup, args.restore)
     else:
         backup(args.database, args.work, args.backup)
-        sys.exit(export(args.backup))
+        sys.exit(export(args.backup, args.legacy_port))

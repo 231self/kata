@@ -9,6 +9,20 @@ fn validate_lineage(bytes: &[u8], issues: &[Value]) -> std::io::Result<()> {
         let (table, row): (String, Value) = serde_json::from_slice(line)?;
         if table == "runs" {
             let id = row["id"].as_str().ok_or_else(|| Error::other("Invalid run id"))?;
+            if let Some(files) = row["outcome"]["files"].as_array() {
+                let diffs = row["_diffs"]
+                    .as_array()
+                    .ok_or_else(|| Error::other("Missing legacy diffs"))?;
+                if files.len() != diffs.len()
+                    || files.len() > 500
+                    || files.iter().any(|file| !file["path"].is_string())
+                    || diffs
+                        .iter()
+                        .any(|diff| !diff["text"].is_string() || !diff["truncated"].is_boolean())
+                {
+                    return Err(Error::other("Inconsistent legacy file references"));
+                }
+            }
             runs.insert(id.to_owned(), (row["lineage"].clone(), row["chain"].clone()));
         }
     }
