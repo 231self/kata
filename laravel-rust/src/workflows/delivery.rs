@@ -18,6 +18,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
+mod jj;
 
 #[derive(Queueable)]
 pub struct Deliver {
@@ -802,7 +803,7 @@ fn adapter(executable: &Value, request: Value) -> Result<Value> {
     cmd.args(["-k", "5", "300"])
         .arg(path)
         .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
         .current_dir("/");
     let bytes = bounded(cmd, request.to_string().into_bytes())?;
     serde_json::from_slice(&bytes).map_err(|_| "Invalid runner response")
@@ -1112,9 +1113,13 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
             record["outcome"]["pull_request"] = reply["url"].clone();
         }
         "apply" | "commit" => {
-            if repo.join(".jj").exists()
-                || git(repo, &["rev-parse", "HEAD"], None)?.trim() != base
-                || !git(repo, &["status", "--porcelain", "--untracked-files=all"], None)?.is_empty()
+            let jujutsu = repo.join(".jj").exists();
+            if jujutsu && project["base_branch"] != "jj:@-" {
+                return Err("Local jj handoff requires jj:@-");
+            }
+            if !jujutsu
+                && (git(repo, &["rev-parse", "HEAD"], None)?.trim() != base
+                    || !git(repo, &["status", "--porcelain", "--untracked-files=all"], None)?.is_empty())
             {
                 return Err("A clean Git checkout at the verified base is required");
             }
@@ -1162,7 +1167,12 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
                 }
             }
             let changes = diff(dir)?;
-            if kind == "commit" {
+            if jujutsu {
+                let head = jj::deliver(repo, dir, base, kind, &sha, text(&record["id"])?)?;
+                if kind == "commit" {
+                    record["commit"] = json!(head);
+                }
+            } else if kind == "commit" {
                 git(dir, &["commit", "-m", "Deliver approved Kata feature"], None)?;
                 let head = git(dir, &["rev-parse", "HEAD"], None)?;
                 git(

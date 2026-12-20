@@ -25,6 +25,21 @@ reviews of the exact candidate, and operator approval. Verify the deployed Pi
 and Docker setup with a disposable project. A passing fixture suite cannot
 substitute for these checks.
 
+For a host integration test set `KATA_SCRATCH_ROOT` to a private directory
+shared with Docker. Run `python3 contracts/jj_delivery.py "$KATA_RUST_BINARY"`
+with `jj`, `timeout` and the local `kata-check:laravel-dashboard` image available.
+This uses fresh repositories and a test runner for both local handoffs. It
+rejects a dirty workspace, verifies the resulting files, and checks mapped
+task progress. With `KATA_TEST_PI_MODEL` set to an available Pi model, the
+test instead sends a disposable message change to the live provider and stops
+at pending approval. Set `KATA_TEST_PI_EXECUTION=docker` to exercise commands.
+These tests use SQLite and do not approve any existing project run.
+
+For local `jj:@-` handoff, use an empty, undescribed working copy without a
+bookmark. Kata stages files in a temporary jj workspace and compares the tree
+with the approved change plus mapped progress. Apply leaves changes in `@`.
+Commit creates an empty working copy above the delivered revision.
+
 ## Backup and rehearsal
 
 1. Drain outstanding approvals and active work. Freeze writes before the final
