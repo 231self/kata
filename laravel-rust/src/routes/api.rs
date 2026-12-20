@@ -67,17 +67,36 @@ async fn config() -> Response {
     }
 }
 async fn graphs() -> Response {
-    match discovery() {
-        Ok(v) => Json(v["flows"].clone()).into_response(),
+    let mut flows = match discovery() {
+        Ok(v) => v["flows"].as_array().cloned().unwrap_or_default(),
+        Err(e) => return e,
+    };
+    match runs::stored_flows().await {
+        Ok(stored) => {
+            for flow in stored {
+                if let Some(id) = flow["id"].as_str() {
+                    flows.retain(|item| item["id"].as_str() != Some(id));
+                }
+                flows.push(flow);
+            }
+            Json(Value::Array(flows)).into_response()
+        }
         Err(e) => e,
     }
 }
 async fn graph(Params(id): Params<String>) -> Response {
     match discovery() {
-        Ok(v) => match v["flows"].as_array().and_then(|a| a.iter().find(|x| x["id"] == id)) {
-            Some(x) => Json(x.clone()).into_response(),
-            None => fail(404, "graph not found"),
-        },
+        Ok(v) => {
+            if let Ok(stored) = runs::stored_flows().await {
+                if let Some(flow) = stored.into_iter().find(|item| item["id"].as_str() == Some(id.as_str())) {
+                    return Json(flow).into_response();
+                }
+            }
+            match v["flows"].as_array().and_then(|a| a.iter().find(|x| x["id"] == id)) {
+                Some(x) => Json(x.clone()).into_response(),
+                None => fail(404, "graph not found"),
+            }
+        }
         Err(e) => e,
     }
 }

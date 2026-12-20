@@ -725,6 +725,19 @@ pub async fn validate_flow(request: Request) -> Response {
     }
 }
 
+pub(crate) async fn stored_flows() -> Result<Vec<Value>, Response> {
+    let rows = db::query!("SELECT graph FROM kata_feature_flows ORDER BY id")
+        .select()
+        .await
+        .map_err(|_| fail(503, "database unavailable"))?;
+    let mut flows = Vec::new();
+    for row in rows {
+        let raw: String = row.try_get("graph").map_err(|_| fail(503, "database unavailable"))?;
+        flows.push(serde_json::from_str(&raw).map_err(|_| fail(503, "stored flow is invalid"))?);
+    }
+    Ok(flows)
+}
+
 pub async fn save_flow(request: Request) -> Response {
     let Ok(payload) = request.parse::<Value>() else {
         return fail(422, "invalid JSON");
@@ -732,11 +745,44 @@ pub async fn save_flow(request: Request) -> Response {
     let Some(mut graph) = payload.get("graph").cloned() else {
         return fail(422, "graph is required");
     };
-    let version = payload.get("expected_version").and_then(Value::as_i64).unwrap_or(0);
-    if graph.get("id").and_then(Value::as_str).is_none() || graph.get("nodes").map(Value::is_object) != Some(true) {
+    let Some(id) = graph.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        return fail(422, "invalid feature flow");
+    };
+    if graph.get("nodes").map(Value::is_object) != Some(true) {
         return fail(422, "invalid feature flow");
     }
-    graph["version"] = json!(version + 1);
+    let existing = match db::query!("SELECT graph FROM kata_feature_flows WHERE id = {id}")
+        .select()
+        .await
+    {
+        Ok(rows) => rows
+            .first()
+            .map(|row| row.try_get::<String>("graph"))
+            .transpose()
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| value.get("version").and_then(Value::as_i64))
+            .unwrap_or(0),
+        Err(_) => return fail(503, "database unavailable"),
+    };
+    let expected = payload.get("expected_version").and_then(Value::as_i64).unwrap_or(0);
+    if existing != expected {
+        return fail(409, "This flow changed. Reload it or save a new copy.");
+    }
+    graph["version"] = json!(expected + 1);
+    let raw = graph.to_string();
+    let now = iso_now();
+    let _ = db::query!("DELETE FROM kata_feature_flows WHERE id = {id}").delete().await;
+    if db::query!(
+        "INSERT INTO kata_feature_flows (id, updated_at, graph) VALUES ({id}, {now}, {raw})"
+    )
+    .insert()
+    .await
+    .is_err()
+    {
+        return fail(503, "database unavailable");
+    }
     (StatusCode::CREATED, Json(graph)).into_response()
 }
 
