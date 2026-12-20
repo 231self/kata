@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from discovery_config_contract import BINARY, DISCOVERY, request, server
@@ -99,7 +100,7 @@ title = data['spec']['title']
 patch = 'diff --git a/src/message b/src/message\n--- a/src/message\n+++ b/src/message\n@@ -1 +1 @@\n-before\n+after\n'
 if title == 'repair' and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
 if data['node'] == 'repair': assert data['failure']['diagnostic']['findings'] == ['Message incomplete']
-passed = title!='block' and '+partial' not in (data['patch'] or '')
+passed = data['node']=='maintainability' or (title!='block' and '+partial' not in (data['patch'] or ''))
 print(json.dumps({'plan':'Update message','patch':patch,
     'candidate':'wrong' if title=='wrong' else data['candidate'],'reviewer':data['node'],
     'passed':passed,'findings':[] if passed and title!='inconsistent' else ['Message incomplete']}))
@@ -119,9 +120,12 @@ print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.
         "plan",
         "implement",
         "checks",
+        "review",
         "acceptance",
-        "maintainability",
+        "review_join",
         "review_route",
+        "package",
+        "draft",
         "outcome_review",
     ]
     flow = {
@@ -140,11 +144,36 @@ print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.
         "max_visits": 6,
     }
     flow["nodes"]["outcome_review"]["kind"] = "approval"
+    flow["nodes"]["review"].update(kind="fork", join="review_join")
+    flow["nodes"]["review_join"]["kind"] = "join"
+    flow["nodes"]["maintainability"] = {
+        "kind": "action",
+        "label": "Maintainability",
+        "params": {},
+    }
     flow["edges"].extend(
         [
-            {"source": "review_route", "target": "repair"},
+            {"source": "review", "target": "maintainability"},
+            {"source": "maintainability", "target": "review_join"},
+            {
+                "source": "review_route",
+                "target": "repair",
+                "condition": {
+                    "path": "output.route",
+                    "op": "eq",
+                    "value": "actionable_failure",
+                },
+            },
             {"source": "repair", "target": "checks"},
-            {"source": "checks", "target": "repair"},
+            {
+                "source": "checks",
+                "target": "repair",
+                "condition": {
+                    "path": "output.status",
+                    "op": "eq",
+                    "value": "actionable_failure",
+                },
+            },
         ]
     )
     config = root / "discovery.json"
@@ -242,6 +271,11 @@ def exercise(root):
         suffix = hashlib.sha256(str(root).encode()).hexdigest()[:12]
         flow = dict(request("/api/graphs")[0], id=f"feature-flow-copy-{suffix}")
         post("/api/feature-flows/validate", dict(flow, entry="missing"), 422)
+        post(
+            "/api/feature-flows/validate",
+            dict(flow, edges=[e for e in flow["edges"] if e["target"] != "acceptance"]),
+            422,
+        )
         saved = post("/api/feature-flows", {"graph": flow, "expected_version": 0}, 201)
         post("/api/feature-flows", {"graph": flow, "expected_version": 0}, 409)
         assert request("/api/graphs/" + flow["id"]) == saved
@@ -267,6 +301,17 @@ def exercise(root):
         ]:
             post("/api/features", dict(data, **change), code)
         assert request("/api/runs") == initial
+        limited = dict(flow, id=f"feature-flow-budget-{suffix}", max_steps=8)
+        limited = post(
+            "/api/feature-flows", {"graph": limited, "expected_version": 0}, 201
+        )
+        limited_run = (
+            "/api/runs/"
+            + post(
+                "/api/features",
+                dict(data, flow_id=limited["id"], flow_version=limited["version"]),
+            )["id"]
+        )
         workspace_api = "/api/feature-projects/" + registered["id"]
         assert request(workspace_api + "/contract")["valid"]
         workspace_contract = workspace / ".kata" / "project.json"
@@ -325,10 +370,22 @@ def exercise(root):
         )
     work()
     with server(env):
+        exhausted = request(limited_run)
+        assert (
+            exhausted["status"] == "failed"
+            and exhausted["error"] == "Step budget exhausted"
+            and not exhausted["approvals"]
+        )
         failure = request(failed)
         assert failure["status"] == "failed" and not failure["approvals"], failure
         assert failure["error"] == "No change after repair"
         assert failure["reviews"]["acceptance"]["findings"] == ["Message incomplete"]
+        assert failure["reviews"]["maintainability"]["passed"]
+        assert {
+            e["data"]["source"]
+            for e in failure["events"]
+            if e["kind"] == "edge.selected" and e["data"]["target"] == "review_join"
+        } == {"acceptance", "maintainability"}
         assert request(invalid)["status"] == "failed" and not request(
             invalid + "/approvals"
         )
@@ -436,7 +493,34 @@ def exercise(root):
                 post(decision, payload, 409)
                 git("reset", "--soft", base)
                 assert request(path) == run
-            post(decision, payload)
+            if kind == "patch":
+
+                def decide(_, decision=decision, payload=payload):
+                    req = urllib.request.Request(
+                        "http://127.0.0.1:8000" + decision,
+                        data=json.dumps(payload).encode(),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as response:
+                            return response.status
+                    except urllib.error.HTTPError as error:
+                        return error.code
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    assert sorted(pool.map(decide, range(2))) == [202, 409]
+                assert (
+                    len(
+                        [
+                            e
+                            for e in request(path + "/events")
+                            if e["kind"] == "approval.approved"
+                        ]
+                    )
+                    == 1
+                )
+            else:
+                post(decision, payload)
             post(decision, payload, 409)
             result = request(path)
             assert result["status"] == ("failed" if kind == "decline" else "succeeded")

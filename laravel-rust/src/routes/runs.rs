@@ -200,6 +200,9 @@ pub async fn start_feature(request: Request) -> Response {
     if !graph["version"].is_u64() || payload["flow_version"] != graph["version"] {
         return fail(409, "Flow changed. Reload before starting.");
     }
+    if !delivery::graph::valid(graph) {
+        return fail(422, "Invalid delivery graph");
+    }
     if payload.get("run_in").is_some_and(|v| v != "managed")
         || payload
             .get("execution")
@@ -300,13 +303,13 @@ pub async fn start_feature(request: Request) -> Response {
         "lineage": null,
         "handoff": null
     });
-    if let Err(response) = save_document(&document, true).await {
+    if let Err(response) = enqueue(&document).await {
         return response;
     }
     (StatusCode::ACCEPTED, Json(json!({"id": id}))).into_response()
 }
 
-pub(crate) async fn save_document(document: &Value, create: bool) -> Result<(), Response> {
+async fn enqueue(document: &Value) -> Result<(), Response> {
     let id = document["id"].as_str().ok_or_else(|| fail(422, "run id is required"))?;
     let payload = serde_json::to_string(document).map_err(|_| fail(500, "could not encode run"))?;
     let now = iso_now();
@@ -320,24 +323,18 @@ pub(crate) async fn save_document(document: &Value, create: bool) -> Result<(), 
         .and_then(Value::as_str)
         .unwrap_or(&now)
         .to_string();
-    if create {
-        db::transaction(async |tx| {
-            db::query!(tx,
+    db::transaction(async |tx| {
+        db::query!(
+            tx,
             "INSERT INTO kata_runs (id, created_at, updated_at, payload) VALUES ({id}, {created}, {updated}, {payload})"
         )
         .insert()
         .await?;
-            delivery::Deliver { id: id.to_owned() }.start().await?;
-            Ok(())
-        })
-        .await
-        .map_err(|_| fail(503, "database unavailable"))?;
-    } else {
-        db::query!("UPDATE kata_runs SET updated_at = {updated}, payload = {payload} WHERE id = {id}")
-            .update()
-            .await
-            .map_err(|_| fail(503, "database unavailable"))?;
-    }
+        delivery::Deliver { id: id.to_owned() }.start().await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| fail(503, "database unavailable"))?;
     Ok(())
 }
 
@@ -592,11 +589,22 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
     };
     record["updated_at"] = json!(now);
     if approved {
+        expected = record.clone();
         expected["status"] = json!("delivering");
         if let Err(e) = delivery::replace(&original, &expected).await {
             return e;
         }
-        if let Err(error) = delivery::handoff(&mut record, handoff.unwrap()) {
+        let kind = handoff.unwrap().to_owned();
+        let Ok((delivered, result)) = tokio::task::spawn_blocking(move || {
+            let result = delivery::handoff(&mut record, &kind);
+            (record, result)
+        })
+        .await
+        else {
+            return fail(503, "Handoff interrupted. Check the destination before recovery.");
+        };
+        record = delivered;
+        if let Err(error) = result {
             if let Err(e) = delivery::replace(&expected, &original).await {
                 return e;
             }
@@ -674,9 +682,10 @@ pub async fn delete(Params(run_id): Params<String>) -> Response {
     if !matches!(status, "succeeded" | "failed" | "stopped" | "rejected" | "completed") {
         return fail(409, "Only a finished run can be deleted from history");
     }
+    let before = record.clone();
     record["status"] = json!("deleted");
     record["updated_at"] = json!(iso_now());
-    if let Err(response) = save_document(&record, false).await {
+    if let Err(response) = delivery::replace(&before, &record).await {
         return response;
     }
     Json(json!({"deleted": [run_id]})).into_response()
@@ -856,7 +865,7 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         child["run_title"] = json!(format!("{project}/{title}/feature/{id}"));
     }
     child["events"] = json!([{"id": 1, "kind": "run.started", "node_id": null, "step_id": null, "data": {"continuation": kind, "source_run": run_id}, "created_at": now}]);
-    if let Err(response) = save_document(&child, true).await {
+    if let Err(response) = enqueue(&child).await {
         if let Ok(Some(existing)) = document(&id).await {
             if existing["_request"] == fingerprint {
                 return (StatusCode::ACCEPTED, Json(json!({"id":id}))).into_response();
@@ -935,10 +944,13 @@ pub async fn bulk_delete(request: Request) -> Response {
         }
         let status = record["status"].as_str().unwrap_or_default();
         if matches!(status, "succeeded" | "failed" | "stopped" | "rejected" | "completed") {
+            let before = record.clone();
             record["status"] = json!("deleted");
             record["updated_at"] = json!(iso_now());
-            if save_document(&record, false).await.is_ok() {
+            if delivery::replace(&before, &record).await.is_ok() {
                 deleted.push(id);
+            } else {
+                skipped.push(json!({"id":id,"reason":"Run changed or database unavailable"}));
             }
         } else {
             skipped.push(json!({"id": id, "reason": "Run is still active"}));
@@ -980,6 +992,7 @@ fn valid_flow(graph: &Value) -> bool {
     };
     let Some(id) = graph["id"].as_str() else { return false };
     id.starts_with("feature-flow-")
+        && delivery::graph::valid(graph)
         && id.len() > 13
         && id.len() <= 100
         && id

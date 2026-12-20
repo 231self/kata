@@ -18,6 +18,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
+pub(crate) mod graph;
 mod jj;
 
 #[derive(Queueable)]
@@ -28,37 +29,17 @@ pub struct Deliver {
 #[workflow]
 impl Deliver {
     async fn handle(self, run: &Run) -> laravel::Result<()> {
-        if !run.step("recheck", is_recheck(&self.id)).await? {
-            for node in ["intake", "baseline", "plan", "implement"] {
-                if run.step(node, advance(&self.id, node, 0)).await? != "pass" {
-                    return Ok(());
-                }
-            }
+        let mut node = if run.step("recheck", is_recheck(&self.id)).await? {
+            "checks"
+        } else {
+            "intake"
         }
-        for visit in 0..=1000 {
-            if visit > 0
-                && run
-                    .step(format!("repair-{visit}"), advance(&self.id, "repair", visit))
-                    .await?
-                    != "pass"
-            {
-                return Ok(());
-            }
-            let mut repair = false;
-            for node in ["checks", "acceptance", "maintainability", "outcome_review"] {
-                let result = run
-                    .step(format!("{node}-{visit}"), advance(&self.id, node, visit))
-                    .await?;
-                match result.as_str() {
-                    "pass" => (),
-                    "repair" => {
-                        repair = true;
-                        break;
-                    }
-                    _ => return Ok(()),
-                }
-            }
-            if !repair {
+        .to_owned();
+        for index in 0..=1000 {
+            node = run
+                .step(format!("node-{index}-{node}"), advance(&self.id, &node, index))
+                .await?;
+            if node == "stop" {
                 break;
             }
         }
@@ -105,21 +86,21 @@ fn activity(record: &mut Value, node: &str, step: &str, kind: &str) {
         .push(row);
 }
 
-async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<String> {
+async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> {
     let Some(before) = document(id)
         .await
         .map_err(|_| std::io::Error::other("Run read failed"))?
     else {
         return Ok("stop".into());
     };
-    if let Some(previous) = before["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["node_id"] == node && s["visit"] == visit)
-    {
+    let steps = before["steps"].as_array().unwrap();
+    if let Some(previous) = steps.get(index) {
+        if previous["node_id"] != node {
+            return Err(std::io::Error::other("Workflow replay diverged").into());
+        }
         return Ok(previous["route"].as_str().unwrap_or("stop").to_owned());
     }
+    let visit = steps.iter().filter(|s| s["node_id"] == node).count() as u32;
     if !matches!(before["status"].as_str(), Some("queued" | "running")) {
         return Ok("stop".into());
     }
@@ -129,12 +110,16 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
     activity(&mut started, node, &step, "session_started");
     started["updated_at"] = json!(iso_now());
     let events = started["events"].as_array_mut().unwrap();
-    if let Some(last) = before["steps"].as_array().and_then(|s| s.last()) {
-        let from = &last["node_id"];
-        if before["graph"]["edges"]
-            .as_array()
-            .is_some_and(|edges| edges.iter().any(|e| e["source"] == *from && e["target"] == node))
-        {
+    if let Some(last) = steps.last() {
+        for edge in before["graph"]["edges"].as_array().into_iter().flatten().filter(|e| {
+            e["target"] == node
+                && match node {
+                    "acceptance" | "maintainability" => e["source"] == "review",
+                    "review_join" => matches!(e["source"].as_str(), Some("acceptance" | "maintainability")),
+                    _ => e["source"] == last["node_id"],
+                }
+        }) {
+            let from = &edge["source"];
             events.push(json!({"id":events.len()+1,"node_id":from,"step_id":step,"kind":"edge.selected","data":{"source":from,"target":node},"created_at":iso_now()}));
         }
     }
@@ -143,13 +128,19 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
         .await
         .map_err(|_| std::io::Error::other("Step start conflict"))?;
     let mut record = started.clone();
+    let action = node.to_owned();
     let result = tokio::task::spawn_blocking(move || {
         let result = if record["step_count"].as_u64().unwrap_or_default()
             >= record["graph"]["max_steps"].as_u64().unwrap_or(80)
         {
             Err("Step budget exhausted")
+        } else if record["graph"]["nodes"][&action]["max_visits"]
+            .as_u64()
+            .is_some_and(|max| u64::from(visit) >= max)
+        {
+            Err("Node visit budget exhausted")
         } else {
-            execute(&mut record, node)
+            execute(&mut record, &action)
         };
         (record, result)
     })
@@ -163,7 +154,7 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
         &step,
         if passed { "session_finished" } else { "session_failed" },
     );
-    let mut route = "pass";
+    let mut route = graph::next(&before["graph"], node).unwrap_or("stop");
     let data = result.unwrap_or_else(|error| {
         let limit = if record["graph_id"] == "feature-bootstrap" {
             u64::from(super::MAX_REPAIR_VISITS)
@@ -180,11 +171,7 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
         } else {
             "review_join"
         };
-        let can_repair = record["graph"]["edges"].as_array().is_some_and(|edges| {
-            edges
-                .iter()
-                .any(|e| e["source"] == route_node && e["target"] == "repair")
-        });
+        let can_repair = matches!(node, "checks" | "review_route") && graph::can_repair(&record["graph"], route_node);
         let diagnostic = record
             .as_object_mut()
             .unwrap()
@@ -230,7 +217,7 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
         events.push(json!({"id":events.len()+1,"node_id":null,"step_id":null,"kind":"run.finished","data":{"status":"failed"},"created_at":now}));
     }
     record["updated_at"] = json!(now);
-    if route == "stop" && record["inputs"]["_sdlc_feature"]["god_mode"] == true {
+    if !passed && route == "stop" && record["inputs"]["_sdlc_feature"]["god_mode"] == true {
         if let Some(child) = recheck_child(&mut record) {
             save_recovery(&started, &record, &child).await?;
             return Ok(route.into());
@@ -1010,13 +997,43 @@ fn candidate(dir: &Path, base: &str, patch: &str, project: &Value, contract: &Va
 }
 
 fn execute(record: &mut Value, node: &str) -> Result<Value> {
+    match node {
+        "review" => return Ok(json!({"branches":["acceptance","maintainability"]})),
+        "review_join" | "review_route" => {
+            let mut findings = Vec::new();
+            for role in ["acceptance", "maintainability"] {
+                let review = &record["reviews"][role];
+                if review["candidate"] != record["candidate"] || review["reviewer"] != role {
+                    return Err("Missing review");
+                }
+                if review["passed"] != true {
+                    findings.extend(review["findings"].as_array().ok_or("Missing findings")?.clone());
+                }
+            }
+            if node == "review_route" && !findings.is_empty() {
+                record["_diagnostic"] = json!({"findings":findings});
+                return Err("Review requested changes");
+            }
+            return Ok(
+                json!({"passed":findings.is_empty(),"findings":findings,"candidate":record["candidate"],"route":if findings.is_empty(){"pass"}else{"actionable_failure"}}),
+            );
+        }
+        _ => (),
+    }
     let (project, adapters) = context(record)?;
     let input = record["inputs"]["_sdlc_feature"].clone();
     let repo = Path::new(text(&project["checkout"])?);
     let base = text(&input["base_sha"])?;
     let contract = contract(repo, base, &project)?;
     if node == "intake" {
+        if !graph::valid(&record["graph"]) {
+            return Err("Invalid delivery graph");
+        }
         return Ok(json!({"base":base}));
+    }
+    if matches!(node, "package" | "draft") {
+        verify(record, &contract, &project)?;
+        return Ok(json!({"candidate":record["candidate"],"files":record["_files"]}));
     }
     let runner = &adapters[text(&input["runner"])?];
     let request = json!({"node":node,"base":base,"spec":input["spec"],"model":input["node_models"][node],
@@ -1127,10 +1144,6 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         }
         let review = json!({"candidate":revision,"reviewer":node,"passed":reply["passed"],"findings":findings});
         record["reviews"][node] = review.clone();
-        if reply["passed"] != true {
-            record["_diagnostic"] = json!({"findings":findings});
-            return Err("Review requested changes");
-        }
         return Ok(review);
     }
     verify(record, &contract, &project)?;
