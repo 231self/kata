@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn edges<'a>(graph: &'a Value, node: &'a str) -> impl Iterator<Item = &'a Value> {
     graph["edges"]
@@ -8,7 +8,12 @@ fn edges<'a>(graph: &'a Value, node: &'a str) -> impl Iterator<Item = &'a Value>
         .filter(move |edge| edge["source"] == node)
 }
 
-fn target<'a>(graph: &'a Value, node: &'a str, result: &str) -> Option<&'a str> {
+pub(super) fn target<'a>(graph: &'a Value, node: &'a str, result: &str) -> Option<&'a str> {
+    let output = match node {
+        "review_route" => json!({"route":result}),
+        "outcome_review" => json!({"approved":result=="approved"}),
+        _ => json!({"status":result}),
+    };
     let mut fallback = None;
     let mut matched = None;
     for edge in edges(graph, node) {
@@ -18,19 +23,12 @@ fn target<'a>(graph: &'a Value, node: &'a str, result: &str) -> Option<&'a str> 
             if fallback.replace(next).is_some() {
                 return None;
             }
-        } else if condition["op"] == "eq"
-            && condition["path"]
-                == if node == "review_route" {
-                    "output.route"
-                } else {
-                    "output.status"
-                }
-        {
-            if condition["value"] == result && matched.replace(next).is_some() {
+        } else {
+            if crate::workflows::demo::matches_condition(condition, &Value::Null, &output, 0).ok()?
+                && matched.replace(next).is_some()
+            {
                 return None;
             }
-        } else {
-            return None;
         }
     }
     matched.or(fallback)
@@ -38,6 +36,18 @@ fn target<'a>(graph: &'a Value, node: &'a str, result: &str) -> Option<&'a str> 
 
 pub(crate) fn valid(graph: &Value) -> bool {
     let nodes = &graph["nodes"];
+    if !nodes["needs_decision"].is_null()
+        && (nodes["needs_decision"]["kind"] != "approval"
+            || nodes["resolve_review"]["kind"] != "action"
+            || target(graph, "review_route", "needs_decision") != Some("needs_decision")
+            || ["approved", "rejected"]
+                .iter()
+                .any(|s| target(graph, "needs_decision", s) != Some("resolve_review"))
+            || target(graph, "needs_decision", "expired") != Some("decision_expired")
+            || target(graph, "resolve_review", "pass") != Some("checks"))
+    {
+        return false;
+    }
     if graph["entry"] != "intake"
         || !graph["max_steps"].as_u64().is_some_and(|n| (8..=1000).contains(&n))
         || nodes["outcome_review"]["kind"] != "approval"

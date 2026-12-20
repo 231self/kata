@@ -19,6 +19,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 pub(crate) mod bugfix;
+mod decision;
 pub(crate) mod graph;
 mod jj;
 
@@ -27,25 +28,42 @@ pub struct Deliver {
     pub id: String,
 }
 
+#[derive(Queueable)]
+pub struct ResumeReview {
+    pub id: String,
+    pub start: usize,
+}
+
+#[workflow]
+impl ResumeReview {
+    async fn handle(self, run: &Run) -> laravel::Result<()> {
+        drive(run, &self.id, self.start, "resolve_review".to_owned()).await
+    }
+}
+
 #[workflow]
 impl Deliver {
     async fn handle(self, run: &Run) -> laravel::Result<()> {
-        let mut node = if run.step("recheck", is_recheck(&self.id)).await? {
+        let node = if run.step("recheck", is_recheck(&self.id)).await? {
             "checks"
         } else {
             "intake"
         }
         .to_owned();
-        for index in 0..1000 {
-            node = run
-                .step(format!("node-{index}-{node}"), advance(&self.id, &node, index))
-                .await?;
-            if node == "stop" {
-                break;
-            }
-        }
-        Ok(())
+        drive(run, &self.id, 0, node).await
     }
+}
+
+async fn drive(run: &Run, id: &str, start: usize, mut node: String) -> laravel::Result<()> {
+    for index in start..1000 {
+        node = run
+            .step(format!("node-{index}-{node}"), advance(id, &node, index))
+            .await?;
+        if node == "stop" {
+            break;
+        }
+    }
+    Ok(())
 }
 
 async fn is_recheck(id: &str) -> laravel::Result<bool> {
@@ -219,7 +237,15 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         failure
     });
     let now = iso_now();
-    if route != "stop" && index + 1 >= before["graph"]["max_steps"].as_u64().unwrap_or(80).min(1000) as usize {
+    if passed && node == "review_route" && data["route"] == "needs_decision" {
+        route = "needs_decision";
+    }
+    if passed && node == "needs_decision" {
+        route = "stop";
+    }
+    if (route != "stop" || node == "needs_decision")
+        && index + 1 >= before["graph"]["max_steps"].as_u64().unwrap_or(80).min(1000) as usize
+    {
         route = "stop";
         record["status"] = json!("failed");
         record["error"] = json!("Step budget exhausted");
@@ -232,13 +258,22 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         .push(json!({"id":step,"node_id":node,"status":status,"output":data,"visit":visit,"route":route}));
     record["step_count"] = json!(record["steps"].as_array().unwrap().len());
     record["artifacts"].as_array_mut().unwrap().push(json!({"id":artifact,"node_id":node,"step_id":step,"kind":node,"name":node,"data":data,"parent_ids":[],"uri":null,"created_at":now}));
+    let pending = passed && record["status"] != "failed" && matches!(node, "outcome_review" | "needs_decision");
     let events = record["events"].as_array_mut().unwrap();
     events.push(json!({"id":events.len()+1,"node_id":node,"step_id":step,"kind":if passed {"node.completed"} else {"node.failed"},"data":data,"created_at":now}));
-    if passed && node == "outcome_review" {
+    if pending {
         events.push(json!({"id":events.len()+1,"node_id":node,"step_id":step,"kind":"approval.requested","data":{},"created_at":now}));
-        record["status"] = json!("waiting_approval");
+        record["status"] = json!(if node == "needs_decision" {
+            "needs_decision"
+        } else {
+            "waiting_approval"
+        });
+        if node == "needs_decision" {
+            record["artifacts"].as_array_mut().unwrap().last_mut().unwrap()["kind"] = json!("feature-review-route");
+        }
         let deadline = crate::routes::runs::approval_deadline(&record["graph"]["nodes"][node]);
-        record["approvals"] = json!([{"id":new_id(),"node_id":node,"step_id":step,"artifact_ids":[artifact],"candidate":record["candidate"],"created_at":now,"expires_at":deadline,"status":"pending","actor":null,"reason":null,"decided_at":null}]);
+        let candidate = record["candidate"].clone();
+        record["approvals"].as_array_mut().unwrap().push(json!({"id":new_id(),"node_id":node,"step_id":step,"artifact_ids":[artifact],"candidate":candidate,"created_at":now,"expires_at":deadline,"status":"pending","actor":null,"reason":null,"decided_at":null}));
     } else if route == "stop" {
         events.push(json!({"id":events.len()+1,"node_id":null,"step_id":null,"kind":"run.finished","data":{"status":"failed"},"created_at":now}));
     }
@@ -897,7 +932,7 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
             "Implement the requested feature in the current files. Fix reported issues within scope. Do not edit the project contract, protected checks or OpenSpec. Do not run commands."
         }
         "acceptance" | "maintainability" => {
-            "Independently review the actual files and patch for the assigned focus. Check every acceptance criterion. Output only one JSON object with candidate (exact supplied commit), reviewer (your node), passed (boolean), and findings (array of strings)."
+            "Independently review the actual files and patch for the assigned focus. Check every acceptance criterion and recorded decision. Output only one JSON object with candidate (exact supplied commit), reviewer (your node), passed (boolean), and findings (array of strings). For an ambiguous requirement blocking approval include position: {criterion: AC-01 (one-based), constraint: {subject, when, direction: require or forbid}, requested_outcome, evidence: {path, line, quote}}. Use short lowercase hyphenated subject and when identifiers."
         }
         _ => return Err("Unknown Pi role"),
     };
@@ -1097,6 +1132,8 @@ fn supervise(record: &mut Value, runner: &Value, dir: &Path, request: &mut Value
 
 fn execute(record: &mut Value, node: &str) -> Result<Value> {
     match node {
+        "needs_decision" => return decision::conflict(record)?.ok_or("Missing conflict"),
+        "resolve_review" => return decision::resolve(record),
         "review" => return Ok(json!({"branches":["acceptance","maintainability"]})),
         "review_join" | "review_route" => {
             let mut findings = Vec::new();
@@ -1110,6 +1147,9 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
                 }
             }
             if node == "review_route" && !findings.is_empty() {
+                if let Some(conflict) = decision::conflict(record)? {
+                    return Ok(conflict);
+                }
                 record["_diagnostic"] = json!({"findings":findings});
                 return Err("Review requested changes");
             }
@@ -1137,6 +1177,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
     }
     let runner = &adapters[text(&input["runner"])?];
     let mut request = json!({"node":node,"base":base,"spec":input["spec"],"model":input["node_models"][node],
+        "decisions":record["_decisions"],
         "bugfix":input["bugfix"],"plan":record["_plan"],"patch":record["_patch"],"candidate":record["candidate"],"execution":input["execution"],
         "previous_patch":record["_previous_patch"],"repair_instructions":input["repair_instructions"],"failure":record["_last_failure"],"contract":contract});
     let native = runner["driver"] == "pi";
@@ -1263,6 +1304,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         };
         let findings = reply["findings"].as_array().ok_or("Missing review findings")?;
         if reply["candidate"] != revision
+            || (reply["passed"] == true && !reply["position"].is_null())
             || reply["reviewer"] != node
             || !reply["passed"].is_boolean()
             || findings.len() > 50
@@ -1273,7 +1315,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         {
             return Err("Review failed or evidence missing");
         }
-        let review = json!({"candidate":revision,"reviewer":node,"passed":reply["passed"],"findings":findings});
+        let review = json!({"candidate":revision,"reviewer":node,"passed":reply["passed"],"findings":findings,"position":reply["position"]});
         record["reviews"][node] = review.clone();
         return Ok(review);
     }

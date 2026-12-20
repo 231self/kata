@@ -27,7 +27,7 @@ impl Demo {
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-fn matches_condition(condition: &Value, outputs: &Value, output: &Value, depth: u8) -> Result<bool> {
+pub(super) fn matches_condition(condition: &Value, outputs: &Value, output: &Value, depth: u8) -> Result<bool> {
     if depth > 8 {
         return Err("Condition nesting limit exceeded");
     }

@@ -734,7 +734,11 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
     let original = record.clone();
     let mut expected = original.clone();
     let is_demo = original["mode"] == "demo";
-    if !is_demo && approved && !matches!(handoff, Some("patch" | "apply" | "commit" | "pr")) {
+    let decision = !is_demo && original["status"] == "needs_decision";
+    if original["_legacy"] == true {
+        return fail(409, "Imported approvals are historical");
+    }
+    if !is_demo && !decision && approved && !matches!(handoff, Some("patch" | "apply" | "commit" | "pr")) {
         return fail(409, "Select a supported handoff");
     }
     let (node_id, step_id) = {
@@ -747,8 +751,16 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
         else {
             return fail(404, "Unknown approval");
         };
-        if original["status"] != "waiting_approval"
-            || approval["node_id"] != if is_demo { "approve" } else { "outcome_review" }
+        if (!decision && original["status"] != "waiting_approval")
+            || approval["node_id"]
+                != if is_demo {
+                    "approve"
+                } else if decision {
+                    "needs_decision"
+                } else {
+                    "outcome_review"
+                }
+            || !approval["expires_at"].as_str().is_some_and(|end| end > now.as_str())
             || approval["candidate"] != original["candidate"]
             || approval["status"].as_str() != Some("pending")
         {
@@ -762,11 +774,18 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
         (approval["node_id"].clone(), approval["step_id"].clone())
     };
     record["updated_at"] = json!(now);
-    if is_demo {
+    if is_demo || decision {
         if handoff.is_some() {
-            return fail(422, "Demo releases are local");
+            return fail(422, "This decision cannot authorize a handoff");
         }
-        if let Err(e) = demo::resume(&mut record, approved) {
+        if decision {
+            record["status"] = json!("queued");
+            let events = record["events"].as_array_mut().unwrap();
+            events.push(
+                json!({"id":events.len()+1,"kind":if approved{"approval.approved"}else{"approval.rejected"},
+                "node_id":node_id,"step_id":step_id,"data":{"actor":actor,"approval_id":approval_id},"created_at":now}),
+            );
+        } else if let Err(e) = demo::resume(&mut record, approved) {
             return fail(409, e);
         }
         let old = original.to_string();
@@ -782,17 +801,26 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
             if count != 1 {
                 return Err(std::io::Error::other("Decision conflict").into());
             }
-            demo::Demo {
-                id: run_id.clone(),
-                start,
+            if decision {
+                delivery::ResumeReview {
+                    id: run_id.clone(),
+                    start,
+                }
+                .start()
+                .await?;
+            } else {
+                demo::Demo {
+                    id: run_id.clone(),
+                    start,
+                }
+                .start()
+                .await?;
             }
-            .start()
-            .await?;
             Ok(())
         })
         .await;
         if result.is_err() {
-            return fail(409, "Demo decision conflict");
+            return fail(409, "Decision conflict");
         }
         return (StatusCode::ACCEPTED, Json(json!({"status":"recorded"}))).into_response();
     }
@@ -1074,6 +1102,7 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         "_patch_digest",
         "_last_failure",
         "_active_step",
+        "_decisions",
         "_blocker_count",
         "_blocker_limit",
         "_recheck",
