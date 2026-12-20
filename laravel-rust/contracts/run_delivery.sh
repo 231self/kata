@@ -9,6 +9,7 @@ npm run build
 cargo --config /opt/laravel-rust/cargo-config.toml build --offline --locked
 python3 contracts/delivery.py "$KATA_RUST_BINARY"
 python3 contracts/demo.py "$KATA_RUST_BINARY" ../workflows/demo.yaml
+python3 contracts/bugfix.py "$KATA_RUST_BINARY" ../workflows/bugfix.yaml
 python3 contracts/history.py "$KATA_RUST_BINARY"
 report="$(mktemp)"
 trap 'rm -f "$report"' EXIT

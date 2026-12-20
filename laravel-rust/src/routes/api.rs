@@ -40,6 +40,8 @@ pub fn routes(route: &mut Router) {
     route.delete("/runs/{run_id}", runs::delete);
     route.post("/runs/{run_id}/feedback", runs::add_feedback);
     route.post("/runs/{run_id}/proceed", runs::proceed);
+    route.post("/runs/{run_id}/bugfix/preflight", runs::bugfix_preflight);
+    route.post("/runs/{run_id}/bugfix", runs::bugfix);
     route.post("/runs/{run_id}/retry-feature", runs::retry_feature);
     route.post("/runs/{run_id}/discard-changes", runs::discard_changes);
     route.get("/runs/{run_id}/feature-patch", runs::feature_patch);

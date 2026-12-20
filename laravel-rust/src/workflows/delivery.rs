@@ -18,6 +18,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
+pub(crate) mod bugfix;
 pub(crate) mod graph;
 mod jj;
 
@@ -805,11 +806,16 @@ impl Drop for CommandContainer {
 
 fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
     let node = text(&request["node"])?;
-    let edit = matches!(node, "implement" | "repair");
+    let edit = matches!(node, "implement" | "repair" | "reproduce");
     let docker = edit && request["execution"] == "docker";
     let model = request["model"]["model"]
         .as_str()
         .or(config["models"][node].as_str())
+        .or_else(|| {
+            (node == "reproduce")
+                .then(|| config["models"]["implement"].as_str())
+                .flatten()
+        })
         .or_else(|| {
             (node == "supervisor")
                 .then(|| config["models"]["plan"].as_str())
@@ -859,6 +865,9 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
         cmd.args(["--thinking", effort]);
     }
     let instruction = match node {
+        "reproduce" => {
+            "Add only bugfix.test_path as a new regular Python file with one offline pytest test named test_bugfix_regression. Exercise actual project behavior and assert the expected result. Do not fix the code yet, skip tests or use xfail."
+        }
         "implement" | "repair" if docker => {
             "Use docker_exec to inspect, implement and test the requested change in /workspace. Preserve the project contract, protected checks and OpenSpec."
         }
@@ -1110,7 +1119,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
     }
     let runner = &adapters[text(&input["runner"])?];
     let mut request = json!({"node":node,"base":base,"spec":input["spec"],"model":input["node_models"][node],
-        "plan":record["_plan"],"patch":record["_patch"],"candidate":record["candidate"],"execution":input["execution"],
+        "bugfix":input["bugfix"],"plan":record["_plan"],"patch":record["_patch"],"candidate":record["candidate"],"execution":input["execution"],
         "previous_patch":record["_previous_patch"],"repair_instructions":input["repair_instructions"],"failure":record["_last_failure"],"contract":contract});
     let native = runner["driver"] == "pi";
     if node == "plan" {
@@ -1124,7 +1133,11 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
     }
     let scratch = Scratch::create(repo, base)?;
     let dir = &scratch.0;
-    if matches!(node, "implement" | "repair") {
+    if matches!(node, "implement" | "repair" | "reproduce") {
+        if input["bugfix"].is_object() && node != "reproduce" {
+            request["repair_instructions"] =
+                json!("Fix only the reported bug. Preserve the regression test byte for byte.");
+        }
         if node == "repair" && input["super_god_mode"] == true {
             let review = Scratch::create(repo, base)?;
             let (sha, files) = candidate(&review.0, base, text(&record["_patch"])?, &project, &contract)?;
@@ -1147,6 +1160,15 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
     let mut revision = base.to_owned();
     if node != "baseline" {
         let (sha, files) = candidate(dir, base, text(&record["_patch"])?, &project, &contract)?;
+        if input["bugfix"].is_object() {
+            if node == "reproduce" {
+                return bugfix::reproduce(record, dir, &project, &contract, &sha);
+            }
+            bugfix::sealed(record, dir)?;
+            if node == "checks" {
+                bugfix::check(record, dir, &project, &sha)?;
+            }
+        }
         if matches!(node, "implement" | "repair") {
             if record["candidate"] == sha {
                 return Err("No change after repair");
@@ -1206,7 +1228,11 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         if node == "checks" {
             record["checks"] = json!(evidence)
         }
-        return Ok(json!({"candidate":revision,"checks":evidence}));
+        let mut report = json!({"candidate":revision,"checks":evidence});
+        if input["bugfix"].is_object() {
+            report["regression"] = json!({"candidate":revision,"test_path":input["bugfix"]["test_path"],"passed":true});
+        }
+        return Ok(report);
     }
     if node != "outcome_review" {
         if !native && runner["acceptance"] == runner["maintainability"] {
@@ -1271,6 +1297,9 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
 
 fn verify(record: &Value, contract: &Value, project: &Value) -> Result<()> {
     let sha = text(&record["candidate"])?;
+    if record["inputs"]["_sdlc_feature"]["bugfix"].is_object() && record["_regression_passed"] != sha {
+        return Err("Missing regression proof");
+    }
     let checks = array(&record["checks"])?;
     let expected = array(&project["checks"])?
         .iter()
@@ -1297,6 +1326,9 @@ fn verify(record: &Value, contract: &Value, project: &Value) -> Result<()> {
 }
 
 pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
+    if record["inputs"]["_sdlc_feature"]["bugfix"].is_object() && kind != "patch" {
+        return Err("Bugfix requires patch handoff");
+    }
     let (project, adapters) = context(record)?;
     let input = &record["inputs"]["_sdlc_feature"];
     let base = text(&input["base_sha"])?;

@@ -61,10 +61,22 @@ pub(crate) fn valid(graph: &Value) -> bool {
     if branches != ["acceptance", "maintainability"] || edges(graph, "review").any(|e| !e["condition"].is_null()) {
         return false;
     }
+    if graph["id"] == "feature-bugfix" {
+        if nodes["intake"]["kind"] != "action"
+            || nodes["reproduce"]["kind"] != "action"
+            || target(graph, "intake", "pass") != Some("reproduce")
+            || target(graph, "reproduce", "reproduced") != Some("implement")
+            || target(graph, "reproduce", "not_reproduced") != Some("not_reproduced")
+        {
+            return false;
+        }
+    } else if [("intake", "baseline"), ("baseline", "plan"), ("plan", "implement")]
+        .iter()
+        .any(|&(from, to)| nodes[from]["kind"] != "action" || target(graph, from, "pass") != Some(to))
+    {
+        return false;
+    }
     for (from, to) in [
-        ("intake", "baseline"),
-        ("baseline", "plan"),
-        ("plan", "implement"),
         ("implement", "checks"),
         ("checks", "review"),
         ("acceptance", "review_join"),
@@ -99,6 +111,7 @@ pub(super) fn can_repair(graph: &Value, node: &str) -> bool {
 pub(super) fn next<'a>(graph: &'a Value, node: &'a str) -> Option<&'a str> {
     match node {
         "outcome_review" => None,
+        "reproduce" => target(graph, node, "reproduced"),
         "review" => edges(graph, node).next()?["target"].as_str(),
         "acceptance" | "maintainability" => {
             let mut branches = edges(graph, "review");

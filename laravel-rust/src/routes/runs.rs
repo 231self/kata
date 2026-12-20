@@ -894,6 +894,29 @@ pub async fn add_feedback(Params(run_id): Params<String>, request: Request) -> R
     (StatusCode::CREATED, Json(item)).into_response()
 }
 
+async fn preflight(parent: Value) -> Response {
+    match tokio::task::spawn_blocking(move || delivery::bugfix::preflight(&parent)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => fail(409, e),
+        Err(_) => fail(503, "Preflight unavailable"),
+    }
+}
+
+pub async fn bugfix_preflight(Params(id): Params<String>) -> Response {
+    match document(&id).await {
+        Ok(Some(run)) => preflight(run).await,
+        Ok(None) => fail(404, "Unknown run"),
+        Err(e) => e,
+    }
+}
+
+pub async fn bugfix(Params(id): Params<String>, request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "Invalid JSON");
+    };
+    continuation(&id, &payload, "bugfix").await
+}
+
 async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     let Some(source) = (match document(run_id).await {
         Ok(value) => value,
@@ -902,7 +925,10 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         return fail(404, "Unknown run");
     };
     let status = source["status"].as_str().unwrap_or_default();
-    if !matches!(status, "failed" | "stopped") {
+    if source["mode"] != "feature"
+        || source["inputs"]["_sdlc_feature"]["bugfix"].is_object()
+        || !matches!(status, "failed" | "stopped")
+    {
         return fail(409, "Only a failed or stopped feature run can be continued");
     }
     let Some(key) = payload["request_id"]
@@ -958,6 +984,34 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     child["_request"] = json!(fingerprint);
     if kind == "proceed" {
         child["_previous_patch"] = source["_patch"].clone();
+        if !payload["bugfix_run"].is_null() {
+            let Some(fix_id) = payload["bugfix_run"].as_str() else {
+                return fail(422, "Invalid Bugfix run");
+            };
+            let fix = match document(fix_id).await {
+                Ok(Some(fix)) => fix,
+                Ok(None) => return fail(404, "Unknown Bugfix run"),
+                Err(e) => return e,
+            };
+            let link = &fix["inputs"]["_sdlc_feature"]["bugfix"];
+            if fix["graph_id"] != "feature-bugfix"
+                || fix["status"] != "succeeded"
+                || fix["handoff"] != "patch"
+                || link["parent_run"] != run_id
+                || link["candidate"] != source["candidate"]
+                || fix["_policy"] != source["_policy"]
+                || !fix["approvals"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|a| a["status"] == "approved" && a["candidate"] == fix["candidate"])
+                })
+                || delivery::revalidate(&fix, true).is_err()
+            {
+                return fail(409, "Select an approved Bugfix for this candidate");
+            }
+            child["_previous_patch"] = fix["_patch"].clone();
+            child["inputs"]["_sdlc_feature"]["bugfix_run"] = json!(fix_id);
+        }
         child["inputs"]["_sdlc_feature"]["repair_instructions"] = payload["repair_instructions"].clone();
     } else {
         child.as_object_mut().unwrap().remove("_previous_patch");
@@ -996,6 +1050,15 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     child["handoff"] = Value::Null;
     child["outcome"] = Value::Null;
     child["lineage"] = json!({"kind": kind, "source_run": run_id});
+    if kind == "bugfix" {
+        if let Err(e) = delivery::bugfix::prepare(&source, &mut child, payload) {
+            return fail(422, e);
+        }
+        let response = preflight(source.clone()).await;
+        if !response.status().is_success() {
+            return response;
+        }
+    }
     let mut chain = source
         .get("chain")
         .and_then(Value::as_array)
