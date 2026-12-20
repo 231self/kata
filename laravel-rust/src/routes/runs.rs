@@ -25,10 +25,23 @@ pub struct OutcomeQuery {
 }
 
 pub(crate) fn iso_now() -> String {
+    iso_after(0)
+}
+
+pub(crate) fn approval_deadline(node: &Value) -> String {
+    let seconds = match &node["params"]["timeout_seconds"] {
+        Value::Null => 604800,
+        value => value.as_u64().filter(|s| *s <= 31536000).unwrap_or(0),
+    };
+    iso_after(seconds as i64)
+}
+
+fn iso_after(offset: i64) -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + offset;
     let days = seconds.div_euclid(86_400);
     let rem = seconds.rem_euclid(86_400);
     let z = days + 719_468;
@@ -52,6 +65,37 @@ pub(crate) fn iso_now() -> String {
     )
 }
 
+async fn expire_pending(mut run: Value) -> Result<Value, Response> {
+    if run["_legacy"] == true || !matches!(run["status"].as_str(), Some("waiting_approval" | "needs_decision")) {
+        return Ok(run);
+    }
+    let now = iso_now();
+    let Some(pending) = run["approvals"].as_array().and_then(|items| {
+        items
+            .iter()
+            .position(|a| a["status"] == "pending" && a["expires_at"].as_str().is_some_and(|end| end <= now.as_str()))
+    }) else {
+        return Ok(run);
+    };
+    let before = run.clone();
+    let approval = &mut run["approvals"][pending];
+    approval["status"] = json!("expired");
+    approval["decided_at"] = json!(now);
+    let mut event = json!({"kind":"approval.expired","step_id":approval["step_id"],"node_id":approval["node_id"],
+        "data":{"approval_id":approval["id"]},"created_at":now});
+    let events = run["events"]
+        .as_array_mut()
+        .ok_or_else(|| fail(503, "Invalid event history"))?;
+    event["id"] = json!(events.len() + 1);
+    events.push(event);
+    run["status"] = json!("failed");
+    run["error"] = json!("Approval expired");
+    run["updated_at"] = json!(now);
+    finish_event(&mut run);
+    delivery::replace(&before, &run).await?;
+    Ok(run)
+}
+
 async fn documents() -> Result<Vec<Value>, Response> {
     let rows = db::query!("SELECT payload FROM kata_runs ORDER BY created_at DESC, id DESC")
         .select()
@@ -64,7 +108,7 @@ async fn documents() -> Result<Vec<Value>, Response> {
         if document.get("status").and_then(Value::as_str) == Some("deleted") {
             continue;
         }
-        documents.push(document);
+        documents.push(expire_pending(document).await?);
     }
     Ok(documents)
 }
@@ -81,7 +125,7 @@ pub(crate) async fn document(run_id: &str) -> Result<Option<Value>, Response> {
     if document.get("status").and_then(Value::as_str) == Some("deleted") {
         return Ok(None);
     }
-    Ok(Some(document))
+    Ok(Some(expire_pending(document).await?))
 }
 
 pub(crate) fn new_id() -> String {

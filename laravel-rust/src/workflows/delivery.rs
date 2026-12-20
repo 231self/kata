@@ -237,7 +237,8 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
     if passed && node == "outcome_review" {
         events.push(json!({"id":events.len()+1,"node_id":node,"step_id":step,"kind":"approval.requested","data":{},"created_at":now}));
         record["status"] = json!("waiting_approval");
-        record["approvals"] = json!([{"id":new_id(),"node_id":node,"step_id":step,"artifact_ids":[artifact],"candidate":record["candidate"],"created_at":now,"status":"pending","actor":null,"reason":null,"decided_at":null}]);
+        let deadline = crate::routes::runs::approval_deadline(&record["graph"]["nodes"][node]);
+        record["approvals"] = json!([{"id":new_id(),"node_id":node,"step_id":step,"artifact_ids":[artifact],"candidate":record["candidate"],"created_at":now,"expires_at":deadline,"status":"pending","actor":null,"reason":null,"decided_at":null}]);
     } else if route == "stop" {
         events.push(json!({"id":events.len()+1,"node_id":null,"step_id":null,"kind":"run.finished","data":{"status":"failed"},"created_at":now}));
     }

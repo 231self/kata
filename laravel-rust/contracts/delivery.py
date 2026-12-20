@@ -348,6 +348,17 @@ def exercise(root):
         ]:
             post("/api/features", dict(data, **change), code)
         assert request("/api/runs") == initial
+        short = json.loads(json.dumps(flow))
+        short["id"] = f"feature-flow-expiry-{suffix}"
+        short["nodes"]["outcome_review"]["params"]["timeout_seconds"] = 1
+        short = post("/api/feature-flows", {"graph": short, "expected_version": 0}, 201)
+        expiring = (
+            "/api/runs/"
+            + post(
+                "/api/features",
+                dict(data, flow_id=short["id"], flow_version=short["version"]),
+            )["id"]
+        )
         limited = dict(flow, id=f"feature-flow-budget-{suffix}", max_steps=8)
         limited = post(
             "/api/feature-flows", {"graph": limited, "expected_version": 0}, 201
@@ -360,7 +371,8 @@ def exercise(root):
             )["id"]
         )
         workspace_api = "/api/feature-projects/" + registered["id"]
-        assert request(workspace_api + "/contract")["valid"]
+        loaded = request(workspace_api + "/contract")
+        assert loaded["valid"]
         workspace_contract = workspace / ".kata" / "project.json"
         original = workspace_contract.read_text()
         draft = json.loads(original)
@@ -369,7 +381,16 @@ def exercise(root):
         assert workspace_contract.read_text() == original
         draft["slicing"]["requirements_per_run"] = 1
         draft["stack"]["name"] = "updated"
-        post(workspace_api + "/contract", {"contract": draft}, 200)
+        save = {
+            "contract": draft,
+            "expected_base_sha": base,
+            "expected_sha256": loaded["sha256"],
+        }
+        post(workspace_api + "/contract", dict(save, expected_base_sha="old"), 409)
+        post(workspace_api + "/contract", save, 200)
+        post(
+            workspace_api + "/contract", dict(save, contract=json.loads(original)), 409
+        )
         pending = request(workspace_api + "/contract")
         assert (
             pending["status"] == "uncommitted"
@@ -441,6 +462,21 @@ def exercise(root):
     work()
     with server(env):
         exhausted = request(limited_run)
+        expired = request(expiring)
+        decision = expired["approvals"][0]
+        assert decision["status"] == "expired" and expired["status"] == "failed"
+        post(
+            expiring + "/approvals/" + decision["id"],
+            {"approved": True, "actor": "Late", "handoff": "apply"},
+            409,
+        )
+        assert (
+            sum(
+                event["kind"] == "approval.expired"
+                for event in request(expiring)["events"]
+            )
+            == 1
+        )
         interrupted_chain = request(interrupted + "/chain")["runs"]
         assert len(interrupted_chain) == 2
         second = request("/api/runs/" + interrupted_chain[1]["id"])

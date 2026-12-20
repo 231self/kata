@@ -62,11 +62,15 @@ export function ProjectOnboarding({ project, status, onClose, onRefresh }: {
   }
 
   async function save() {
+    if (!status || status.project !== project.id) {
+      setErrors(["Refresh the project contract before saving."]);
+      return;
+    }
     const contract = await validate();
     if (!contract) return;
     setBusy("save");
     try {
-      const saved = await api.saveFeatureContract(project.id, contract);
+      const saved = await api.saveFeatureContract(project.id, contract, status);
       setNotice(`Saved ${saved.path}. Commit this file to the project base branch before starting a run.`);
       onRefresh();
     } catch (error) {

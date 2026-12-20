@@ -337,9 +337,9 @@ export const api = {
   validateFeatureContract: (project: string, contract: unknown) =>
     post<{ valid: boolean; errors: string[]; contract: Record<string, unknown> | null }>(
       `/feature-projects/${encodeURIComponent(project)}/contract/validate`, { contract }),
-  saveFeatureContract: (project: string, contract: unknown) =>
+  saveFeatureContract: (project: string, contract: unknown, status: FeatureContractStatus) =>
     post<{ path: string; status: string; sha256: string; contract: Record<string, unknown> }>(
-      `/feature-projects/${encodeURIComponent(project)}/contract`, { contract }),
+      `/feature-projects/${encodeURIComponent(project)}/contract`, { contract, expected_base_sha: status.base_sha, expected_sha256: status.sha256 }),
   featureRunners: (signal: AbortSignal) => request<{ default: Runner; runners: RunnerOption[] }>("/feature-runners", { signal }),
   runnerModels: (runner: Runner, signal: AbortSignal) => request<ModelOption[]>(`/feature-runners/${runner}/models`, { signal }),
   workspaceConfig: (signal: AbortSignal) => request<{ roots: string[] }>("/feature-workspaces/config", { signal }),

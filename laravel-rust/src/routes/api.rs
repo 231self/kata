@@ -154,10 +154,9 @@ async fn projects() -> Response {
         out.push(json!({"id":id,"name":p["name"],"draft_pr":!p["github_repo"].is_null()}));
     }
     if env::var_os("SDLC_FEATURE_WORKSPACE_ROOTS").is_some() {
-        let roots = match roots() {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
+        if let Err(e) = roots() {
+            return e;
+        }
         let exists = laravel::db::transaction(async |tx| Ok(tx.schema().has_table("kata_workspaces").await?)).await;
         if exists.is_err() {
             return fail(503, "database unavailable");
@@ -177,11 +176,7 @@ async fn projects() -> Response {
                 ) else {
                     return fail(503, "Invalid workspace");
                 };
-                let path = FsPath::new(&checkout);
-                if !obj.contains_key(&id)
-                    && path.canonicalize().is_ok_and(|p| p == path)
-                    && roots.iter().any(|r| path.starts_with(r))
-                {
+                if !obj.contains_key(&id) && workspace_project(&name, &checkout).is_ok() {
                     out.push(json!({"id":id,"name":name,"draft_pr":false}));
                 }
             }
@@ -285,6 +280,9 @@ async fn contract_edit(id: &str, request: Request, save: bool) -> Response {
     if let Err(error) = result {
         return fail(422, error);
     }
+    if payload["expected_base_sha"] != base || !payload["expected_sha256"].is_string() {
+        return fail(409, "Refresh the contract and confirm the current base");
+    }
     let directory = repo.join(".kata");
     if !directory.exists() && fs::create_dir(&directory).is_err() {
         return fail(409, "Cannot create contract directory");
@@ -293,6 +291,12 @@ async fn contract_edit(id: &str, request: Request, save: bool) -> Response {
         return fail(409, "Unsafe contract directory");
     }
     let path = directory.join("project.json");
+    let Ok(lock) = fs::File::open(&directory) else {
+        return fail(409, "Cannot lock contract directory");
+    };
+    if lock.try_lock().is_err() {
+        return fail(409, "Another contract edit is in progress");
+    }
     if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
         return fail(409, "Unsafe contract path");
     }
@@ -301,13 +305,25 @@ async fn contract_edit(id: &str, request: Request, save: bool) -> Response {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(raw.as_bytes())?;
         file.sync_all()?;
-        if directory.canonicalize()? != directory {
-            return Err(std::io::Error::other("Directory changed"));
+        let current = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= 65536 => delivery::digest(fs::read(&path)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            _ => return Err(std::io::Error::other("Unsafe contract file")),
+        };
+        if directory.canonicalize()? != directory
+            || payload["expected_sha256"] != current
+            || delivery::base_revision(repo, project["base_branch"].as_str().unwrap()).as_ref() != Ok(&base)
+        {
+            return Err(std::io::Error::other("Checkout changed"));
         }
         fs::rename(&tmp, &path)
     };
     if write().is_err() {
-        return fail(409, "Cannot save project contract");
+        let _ = fs::remove_file(&tmp);
+        return fail(
+            409,
+            "Cannot save project contract. Refresh and check for concurrent edits.",
+        );
     }
     Json(json!({"path":".kata/project.json","status":"uncommitted","sha256":delivery::digest(raw),"contract":contract}))
         .into_response()
@@ -358,7 +374,7 @@ async fn contract_status(Params(id): Params<String>) -> Response {
     let valid = status == "ready";
     let errors = result.as_ref().err().into_iter().collect::<Vec<_>>();
     let contract = result.as_ref().ok().and_then(Option::as_ref);
-    let sha = delivery::digest(working.as_deref().unwrap_or_default());
+    let sha = working.as_deref().map(delivery::digest).unwrap_or_default();
     let template = json!({"version":1,"stack":{"name":"","root":"."},"architecture":{"domain":["src"],"tests":["tests"]},
         "definition_of_done":{"require":["Verify every selected requirement with behavior tests"],"forbid":[]},
         "slicing":{"requirements_per_run":1,"max_changed_files":8,"stop_on_no_change":true,"stop_after_repeated_blocker":2},

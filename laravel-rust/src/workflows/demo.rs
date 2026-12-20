@@ -249,7 +249,8 @@ fn execute(r: &mut Value, node: &str, index: usize) -> Result<()> {
             .find(|a| a["node_id"] == "package" && a["data"]["commit_sha"] == candidate)
             .ok_or("Missing package")?["id"]
             .clone();
-        r["approvals"].as_array_mut().unwrap().push(json!({"id":new_id(),"step_id":step,"node_id":node,"status":"pending","candidate":candidate,"artifact_ids":[package],"created_at":iso_now()}));
+        let deadline = crate::routes::runs::approval_deadline(&spec);
+        r["approvals"].as_array_mut().unwrap().push(json!({"id":new_id(),"step_id":step,"node_id":node,"status":"pending","candidate":candidate,"artifact_ids":[package],"created_at":iso_now(),"expires_at":deadline}));
         r["status"] = json!("waiting_approval");
         event(r, node, "approval.requested", json!({}));
     } else if spec["kind"] != "terminal" {
