@@ -11,6 +11,17 @@ jobs:
   laravel-rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: kata_test_ci
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - "127.0.0.1:5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kata_test_ci"
+          --health-interval 2s --health-timeout 3s --health-retries 30
     defaults:
       run:
         working-directory: laravel-rust
@@ -26,62 +37,17 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --ignore-scripts
+      - run: npm run types:check
+      - run: python3 -m pip install PyYAML==6.0.3
       - run: npx playwright install --with-deps chromium
       - run: cargo fetch --locked
       - run: sh scripts/check-offline.sh
       - run: python3 contracts/discovery_config_contract.py "$KATA_RUST_BINARY"
       - run: python3 contracts/openspec_discovery_contract.py "$KATA_RUST_BINARY"
       - run: node_modules/.bin/playwright test --forbid-only
-  python:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    services:
-      db:
-        image: postgres:17-alpine
+      - run: python3 contracts/decision.py "$KATA_RUST_BINARY" ../workflows/feature.yaml
+      - run: python3 contracts/bugfix.py "$KATA_RUST_BINARY" ../workflows/bugfix.yaml
+      - run: python3 contracts/demo.py "$KATA_RUST_BINARY" ../workflows/demo.yaml
+      - run: sh scripts/check-postgres.sh
         env:
-          POSTGRES_DB: graphlab
-          POSTGRES_USER: graphlab
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - "5432:5432"
-        options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U graphlab -d graphlab"
-          --health-interval 2s --health-timeout 3s --health-retries 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - run: uv sync --locked
-      - run: uv run --locked ruff check backend tests scripts
-      - name: Test SQLite
-        run: uv run --locked pytest -ra
-      - name: Test PostgreSQL integration
-        run: uv run --locked pytest -ra -m integration
-        env:
-          SDLC_TEST_DATABASE_URL: postgresql://graphlab@127.0.0.1:5432/graphlab
-
-  dashboard:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: npm ci --prefix frontend
-      - run: npm run build --prefix frontend
-      - run: npx playwright install --with-deps chromium
-        working-directory: frontend
-      - run: docker compose up -d --build --wait
-      - run: npm run test:e2e --prefix frontend
-        env:
-          SDLC_E2E_URL: http://127.0.0.1:8080
-      - if: failure()
-        run: docker compose logs --no-color
-      - if: always()
-        run: docker compose down --volumes
+          KATA_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/kata_test_ci
