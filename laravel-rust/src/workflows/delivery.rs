@@ -36,7 +36,7 @@ impl Deliver {
             "intake"
         }
         .to_owned();
-        for index in 0..=1000 {
+        for index in 0..1000 {
             node = run
                 .step(format!("node-{index}-{node}"), advance(&self.id, &node, index))
                 .await?;
@@ -106,8 +106,30 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         return Ok("stop".into());
     }
     let mut started = before.clone();
+    let reason = if before["_active_step"].is_object() {
+        Some("Interrupted step. Inspect the prior attempt before retrying.")
+    } else if before["graph"]["nodes"][node]["max_visits"]
+        .as_u64()
+        .is_some_and(|max| u64::from(visit) >= max)
+    {
+        Some("Node visit budget exhausted")
+    } else {
+        None
+    };
+    if let Some(error) = reason {
+        started["status"] = json!("failed");
+        started["error"] = json!(error);
+        started["updated_at"] = json!(iso_now());
+        let events = started["events"].as_array_mut().unwrap();
+        events.push(json!({"id":events.len()+1,"node_id":node,"step_id":before["_active_step"]["id"],"kind":"run.finished","data":{"status":"failed","error":error},"created_at":iso_now()}));
+        replace(&before, &started)
+            .await
+            .map_err(|_| std::io::Error::other("Run changed"))?;
+        return Ok("stop".into());
+    }
     let step = new_id();
     started["status"] = json!("running");
+    started["_active_step"] = json!({"id":step,"node":node,"index":index});
     activity(&mut started, node, &step, "session_started");
     started["updated_at"] = json!(iso_now());
     let events = started["events"].as_array_mut().unwrap();
@@ -131,18 +153,8 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
     let mut record = started.clone();
     let action = node.to_owned();
     let result = tokio::task::spawn_blocking(move || {
-        let result = if record["step_count"].as_u64().unwrap_or_default()
-            >= record["graph"]["max_steps"].as_u64().unwrap_or(80)
-        {
-            Err("Step budget exhausted")
-        } else if record["graph"]["nodes"][&action]["max_visits"]
-            .as_u64()
-            .is_some_and(|max| u64::from(visit) >= max)
-        {
-            Err("Node visit budget exhausted")
-        } else {
-            execute(&mut record, &action)
-        };
+        let result = execute(&mut record, &action);
+        record.as_object_mut().unwrap().remove("_active_step");
         (record, result)
     })
     .await
@@ -207,6 +219,11 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         failure
     });
     let now = iso_now();
+    if route != "stop" && index + 1 >= before["graph"]["max_steps"].as_u64().unwrap_or(80).min(1000) as usize {
+        route = "stop";
+        record["status"] = json!("failed");
+        record["error"] = json!("Step budget exhausted");
+    }
     let artifact = new_id();
     let status = if passed { "succeeded" } else { "failed" };
     record["steps"]

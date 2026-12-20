@@ -1029,6 +1029,7 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         "_output",
         "_patch_digest",
         "_last_failure",
+        "_active_step",
         "_blocker_count",
         "_blocker_limit",
         "_recheck",
