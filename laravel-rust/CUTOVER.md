@@ -1,0 +1,76 @@
+# Kata Rust deployment and recovery
+
+Keep the current API and frontend serving until the final switch is approved.
+Use a separate database, private backup directory, and isolated network for rehearsal.
+Do not connect a rehearsal worker to the live queue.
+
+## Verify the candidate
+
+From `laravel-rust`, with locked dependencies available, run `sh scripts/check-offline.sh`.
+This uses SQLite even if the shell has a PostgreSQL test URL. Run the Playwright
+suite with `KATA_RUST_BINARY` pointing to the absolute path of the built executable.
+The offline image also supports `sh contracts/run_delivery.sh` in a fresh checkout.
+It independently builds the application and checks that Chromium completed the
+workflow without skipped tests. Test providers and the draft publisher are fixtures.
+
+For PostgreSQL, create an empty **disposable** `kata_test_*` database with a user
+able to create numbered testing databases. Set `KATA_TEST_POSTGRES_URL` to its URL,
+for example `postgres://postgres@127.0.0.1/kata_test_rehearsal`, only for
+`sh scripts/check-postgres.sh`. Laravel tests verify PostgreSQL's version and
+the numbered database name. The HTTP harness runs migrations and a real worker
+on the explicitly selected test database and leaves its test data there.
+
+Require the configured project checks, separate acceptance and maintainability
+reviews of the exact candidate, and operator approval. Verify the deployed Pi
+and Docker setup with a disposable project. A passing fixture suite cannot
+substitute for these checks.
+
+## Backup and rehearsal
+
+1. Drain outstanding approvals and active work. Freeze writes before the final
+   export. For a legacy SQLite installation, use Python 3.11+ once:
+   `python3 scripts/legacy_snapshot.py "$BACKUP" --database "$LEGACY_DB" --work "$WORK_ROOT"`.
+   Use a new directory outside the work root. The snapshot contains private
+   repository and session data. Keep it outside version control. Back up the
+   registry, deployment secrets and service configuration separately.
+2. Read `report.json`. Resolve missing references before production import.
+   Do not recreate deleted work or infer an approval from a workflow status.
+   A nonzero exit for broken references still leaves the snapshot for inspection.
+3. Verify restoration into a **new** directory with
+   `python3 scripts/legacy_snapshot.py "$BACKUP" --restore "$RESTORED"`.
+   This checks file contents, link targets, and SQLite integrity.
+4. Configure Laravel `APP_KEY`, `DB_CONNECTION` and `DATABASE_URL` for a separate
+   empty target. Run `"$KATA_RUST_BINARY" migrate --force` and
+   `"$KATA_RUST_BINARY" kata:import-history "$BACKUP"`. For diagnosis only,
+   `APP_ENV=testing` and `--rehearsal` permit inspecting unresolved references.
+   The importer checks the projection digest and counts in a single transaction.
+   Compare IDs, history, approvals, evidence, task progress and chains over HTTP.
+   Imported history carries no executable approval authority. Legacy continuation
+   and older file diffs require separate verification before switching.
+
+## Switch and rollback
+
+Use absolute paths for `KATA_RUST_BINARY`, `SDLC_FEATURE_PROJECTS`,
+`KATA_DISCOVERY_CONFIG` and approved `SDLC_FEATURE_WORKSPACE_ROOTS`. Default
+trusted hosts are local. Restrict access to the operator; host validation does
+not authenticate users. Keep the registry and discovery files outside checkouts.
+The registry supplies `checkout`, `base_branch`, `name`, `github_repo`,
+`allowed_paths`, `check_image` and `checks`. Configure the discovery file's
+`adapters.pi` with `driver: "pi"`, absolute `executable`, `agent_directory`,
+`guard` (scripts/pi_guard.ts), and `models` keyed by workflow role. Docker
+coding additionally requires `docker_guard` (scripts/pi_docker.ts),
+`command_image`, a non-root worker and a runner advertised with `docker: true`.
+Only configure `adapters.publish` with a trusted draft publication executable.
+
+After authorization and final verification, run `sh scripts/serve-kata.sh`
+under the service supervisor. It starts the same binary as a database worker
+and an HTTP server serving compiled Inertia assets. Check `/api/health`, `/`,
+history, a representative chain and a disposable end-to-end patch before
+directing traffic to Rust. Keep writes frozen until these checks pass.
+
+If checks fail, stop the new supervisor and restore the old service configuration
+and traffic. Use the untouched old database and work root, or the verified
+restoration's `legacy.sqlite` and `work` when necessary. Never overwrite a live
+SQLite file or reuse stale WAL files. If new writes have been accepted, freeze
+and reconcile those records before any rollback. Retire old startup paths only
+after the authorized switch succeeds.

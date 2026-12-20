@@ -22,9 +22,9 @@ pub fn configure() -> ApplicationBuilder {
                 .health("/up");
         })
         .with_middleware(|middleware, _| {
+            middleware.append(trusted_hosts);
             middleware.web(|web| {
-                web.append(trusted_hosts)
-                    .append(inertia::middleware(HandleInertiaRequests));
+                web.append(inertia::middleware(HandleInertiaRequests));
             });
         })
 }

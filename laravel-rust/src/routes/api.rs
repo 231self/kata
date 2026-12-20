@@ -18,6 +18,9 @@ pub fn routes(route: &mut Router) {
     route.get("/feature-runners/{runner}/models", models);
     route.get("/feature-projects", projects);
     route.get("/feature-projects/{project}/run-options", options);
+    route.get("/feature-projects/{project}/contract", contract_status);
+    route.post("/feature-projects/{project}/contract/validate", validate_contract);
+    route.post("/feature-projects/{project}/contract", save_contract);
     route.get("/feature-projects/{project}/openspec", openspec::list);
     route.get("/feature-projects/{project}/openspec/{change}", openspec::read);
     route.post("/feature-spec/openspec-preview", openspec::preview);
@@ -140,13 +143,154 @@ async fn projects() -> Response {
         let git = Command::new("git")
             .args(["-C", path.to_str().unwrap_or(""), "rev-parse", "--is-inside-work-tree"])
             .output();
-        if !matches!(git,Ok(ref result) if result.status.success() && String::from_utf8_lossy(&result.stdout).trim()=="true")
+        if !path.join(".jj").is_dir()
+            && !matches!(git,Ok(ref result) if result.status.success() && String::from_utf8_lossy(&result.stdout).trim()=="true")
         {
             return fail(503, "invalid checkout");
         }
         out.push(json!({"id":id,"name":p["name"],"draft_pr":!p["github_repo"].is_null()}));
     }
+    if env::var_os("SDLC_FEATURE_WORKSPACE_ROOTS").is_some() {
+        let roots = match roots() {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let exists = laravel::db::transaction(async |tx| Ok(tx.schema().has_table("kata_workspaces").await?)).await;
+        if exists.is_err() {
+            return fail(503, "database unavailable");
+        }
+        if exists.unwrap() {
+            let Ok(rows) = laravel::db::query!("SELECT id,name,checkout FROM kata_workspaces ORDER BY id")
+                .select()
+                .await
+            else {
+                return fail(503, "database unavailable");
+            };
+            for row in rows {
+                let (Ok(id), Ok(name), Ok(checkout)) = (
+                    row.try_get::<String>("id"),
+                    row.try_get::<String>("name"),
+                    row.try_get::<String>("checkout"),
+                ) else {
+                    return fail(503, "Invalid workspace");
+                };
+                let path = FsPath::new(&checkout);
+                if !obj.contains_key(&id)
+                    && path.canonicalize().is_ok_and(|p| p == path)
+                    && roots.iter().any(|r| path.starts_with(r))
+                {
+                    out.push(json!({"id":id,"name":name,"draft_pr":false}));
+                }
+            }
+        }
+    }
     Json(out).into_response()
+}
+async fn validate_contract(Params(id): Params<String>, request: Request) -> Response {
+    contract_edit(&id, request, false)
+}
+
+async fn save_contract(Params(id): Params<String>, request: Request) -> Response {
+    contract_edit(&id, request, true)
+}
+
+fn contract_edit(id: &str, request: Request, save: bool) -> Response {
+    use crate::workflows::delivery;
+    use std::io::Write;
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "Invalid JSON");
+    };
+    let contract = &payload["contract"];
+    let registry = match source("SDLC_FEATURE_PROJECTS") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Some(project) = registry.get(id).filter(|v| valid_project_entry(v)) else {
+        return fail(404, "Unknown project");
+    };
+    let repo = FsPath::new(project["checkout"].as_str().unwrap());
+    if !repo.is_absolute() || repo.canonicalize().ok().as_deref() != Some(repo) {
+        return fail(409, "Unsafe checkout");
+    }
+    let Ok(base) = delivery::base_revision(repo, project["base_branch"].as_str().unwrap()) else {
+        return fail(409, "Base unavailable");
+    };
+    let raw = format!("{}\n", serde_json::to_string_pretty(contract).unwrap());
+    if raw.len() > 65536 {
+        return fail(422, "Contract too large");
+    }
+    let result = delivery::validate_contract(repo, &base, project, contract);
+    if !save {
+        return Json(
+            json!({"valid":result.is_ok(),"errors":result.err().into_iter().collect::<Vec<_>>(),"contract":contract}),
+        )
+        .into_response();
+    }
+    if let Err(error) = result {
+        return fail(422, error);
+    }
+    let directory = repo.join(".kata");
+    if !directory.exists() && fs::create_dir(&directory).is_err() {
+        return fail(409, "Cannot create contract directory");
+    }
+    if directory.canonicalize().ok() != Some(directory.clone()) || !directory.is_dir() {
+        return fail(409, "Unsafe contract directory");
+    }
+    let path = directory.join("project.json");
+    if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+        return fail(409, "Unsafe contract path");
+    }
+    let tmp = directory.join(format!(".{}.tmp", runs::new_id()));
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(raw.as_bytes())?;
+        file.sync_all()?;
+        if directory.canonicalize()? != directory {
+            return Err(std::io::Error::other("Directory changed"));
+        }
+        fs::rename(&tmp, &path)
+    };
+    if write().is_err() {
+        return fail(409, "Cannot save project contract");
+    }
+    Json(json!({"path":".kata/project.json","status":"uncommitted","sha256":delivery::digest(raw),"contract":contract}))
+        .into_response()
+}
+
+async fn contract_status(Params(id): Params<String>) -> Response {
+    let registry = match source("SDLC_FEATURE_PROJECTS") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Some(project) = registry.get(&id).filter(|p| valid_project_entry(p)) else {
+        return fail(404, "Unknown project");
+    };
+    let repo = FsPath::new(project["checkout"].as_str().unwrap());
+    let branch = project["base_branch"].as_str().unwrap();
+    let Ok(base) = crate::workflows::delivery::base_revision(repo, branch) else {
+        return fail(409, "Base unavailable");
+    };
+    let path = ".kata/project.json";
+    let result = crate::workflows::delivery::contract(repo, &base, project);
+    let valid = result.is_ok();
+    let status = if valid {
+        "ready"
+    } else if crate::workflows::delivery::git(repo, &["cat-file", "-e", &format!("{base}:{path}")], None).is_ok() {
+        "invalid"
+    } else if repo.join(path).is_file() {
+        "uncommitted"
+    } else {
+        "missing"
+    };
+    let errors = result.as_ref().err().into_iter().collect::<Vec<_>>();
+    let contract = result.as_ref().ok();
+    let sha = contract
+        .map(|c| crate::workflows::delivery::digest(c.to_string()))
+        .unwrap_or_default();
+    let template = json!({"version":1,"stack":{"name":"","root":"."},"architecture":{"domain":["src"],"tests":["tests"]},
+        "slicing":{"requirements_per_run":1,"max_changed_files":8,"stop_on_no_change":true,"stop_after_repeated_blocker":2},
+        "checks":{"candidate_only":[{"name":"Acceptance","argv":[],"timeout":600,"integrity":[{"path":"","sha256":""}]}]}});
+    Json(json!({"project":id,"path":path,"base_sha":base,"status":status,"valid":valid,"errors":errors,"contract":contract,"sha256":sha,"template":template})).into_response()
 }
 async fn options(Params(id): Params<String>) -> Response {
     let v = match source("SDLC_FEATURE_PROJECTS") {
@@ -165,16 +309,10 @@ async fn options(Params(id): Params<String>) -> Response {
     if !checkout_path.is_absolute() || !checkout_path.is_dir() {
         return fail(503, "invalid checkout");
     }
-    let sha = Command::new("git")
-        .args(["-C", checkout, "rev-parse", "--verify", &format!("{branch}^{{commit}}")])
-        .output();
-    let Ok(o) = sha else {
+    let Ok(sha) = crate::workflows::delivery::base_revision(checkout_path, branch) else {
         return fail(503, "base unavailable");
     };
-    if !o.status.success() {
-        return fail(503, "base unavailable");
-    }
-    Json(json!({"base_ref":branch,"base_sha":String::from_utf8_lossy(&o.stdout).trim(),"default_run_in":"managed","options":[{"id":"managed","name":"Kata-managed worktree","directory":null}]})).into_response()
+    Json(json!({"base_ref":branch,"base_sha":sha,"default_run_in":"managed","options":[{"id":"managed","name":"Kata-managed worktree","directory":null}]})).into_response()
 }
 pub(crate) fn valid_project_entry(p: &Value) -> bool {
     p.is_object()
@@ -273,7 +411,7 @@ async fn health() -> Response {
     } else {
         !url.trim().is_empty()
     };
-    if ready {
+    if ready && laravel::db::query!("SELECT 1 AS ready").select().await.is_ok() {
         Json(json!({"status":"ready"})).into_response()
     } else {
         fail(503, "database unavailable")

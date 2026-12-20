@@ -1,0 +1,221 @@
+"""One-time offline export of the old SQLite projections. Never write to the source."""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+
+def checksum(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def inventory(root):
+    files = {}
+    for path in root.rglob("*"):
+        rel = str(path.relative_to(root))
+        if path.is_symlink():
+            files[rel] = {"link": os.readlink(path)}
+        elif path.is_file():
+            files[rel] = checksum(path)
+    return files
+
+
+def backup(database, work, root):
+    if (
+        not database.is_file()
+        or not work.is_dir()
+        or work.is_symlink()
+        or root.resolve().is_relative_to(work.resolve())
+    ):
+        raise ValueError(
+            "Expected a database, a work directory and a separate new destination"
+        )
+    root.mkdir(mode=0o700)
+    with (
+        sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as src,
+        sqlite3.connect(root / "legacy.sqlite") as target,
+    ):
+        src.backup(target)
+    shutil.copytree(work, root / "work", symlinks=True)
+    manifest = inventory(root)
+    (root / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+
+
+def restore(root, dest):
+    if dest.resolve().is_relative_to(root.resolve()):
+        raise ValueError("Restore into a new directory outside the backup")
+    expected = json.loads((root / "manifest.json").read_text())
+    dest.mkdir(mode=0o700)
+    shutil.copy2(root / "legacy.sqlite", dest / "legacy.sqlite")
+    shutil.copytree(root / "work", dest / "work", symlinks=True)
+    if inventory(dest) != expected:
+        raise ValueError("Restored file inventory does not match backup")
+    with sqlite3.connect(
+        (dest / "legacy.sqlite").resolve().as_uri() + "?mode=ro&immutable=1", uri=True
+    ) as db:
+        if db.execute("pragma integrity_check").fetchone()[0] != "ok":
+            raise ValueError("Restored database failed integrity check")
+    print("Restored and verified", len(expected), "files and links")
+
+
+def export(root):
+    db = sqlite3.connect(
+        (root / "legacy.sqlite").resolve().as_uri() + "?mode=ro&immutable=1", uri=True
+    )
+    db.row_factory = sqlite3.Row
+
+    def rows(table):
+        for row in db.execute(f"SELECT * FROM sdlc_{table} ORDER BY id"):
+            data = dict(row)
+            for key in (
+                "graph",
+                "inputs",
+                "result",
+                "data",
+                "parent_ids",
+                "artifact_ids",
+            ):
+                if data.get(key) is not None:
+                    data[key] = json.loads(data[key])
+            for key in ("created_at", "updated_at", "decided_at", "expires_at"):
+                if data.get(key):
+                    data[key] = data[key].replace(" ", "T") + "Z"
+            yield data
+
+    runs = {r["id"]: r for r in rows("runs")}
+    issues = []
+    counts = {"runs": len(runs)}
+    for table in ("events", "artifacts", "approvals", "feedback"):
+        counts[table] = 0
+        for r in runs.values():
+            r[table] = []
+        for item in rows(table):
+            counts[table] += 1
+            runs[item["run_id"]][table].append(item)
+    for run_id, r in runs.items():
+        if r["status"] not in ("succeeded", "failed", "stopped", "rejected"):
+            raise ValueError(f"Drain active run {run_id} before exporting")
+        f = r["inputs"].get("_sdlc_feature") or {}
+        spec = f.get("spec") or {}
+        r["run_title"] = "/".join(
+            [
+                f.get("project", "Kata"),
+                spec.get("title", r["graph_name"]),
+                "feature",
+                run_id,
+            ]
+        )
+        r["lineage"] = None
+        for kind, parent in (
+            ("proceed", (f.get("proceed") or {}).get("source_run")),
+            ("retry", f.get("retry_of")),
+            ("resume", (f.get("resume") or {}).get("run_id")),
+        ):
+            if parent:
+                r["lineage"] = {"kind": kind, "source_run": parent}
+                if parent not in runs:
+                    issues.append({"run": run_id, "missing_parent": parent})
+                break
+        r["steps"] = [e for e in r["events"] if e["kind"] == "node.started"]
+        artifacts = {a["id"]: a for a in r["artifacts"]}
+        for approval in r["approvals"]:
+            if set(approval["artifact_ids"]) - artifacts.keys():
+                issues.append({"run": run_id, "broken_approval": approval["id"]})
+        for a in artifacts.values():
+            if set(a["parent_ids"] or []) - artifacts.keys():
+                issues.append({"run": run_id, "broken_artifact": a["id"]})
+        r["handoff"] = next(
+            (a["handoff"] for a in r["approvals"] if a["handoff"]), None
+        )
+        by_kind = {a["kind"]: a["data"] for a in artifacts.values()}
+        candidate = (
+            by_kind.get("feature-outcome")
+            or by_kind.get("feature-candidate")
+            or by_kind.get("feature-commit")
+            or {}
+        ).get("commit_sha")
+        r["outcome"] = {
+            "base": f.get("base_sha"),
+            "candidate": candidate,
+            "files": None,
+            "file_count": None,
+            "handoff": r["handoff"],
+            "pull_request": None,
+            "out_of_scope": [],
+            "requirements": [
+                {"id": f"R{i}", "name": name, "status": "not_verified", "findings": []}
+                for i, name in enumerate(spec.get("acceptance", []), 1)
+            ],
+            "evidence": [
+                {"id": a["id"], "label": a["name"]}
+                for a in artifacts.values()
+                if candidate and a["data"].get("commit_sha") == candidate
+            ],
+            "spec_progress": by_kind.get(
+                "feature-spec-progress",
+                {
+                    "status": "not_recorded",
+                    "requirements": [],
+                    "checked_tasks": [],
+                    "reason": "No recorded progress in legacy history.",
+                },
+            ),
+        }
+        r["_legacy"] = True
+    for r in runs.values():
+        chain = [r["id"]]
+        while runs[chain[0]]["lineage"]:
+            parent = runs[chain[0]]["lineage"]["source_run"]
+            if parent in chain:
+                raise ValueError("Cyclic run lineage")
+            chain.insert(0, parent)
+            if parent not in runs:
+                break
+        r["chain"] = chain
+    flows = {}
+    for flow in rows("feature_flows"):
+        if flow["id"] not in flows or flows[flow["id"]]["version"] < flow["version"]:
+            flows[flow["id"]] = flow
+    workspaces = list(rows("feature_workspaces"))
+    counts.update(
+        flows=len(flows),
+        workspaces=len(workspaces),
+        steps=sum(len(r["steps"]) for r in runs.values()),
+    )
+    with (root / "projections.ndjson").open("x") as output:
+        for table, records in (
+            ("runs", runs.values()),
+            ("flows", flows.values()),
+            ("workspaces", workspaces),
+        ):
+            for record in records:
+                print(json.dumps([table, record], separators=(",", ":")), file=output)
+    report = {
+        "counts": counts,
+        "issues": issues,
+        "sha256": checksum(root / "projections.ndjson"),
+    }
+    (root / "report.json").write_text(json.dumps(report, indent=2))
+    print(json.dumps(counts), "broken references:", len(issues))
+    return 1 if issues else 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    cli = argparse.ArgumentParser()
+    cli.add_argument("backup", type=Path)
+    cli.add_argument("--database", type=Path)
+    cli.add_argument("--work", type=Path)
+    cli.add_argument("--restore", type=Path)
+    args = cli.parse_args()
+    if args.restore:
+        restore(args.backup, args.restore)
+    else:
+        backup(args.database, args.work, args.backup)
+        sys.exit(export(args.backup))

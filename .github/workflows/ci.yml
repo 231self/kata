@@ -8,6 +8,30 @@ permissions:
   contents: read
 
 jobs:
+  laravel-rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: laravel-rust
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/laravel-rust/target
+      KATA_RUST_BINARY: ${{ github.workspace }}/laravel-rust/target/debug/kata-laravel-rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npx playwright install --with-deps chromium
+      - run: cargo fetch --locked
+      - run: sh scripts/check-offline.sh
+      - run: python3 contracts/discovery_config_contract.py "$KATA_RUST_BINARY"
+      - run: python3 contracts/openspec_discovery_contract.py "$KATA_RUST_BINARY"
+      - run: node_modules/.bin/playwright test --forbid-only
   python:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

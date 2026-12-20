@@ -1,0 +1,390 @@
+"""Exercise the compiled HTTP server and database queue worker offline."""
+
+import hashlib
+import itertools
+import json
+import os
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from discovery_config_contract import BINARY, DISCOVERY, request, server
+
+
+def executable(path, body):
+    path.write_text("#!/usr/bin/env python3\n" + body)
+    path.chmod(0o700)
+    return str(path)
+
+
+def fixture(root):
+    repo = root / "repo"
+    repo.mkdir()
+    (repo / ".kata").mkdir()
+    (repo / "src").mkdir()
+    (repo / "src/message").write_text("before\n")
+    (repo / "check").write_text("test -s src/message\n")
+    change = repo / "docs/openspec/changes/message"
+    spec = change / "specs/display/spec.md"
+    spec.parent.mkdir(parents=True)
+    spec.write_text(
+        "## ADDED Requirements\n\n### Requirement: Change message\nThe message SHALL change.\n"
+    )
+    (change / "tasks.md").write_text(
+        "- [ ] Change [requirement:1]\n- [ ] Other [requirement:2]\n"
+    )
+    protected = {
+        "path": "check",
+        "sha256": hashlib.sha256((repo / "check").read_bytes()).hexdigest(),
+    }
+    contract = {
+        "version": 1,
+        "stack": {"name": "test"},
+        "architecture": {"domain": ["src"]},
+        "slicing": {"requirements_per_run": 1, "max_changed_files": 1},
+        "checks": {
+            "candidate_only": [
+                {"name": "candidate", "argv": ["sh", "check"], "integrity": [protected]}
+            ]
+        },
+    }
+    (repo / ".kata/project.json").write_text(json.dumps(contract))
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    project = {
+        "name": "Messages",
+        "checkout": str(repo),
+        "base_branch": "main",
+        "github_repo": "test/messages",
+        "allowed_paths": ["src"],
+        "check_image": "fixture",
+        "checks": [{"name": "base", "argv": ["test", "-s", "src/message"]}],
+    }
+    registry = root / "projects.json"
+    registry.write_text(json.dumps({"messages": project}))
+    executable(
+        root / "docker",
+        """import sys, os
+a=sys.argv
+assert '--network=none' in a and '--read-only' in a and '--rm' in a and 'SECRET' not in os.environ
+mount=a[a.index('-v')+1]
+assert mount.endswith(':/source:ro')
+os.chdir(mount.split(':')[0])
+cmd=a[a.index('kata-check')+1:]
+os.execvp(cmd[0],cmd)
+""",
+    )
+    roles = ["plan", "implement", "acceptance", "maintainability", "repair"]
+    adapters = {}
+    for role in roles:
+        adapters[role] = executable(
+            root / role,
+            r"""import json,sys,os
+assert 'SECRET' not in os.environ
+data=json.load(sys.stdin)
+assert data['node']==os.path.basename(sys.argv[0])
+title = data['spec']['title']
+patch = 'diff --git a/src/message b/src/message\n--- a/src/message\n+++ b/src/message\n@@ -1 +1 @@\n-before\n+after\n'
+if title == 'repair' and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
+print(json.dumps({'plan':'Update message','patch':patch,
+    'candidate':'wrong' if title=='wrong' else data['candidate'],'reviewer':data['node'],
+    'passed':title!='block' and '+partial' not in (data['patch'] or '')}))
+""",
+        )
+    publish = executable(
+        root / "publish",
+        """import json,sys
+d=json.load(sys.stdin)
+assert d['draft'] and '+after' in d['patch']
+print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.com/'+d['repository']+'/pull/42'}))
+""",
+    )
+    nodes = [
+        "intake",
+        "baseline",
+        "plan",
+        "implement",
+        "checks",
+        "acceptance",
+        "maintainability",
+        "review_route",
+        "outcome_review",
+    ]
+    flow = {
+        "id": "feature-bootstrap",
+        "name": "Feature delivery",
+        "version": 2,
+        "entry": "intake",
+        "max_steps": 80,
+        "nodes": {n: {"kind": "action", "label": n, "params": {}} for n in nodes},
+        "edges": [{"source": a, "target": b} for a, b in itertools.pairwise(nodes)],
+    }
+    flow["nodes"]["repair"] = {
+        "kind": "action",
+        "label": "Repair",
+        "params": {},
+        "max_visits": 6,
+    }
+    flow["nodes"]["outcome_review"]["kind"] = "approval"
+    flow["edges"].extend(
+        [
+            {"source": "review_route", "target": "repair"},
+            {"source": "repair", "target": "checks"},
+            {"source": "checks", "target": "repair"},
+        ]
+    )
+    config = root / "discovery.json"
+    config.write_text(
+        json.dumps(
+            dict(DISCOVERY, flows=[flow], adapters={"pi": adapters, "publish": publish})
+        )
+    )
+    database = root / "test.sqlite"
+    database.touch()
+    env = {
+        "PATH": f"{root}:{os.environ['PATH']}",
+        "HOME": str(root),
+        "SECRET": "private",
+        "SDLC_FEATURE_WORKSPACE_ROOTS": str(root),
+        "SDLC_FEATURE_PROJECTS": str(registry),
+        "KATA_DISCOVERY_CONFIG": str(config),
+        "APP_ENV": "testing",
+        "APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "APP_URL": "http://127.0.0.1:8000",
+        "DB_CONNECTION": "sqlite",
+        "DATABASE_URL": f"sqlite:{database}",
+        "SESSION_DRIVER": "memory",
+        "CACHE_STORE": "memory",
+        "QUEUE_CONNECTION": "database",
+        "WORKFLOW_STORE": "database",
+        "OTEL_SDK_DISABLED": "true",
+    }
+    if "KATA_TEST_POSTGRES_URL" in os.environ:
+        url = os.environ["KATA_TEST_POSTGRES_URL"]
+        assert url.startswith(("postgres://", "postgresql://")) and url.rsplit("/", 1)[
+            1
+        ].startswith("kata_test_")
+        env.update(DB_CONNECTION="postgres", DATABASE_URL=url)
+    subprocess.run([BINARY, "migrate", "--force"], env=env, check=True)
+    return env, repo, git, base
+
+
+def exercise(root):
+    env, repo, git, base = fixture(root)
+
+    def post(path, data, code=202):
+        return request(path, code, method="POST", payload=data)
+
+    def work():
+        subprocess.run(
+            [BINARY, "queue:work", "--stop-when-empty"], env=env, check=True, timeout=30
+        )
+
+    with server(env):
+        try:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    "http://127.0.0.1:8000/api/version",
+                    headers={"Host": "[::1].invalid"},
+                )
+            )
+            raise AssertionError("untrusted host accepted")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+        snapshot = request("/api/feature-projects/messages/openspec/message")
+        selection = {
+            "change": "message",
+            "digest": snapshot["digest"],
+            "requirements": [1],
+        }
+        data = {
+            "project": "messages",
+            "runner": "pi",
+            "flow_id": "feature-bootstrap",
+            "flow_version": 2,
+            "expected_base_sha": base,
+            "openspec": selection,
+        }
+        initial = request("/api/runs")
+        status = request("/api/feature-projects/messages/contract")
+        assert status["valid"]
+        assert not post(
+            "/api/feature-projects/messages/contract/validate", {"contract": {}}, 200
+        )["valid"]
+        assert post(
+            "/api/feature-projects/messages/contract/validate",
+            {"contract": status["contract"]},
+            200,
+        )["valid"]
+        suffix = hashlib.sha256(str(root).encode()).hexdigest()[:12]
+        flow = dict(request("/api/graphs")[0], id=f"feature-flow-copy-{suffix}")
+        post("/api/feature-flows/validate", dict(flow, entry="missing"), 422)
+        saved = post("/api/feature-flows", {"graph": flow, "expected_version": 0}, 201)
+        post("/api/feature-flows", {"graph": flow, "expected_version": 0}, 409)
+        assert request("/api/graphs/" + flow["id"]) == saved
+        workspace = root / "extra"
+        workspace.mkdir()
+        registration = {"path": str(workspace), "name": "Extra " + suffix}
+        registered = post("/api/feature-workspaces", registration, 201)
+        post("/api/feature-workspaces", registration, 422)
+        (root / "link").symlink_to(workspace)
+        post(
+            "/api/feature-workspaces", {"path": str(root / "link"), "name": "Link"}, 422
+        )
+        for change, code in [
+            ({"expected_base_sha": "stale"}, 409),
+            ({"flow_version": 9}, 409),
+            ({"runner": "opencode"}, 409),
+            ({"project": "missing"}, 404),
+            ({"execution": "host"}, 422),
+            ({"node_models": {"plan": {"model": "x"}}}, 422),
+            ({"openspec": dict(selection, digest="stale")}, 409),
+        ]:
+            post("/api/features", dict(data, **change), code)
+        assert request("/api/runs") == initial
+        ids = [post("/api/features", data)["id"] for _ in range(5)]
+        assert request("/api/runs/" + ids[0])["status"] == "queued"
+        blocked = dict(
+            data, spec={"title": "block", "brief": "block", "acceptance": ["blocked"]}
+        )
+        del blocked["openspec"]
+        failed = "/api/runs/" + post("/api/features", blocked)["id"]
+        wrong = (
+            "/api/runs/"
+            + post(
+                "/api/features",
+                dict(blocked, spec=dict(blocked["spec"], title="wrong")),
+            )["id"]
+        )
+        repaired = (
+            "/api/runs/"
+            + post(
+                "/api/features",
+                dict(blocked, spec=dict(blocked["spec"], title="repair")),
+            )["id"]
+        )
+    work()
+    with server(env):
+        failure = request(failed)
+        assert failure["status"] == "failed" and not failure["approvals"], failure
+        assert failure["error"] == "No change after repair"
+        feedback = {"metric": "clarity", "value": 1, "detail": "Clear failure"}
+        item = post(failed + "/feedback", feedback, 201)
+        assert request(failed + "/feedback") == [item] and not request(
+            wrong + "/feedback"
+        )
+        post(failed + "/feedback", {"metric": "clarity"}, 422)
+        assert request(wrong)["status"] == "failed" and not request(
+            wrong + "/approvals"
+        )
+        fixed = request(repaired)
+        assert fixed["status"] == "waiting_approval" and len(fixed["repairs"]) == 1
+        assert all(
+            e["candidate"] == fixed["candidate"]
+            for e in fixed["checks"] + list(fixed["reviews"].values())
+        )
+        post(repaired + "/stop", {})
+        assert request(repaired + "/approvals")[0]["status"] == "cancelled"
+        post(repaired + "/discard-changes", {}, 200)
+        post(repaired + "/proceed", {"request_id": "no-candidate"}, 409)
+        result = post(
+            "/api/runs/delete", {"ids": [repaired.split("/")[-1], ids[0]]}, 200
+        )
+        assert result["deleted"] == [repaired.split("/")[-1]]
+        assert result["skipped"][0]["id"] == ids[0]
+        post(repaired + "/proceed", {"request_id": "no-candidate"}, 404)
+        assert registered in request("/api/feature-projects")
+        recovery = {"request_id": "retry-1"}
+        child = "/api/runs/" + post(failed + "/retry-feature", recovery)["id"]
+        assert child == "/api/runs/" + post(failed + "/retry-feature", recovery)["id"]
+        assert request(child + "/chain")["root"] == failed.split("/")[-1]
+        post(child + "/discard-changes", {}, 409)
+        post(child + "/stop", {})
+        post(child + "/discard-changes", {}, 200)
+        assert request(child)["status"] == "stopped"
+        request(child, method="DELETE")
+        request(child, 404)
+        for kind, run_id in zip(["patch", "decline", "pr", "apply", "commit"], ids):
+            path = "/api/runs/" + run_id
+            run = request(path)
+            assert run["status"] == "waiting_approval", run
+            assert len(run["checks"]) == 2 and set(run["reviews"]) == {
+                "acceptance",
+                "maintainability",
+            }
+            assert all(
+                x["candidate"] == run["candidate"]
+                for x in run["checks"] + list(run["reviews"].values())
+            )
+            assert (
+                run["outcome"]["candidate"] == run["candidate"]
+                and run["outcome"]["evidence"]
+            )
+            decision = path + "/approvals/" + run["approvals"][0]["id"]
+            payload = {
+                "approved": kind != "decline",
+                "actor": "test",
+                "reason": "verified",
+                "handoff": kind,
+            }
+            if kind == "patch":
+                assert "+after" in request(path + "/outcome?file=0")["text"]
+                request(path + "/outcome?file=8", 404)
+                assert request(path + "/events?after=2") == run["events"][2:]
+                stream = urllib.request.Request(
+                    "http://127.0.0.1:8000" + path + "/runner-output",
+                    headers={"Last-Event-ID": "2"},
+                )
+                body = urllib.request.urlopen(stream, timeout=5).read().decode()
+                assert (
+                    "session_finished" in body
+                    and "node.completed" not in body
+                    and '"node_id":"plan"' not in body
+                    and "end" in body
+                ), body
+                post(decision, dict(payload, handoff="invalid"), 409)
+                git("commit", "--allow-empty", "-qm", "changed base")
+                post(decision, payload, 409)
+                git("reset", "--soft", base)
+                assert request(path) == run
+            post(decision, payload)
+            post(decision, payload, 409)
+            result = request(path)
+            assert result["status"] == ("failed" if kind == "decline" else "succeeded")
+            if kind == "patch":
+                assert (
+                    b"+after"
+                    in urllib.request.urlopen(
+                        "http://127.0.0.1:8000" + path + "/feature-patch"
+                    ).read()
+                )
+            if kind == "pr":
+                assert result["outcome"]["pull_request"].endswith("/42")
+            if kind in ("apply", "commit"):
+                assert (repo / "src/message").read_text() == "after\n"
+                assert (
+                    (repo / "docs/openspec/changes/message/tasks.md").read_text()
+                    == "- [x] Change [requirement:1]\n- [ ] Other [requirement:2]\n"
+                )
+                if kind == "apply":
+                    assert git("rev-parse", "HEAD") == base
+                    git("restore", ".")
+                else:
+                    assert git("rev-parse", "HEAD") == result["commit"] != base
+            assert not git("status", "--porcelain")
+    print("HTTP lifecycle passed:", env["DB_CONNECTION"])
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        exercise(Path(tmp))

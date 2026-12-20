@@ -6,15 +6,22 @@ use serde_json::json;
 
 pub use handle_inertia_requests::HandleInertiaRequests;
 
-fn host_name(value: &str) -> &str {
-    let value = value.trim();
-    if let Some(rest) = value.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(value);
+fn host_name(value: &str) -> Option<&str> {
+    let (name, suffix) = if value.starts_with('[') {
+        let end = value.find(']')?;
+        value[1..end].parse::<std::net::Ipv6Addr>().ok()?;
+        value.split_at(end + 1)
+    } else {
+        value.split_at(value.find(':').unwrap_or(value.len()))
+    };
+    if !suffix.is_empty() {
+        let port = suffix.strip_prefix(':')?;
+        if !port.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        port.parse::<u16>().ok()?;
     }
-    match value.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => host,
-        _ => value,
-    }
+    (!name.is_empty()).then_some(name)
 }
 
 #[middleware]
@@ -24,16 +31,24 @@ pub async fn trusted_hosts(request: Request, next: Next) -> Response {
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| host_name(value).to_ascii_lowercase())
+        .filter_map(host_name)
+        .map(str::to_ascii_lowercase)
         .collect();
     let host = request.header("host").unwrap_or_default();
-    if host.is_empty() || !allowed.iter().any(|item| item == &host_name(host).to_ascii_lowercase()) {
+    if request.headers().get_all("host").iter().count() != 1
+        || !host_name(host).is_some_and(|name| allowed.iter().any(|item| item.eq_ignore_ascii_case(name)))
+    {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Untrusted host"}))).into_response();
     }
-    next.run(request).await
-}
-
-#[middleware]
-pub async fn example_middleware(request: Request, next: Next) -> Response {
+    if !matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS")
+        && (request.header("sec-fetch-site") == Some("cross-site")
+            || request.header("origin").is_some_and(|v| {
+                !v.strip_prefix("https://")
+                    .or_else(|| v.strip_prefix("http://"))
+                    .is_some_and(|origin| origin.eq_ignore_ascii_case(host))
+            }))
+    {
+        return (StatusCode::FORBIDDEN, Json(json!({"detail":"Untrusted origin"}))).into_response();
+    }
     next.run(request).await
 }

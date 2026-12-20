@@ -57,6 +57,33 @@
   "checks": {
     "candidate_only": [
       {
+        "name": "Laravel Rust delivery and browser lifecycle",
+        "argv": ["sh", "laravel-rust/contracts/run_delivery.sh"],
+        "timeout": 600,
+        "integrity": [
+          {
+            "path": "laravel-rust/contracts/run_delivery.sh",
+            "sha256": "690918f02224480eb83b21c9a9b777c2ac2d4f21c63ea7c338212bee0acc284a"
+          },
+          {
+            "path": "laravel-rust/contracts/delivery.py",
+            "sha256": "ad2e210870c9a50b4597af1d97d4902d4d5a5feb07974dff1122fd50b7fd3e90"
+          },
+          {
+            "path": "laravel-rust/contracts/browser_server.py",
+            "sha256": "37a5cb3222d8c7e2db10fbe6900a137fa5b817f50d71cb8516cf3059207926d5"
+          },
+          {
+            "path": "laravel-rust/tests/browser/smoke.spec.ts",
+            "sha256": "3395d91b5344080c4eba98109729e0e21422c9207e91760ef9eddd74c8f96a67"
+          },
+          {
+            "path": "laravel-rust/playwright.config.ts",
+            "sha256": "cab808b22714d48f8036359e455877b4087e2f4f4d7b600713460b0191662bec"
+          }
+        ]
+      },
+      {
         "name": "Laravel Rust discovery config contract",
         "argv": [
           "sh",

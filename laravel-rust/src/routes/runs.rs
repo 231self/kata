@@ -3,17 +3,27 @@ use laravel::prelude::*;
 use laravel::routing::Params;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::api::{fail, source, valid_project_entry};
+use crate::workflows::delivery;
 
 #[laravel::query]
 pub struct LimitQuery {
     limit: Option<i64>,
 }
 
-fn iso_now() -> String {
+#[laravel::query]
+pub struct EventQuery {
+    after: Option<u64>,
+}
+
+#[laravel::query]
+pub struct OutcomeQuery {
+    file: Option<usize>,
+}
+
+pub(crate) fn iso_now() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
@@ -42,17 +52,14 @@ fn iso_now() -> String {
 }
 
 async fn documents() -> Result<Vec<Value>, Response> {
-    let rows = db::query!("SELECT payload FROM kata_runs ORDER BY created_at DESC")
+    let rows = db::query!("SELECT payload FROM kata_runs ORDER BY created_at DESC, id DESC")
         .select()
         .await
         .map_err(|_| fail(503, "database unavailable"))?;
     let mut documents = Vec::new();
     for row in rows {
-        let raw: String = row
-            .try_get("payload")
-            .map_err(|_| fail(503, "database unavailable"))?;
-        let document: Value =
-            serde_json::from_str(&raw).map_err(|_| fail(503, "stored run is invalid"))?;
+        let raw: String = row.try_get("payload").map_err(|_| fail(503, "database unavailable"))?;
+        let document: Value = serde_json::from_str(&raw).map_err(|_| fail(503, "stored run is invalid"))?;
         if document.get("status").and_then(Value::as_str) == Some("deleted") {
             continue;
         }
@@ -61,32 +68,31 @@ async fn documents() -> Result<Vec<Value>, Response> {
     Ok(documents)
 }
 
-async fn document(run_id: &str) -> Result<Option<Value>, Response> {
-    let rows = db::query!("SELECT payload FROM kata_runs WHERE id = {run_id}")
-        .select()
+pub(crate) async fn document(run_id: &str) -> Result<Option<Value>, Response> {
+    let row = crate::models::KataRun::find(run_id.to_owned())
         .await
         .map_err(|_| fail(503, "database unavailable"))?;
-    let Some(row) = rows.into_iter().next() else {
+    let Some(row) = row else {
         return Ok(None);
     };
-    let raw: String = row
-        .try_get("payload")
-        .map_err(|_| fail(503, "database unavailable"))?;
-    let document: Value =
-        serde_json::from_str(&raw).map_err(|_| fail(503, "stored run is invalid"))?;
+    let raw = row.payload;
+    let document: Value = serde_json::from_str(&raw).map_err(|_| fail(503, "stored run is invalid"))?;
     if document.get("status").and_then(Value::as_str) == Some("deleted") {
         return Ok(None);
     }
     Ok(Some(document))
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
         let _ = file.read_exact(&mut bytes);
     }
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     for (index, byte) in bytes.iter_mut().enumerate().skip(8) {
         *byte ^= (nanos >> ((index - 8) * 8)) as u8;
     }
@@ -94,8 +100,22 @@ fn new_id() -> String {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
     )
 }
 
@@ -121,69 +141,135 @@ pub async fn start_feature(request: Request) -> Response {
         return fail(503, "invalid checkout");
     }
     let branch = project["base_branch"].as_str().unwrap_or_default();
-    let resolved = Command::new("git")
-        .args(["-C", checkout.to_str().unwrap_or(""), "rev-parse", "--verify", &format!("{branch}^{{commit}}")])
-        .output();
-    let Ok(resolved) = resolved else {
+    let Ok(base_sha) = delivery::base_revision(&checkout, branch) else {
         return fail(503, "base unavailable");
     };
-    if !resolved.status.success() {
-        return fail(503, "base unavailable");
+    if payload["expected_base_sha"].as_str() != Some(base_sha.as_str()) {
+        return fail(
+            409,
+            "The base commit changed. Refresh the run options and confirm the new base before starting.",
+        );
     }
-    let base_sha = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
-    if let Some(expected) = payload.get("expected_base_sha").and_then(Value::as_str) {
-        if expected != base_sha {
-            return fail(409, "The base commit changed. Refresh the run options and confirm the new base before starting.");
-        }
+    if delivery::git(
+        &checkout,
+        &["cat-file", "-e", &format!("{base_sha}:.kata/project.json")],
+        None,
+    )
+    .is_err()
+    {
+        return fail(
+            409,
+            "Project contract: Project contract .kata/project.json is missing from the base commit. Complete project onboarding and commit it before starting a feature run.",
+        );
     }
-    let contract = Command::new("git")
-        .args(["-C", checkout.to_str().unwrap_or(""), "show", &format!("{base_sha}:.kata/project.json")])
-        .output();
-    if !matches!(contract, Ok(ref output) if output.status.success()) {
-        return fail(409, "Project contract: Project contract .kata/project.json is missing from the base commit. Complete project onboarding and commit it before starting a feature run.");
-    }
+    let Ok(contract) = delivery::contract(&checkout, &base_sha, project) else {
+        return fail(409, "Invalid project contract or protected check files");
+    };
     let runner = payload.get("runner").and_then(Value::as_str).unwrap_or("pi");
     let discovery = match source("KATA_DISCOVERY_CONFIG") {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let Some(runner_entry) = discovery["runners"].as_array().and_then(|items| {
-        items.iter().find(|item| item["id"].as_str() == Some(runner))
-    }) else {
+    let Some(runner_entry) = discovery["runners"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"].as_str() == Some(runner)))
+    else {
         return fail(404, "runner not found");
     };
     if runner_entry["available"] != true {
         return fail(409, "runner unavailable");
     }
-    let flow_id = payload.get("flow_id").and_then(Value::as_str).unwrap_or("feature-bootstrap");
+    let flow_id = payload
+        .get("flow_id")
+        .and_then(Value::as_str)
+        .unwrap_or("feature-bootstrap");
     if flow_id != "feature-bootstrap" && !flow_id.starts_with("feature-flow-") {
         return fail(422, "Select a feature delivery flow");
     }
-    let Some(spec) = payload.get("spec").filter(|value| value.is_object()) else {
-        if payload.get("openspec").is_none() {
-            return fail(422, "Supply a feature spec or OpenSpec selection");
-        }
-        return fail(422, "OpenSpec selection requires the discovery snapshot");
+    let stored = match stored_flows().await {
+        Ok(flows) => flows,
+        Err(e) => return e,
     };
-    let Some(title) = spec.get("title").and_then(Value::as_str).filter(|value| !value.trim().is_empty()) else {
+    let Some(graph) = stored
+        .iter()
+        .chain(discovery["flows"].as_array().into_iter().flatten())
+        .find(|g| g["id"] == flow_id)
+    else {
+        return fail(404, "Unknown feature flow");
+    };
+    if !graph["version"].is_u64() || payload["flow_version"] != graph["version"] {
+        return fail(409, "Flow changed. Reload before starting.");
+    }
+    if payload.get("run_in").is_some_and(|v| v != "managed")
+        || payload
+            .get("execution")
+            .is_some_and(|v| v != "files" && (v != "docker" || runner != "pi" || runner_entry["docker"] != true))
+    {
+        return fail(422, "Unsupported execution mode");
+    }
+    if let Some(models) = payload.get("node_models") {
+        let Some(choices) = models.as_object() else {
+            return fail(422, "Invalid node models");
+        };
+        for (node, choice) in choices {
+            if graph["nodes"].get(node).is_none()
+                || !discovery["models"][runner].as_array().is_some_and(|items| {
+                    items.iter().any(|m| {
+                        m["id"].is_string()
+                            && m["id"] == choice["model"]
+                            && (choice["effort"].is_null()
+                                || m["efforts"].as_array().is_some_and(|a| a.contains(&choice["effort"])))
+                    })
+                })
+            {
+                return fail(422, "Invalid node model");
+            }
+        }
+    }
+    let spec = match (payload.get("spec"), payload.get("openspec")) {
+        (Some(s), None) if s.is_object() && s.get("source").is_none() => s.clone(),
+        (None, Some(s)) => match super::openspec::selected(
+            project_id,
+            s,
+            contract["slicing"]["requirements_per_run"].as_u64().unwrap_or_default() as usize,
+        ) {
+            Ok(s) => s,
+            Err(e) => return e,
+        },
+        _ => return fail(422, "Supply exactly one feature spec or OpenSpec selection"),
+    };
+    let Some(title) = spec
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    else {
         return fail(422, "spec.title is required");
     };
     let Some(acceptance) = spec.get("acceptance").and_then(Value::as_array) else {
         return fail(422, "spec.acceptance is required");
     };
-    if acceptance.is_empty() {
+    if acceptance.is_empty()
+        || acceptance
+            .iter()
+            .any(|v| !v.as_str().is_some_and(|s| !s.trim().is_empty()))
+    {
         return fail(422, "spec.acceptance must not be empty");
     }
     let id = new_id();
     let now = iso_now();
     let flow_version = payload.get("flow_version").and_then(Value::as_i64).unwrap_or(2);
     let run_in = payload.get("run_in").and_then(Value::as_str).unwrap_or("managed");
-    let checkout_name = checkout.file_name().and_then(|name| name.to_str()).unwrap_or(project_id);
+    let checkout_name = checkout
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(project_id);
     let run_title = format!("{checkout_name}/{title}/feature/{id}");
     let document = json!({
         "id": id,
         "graph_id": flow_id,
-        "graph_name": "Feature delivery",
+        "graph_name": graph["name"],
+        "graph":graph,
+        "_policy":delivery::policy(project, &discovery),
         "graph_version": flow_version,
         "mode": "feature",
         "status": "queued",
@@ -221,8 +307,7 @@ pub async fn start_feature(request: Request) -> Response {
 
 pub(crate) async fn save_document(document: &Value, create: bool) -> Result<(), Response> {
     let id = document["id"].as_str().ok_or_else(|| fail(422, "run id is required"))?;
-    let payload =
-        serde_json::to_string(document).map_err(|_| fail(500, "could not encode run"))?;
+    let payload = serde_json::to_string(document).map_err(|_| fail(500, "could not encode run"))?;
     let now = iso_now();
     let created = document
         .get("created_at")
@@ -235,19 +320,22 @@ pub(crate) async fn save_document(document: &Value, create: bool) -> Result<(), 
         .unwrap_or(&now)
         .to_string();
     if create {
-        db::query!(
+        db::transaction(async |tx| {
+            db::query!(tx,
             "INSERT INTO kata_runs (id, created_at, updated_at, payload) VALUES ({id}, {created}, {updated}, {payload})"
         )
         .insert()
+        .await?;
+            delivery::Deliver { id: id.to_owned() }.start().await?;
+            Ok(())
+        })
         .await
         .map_err(|_| fail(503, "database unavailable"))?;
     } else {
-        db::query!(
-            "UPDATE kata_runs SET updated_at = {updated}, payload = {payload} WHERE id = {id}"
-        )
-        .update()
-        .await
-        .map_err(|_| fail(503, "database unavailable"))?;
+        db::query!("UPDATE kata_runs SET updated_at = {updated}, payload = {payload} WHERE id = {id}")
+            .update()
+            .await
+            .map_err(|_| fail(503, "database unavailable"))?;
     }
     Ok(())
 }
@@ -303,7 +391,11 @@ pub(crate) fn history_entry(document: &Value) -> Value {
 pub(crate) fn detail(document: &Value) -> Value {
     let mut detail = document.clone();
     if let Some(object) = detail.as_object_mut() {
-        object.insert("error".to_string(), document.get("error").cloned().unwrap_or(Value::Null));
+        object.retain(|k, _| !k.starts_with('_') && k != "patch");
+        object.insert(
+            "error".to_string(),
+            document.get("error").cloned().unwrap_or(Value::Null),
+        );
         object.entry("steps".to_string()).or_insert_with(|| json!([]));
         object.entry("approvals".to_string()).or_insert_with(|| json!([]));
         object.entry("artifacts".to_string()).or_insert_with(|| json!([]));
@@ -326,7 +418,9 @@ pub async fn list(Query(query): Query<LimitQuery>) -> Response {
         .take(limit as usize)
         .map(|document| {
             let mut row = summary(document);
-            if let (Some(target), Some(title)) = (row.as_object_mut(), document.get("run_title").and_then(Value::as_str)) {
+            if let (Some(target), Some(title)) =
+                (row.as_object_mut(), document.get("run_title").and_then(Value::as_str))
+            {
                 target.insert("run_title".to_string(), json!(title));
             }
             row
@@ -367,27 +461,36 @@ pub async fn chain(Params(run_id): Params<String>) -> Response {
         Err(response) => response,
         Ok(None) => fail(404, "Unknown run"),
         Ok(Some(record)) => {
-            let ids = record
-                .get("chain")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_else(|| vec![json!(run_id)]);
+            let root = record["chain"][0].as_str().unwrap_or(&run_id);
+            let mut all = match documents().await {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            all.sort_by_key(|r| r["chain"].as_array().map(Vec::len).unwrap_or(1));
             let mut runs = Vec::new();
-            for id in ids {
-                if let Some(value) = id.as_str() {
-                    if let Ok(Some(item)) = document(value).await {
-                        runs.push(summary(&item));
-                    }
-                }
+            for item in all.iter().filter(|r| r["id"] == root || r["chain"][0] == root) {
+                let mut entry = history_entry(item);
+                entry["repairs"] = item.get("repairs").cloned().unwrap_or(json!([]));
+                entry["super_god_mode"] = item["inputs"]["_sdlc_feature"]["super_god_mode"].clone();
+                runs.push(entry);
             }
-            Json(json!({"root": run_id, "runs": runs})).into_response()
+            Json(json!({"root": root, "runs": runs})).into_response()
         }
     }
 }
 
-pub async fn events(Params(run_id): Params<String>) -> Response {
+pub async fn events(Params(run_id): Params<String>, Query(query): Query<EventQuery>) -> Response {
     match document(&run_id).await {
-        Ok(Some(document)) => Json(document["events"].clone()).into_response(),
+        Ok(Some(document)) => Json(
+            document["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["id"].as_u64().unwrap_or_default() > query.after.unwrap_or_default())
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
         Ok(None) => fail(404, "Unknown run"),
         Err(response) => response,
     }
@@ -411,17 +514,19 @@ pub async fn approvals(Params(run_id): Params<String>) -> Response {
 
 pub async fn feedback(Params(run_id): Params<String>) -> Response {
     match document(&run_id).await {
-        Ok(Some(document)) => {
-            Json(document.get("feedback").cloned().unwrap_or_else(|| json!([]))).into_response()
-        }
+        Ok(Some(document)) => Json(document.get("feedback").cloned().unwrap_or_else(|| json!([]))).into_response(),
         Ok(None) => fail(404, "Unknown run"),
         Err(response) => response,
     }
 }
 
-pub async fn outcome(Params(run_id): Params<String>) -> Response {
+pub async fn outcome(Params(run_id): Params<String>, Query(query): Query<OutcomeQuery>) -> Response {
     match document(&run_id).await {
         Ok(Some(document)) => match document.get("outcome").and_then(Value::as_object) {
+            Some(_) if query.file.is_some() => match document["_diffs"].get(query.file.unwrap()) {
+                Some(diff) => Json(diff.clone()).into_response(),
+                None => fail(404, "File diff unavailable"),
+            },
             Some(_) => Json(document["outcome"].clone()).into_response(),
             None => fail(404, "No completed feature outcome is available"),
         },
@@ -437,7 +542,12 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
     let Some(approved) = payload.get("approved").and_then(Value::as_bool) else {
         return fail(422, "approved must be a boolean");
     };
-    let Some(actor) = payload.get("actor").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(actor) = payload
+        .get("actor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
         return fail(422, "actor is required");
     };
     let reason = payload.get("reason").and_then(Value::as_str).unwrap_or_default();
@@ -449,22 +559,26 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
         return fail(404, "Unknown run");
     };
     let now = iso_now();
-    let allowed = ["patch", "apply", "commit", "pr"];
-    if approved {
-        if let Some(value) = handoff {
-            if !allowed.contains(&value) {
-                return fail(422, "Unsupported handoff");
-            }
-        }
+    let original = record.clone();
+    let mut expected = original.clone();
+    if approved && !matches!(handoff, Some("patch" | "apply" | "commit" | "pr")) {
+        return fail(409, "Select a supported handoff");
     }
     let (node_id, step_id) = {
         let Some(approvals) = record.get_mut("approvals").and_then(Value::as_array_mut) else {
             return fail(409, "No approval exists for this run");
         };
-        let Some(approval) = approvals.iter_mut().find(|item| item["id"].as_str() == Some(approval_id.as_str())) else {
+        let Some(approval) = approvals
+            .iter_mut()
+            .find(|item| item["id"].as_str() == Some(approval_id.as_str()))
+        else {
             return fail(404, "Unknown approval");
         };
-        if approval["status"].as_str() != Some("pending") {
+        if original["status"] != "waiting_approval"
+            || approval["node_id"] != "outcome_review"
+            || approval["candidate"] != original["candidate"]
+            || approval["status"].as_str() != Some("pending")
+        {
             return fail(409, "This approval was already decided");
         }
         approval["status"] = json!(if approved { "approved" } else { "rejected" });
@@ -476,21 +590,17 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
     };
     record["updated_at"] = json!(now);
     if approved {
+        expected["status"] = json!("delivering");
+        if let Err(e) = delivery::replace(&original, &expected).await {
+            return e;
+        }
+        if let Err(error) = delivery::handoff(&mut record, handoff.unwrap()) {
+            if let Err(e) = delivery::replace(&expected, &original).await {
+                return e;
+            }
+            return fail(409, error);
+        }
         record["status"] = json!("succeeded");
-        record["handoff"] = handoff.map(|value| json!(value)).unwrap_or(Value::Null);
-        let base = record["inputs"]["_sdlc_feature"]["base_sha"].clone();
-        record["outcome"] = json!({
-            "requirements": [],
-            "evidence": [],
-            "out_of_scope": [],
-            "base": base,
-            "candidate": null,
-            "files": [],
-            "file_count": 0,
-            "handoff": handoff,
-            "spec_progress": {"status": "not_recorded", "requirements": [], "checked_tasks": [], "reason": "No OpenSpec tasks recorded."},
-            "pull_request": null
-        });
     } else {
         record["status"] = json!("failed");
         record["error"] = json!("Outcome declined by operator");
@@ -502,14 +612,22 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
             "kind": if approved { "approval.approved" } else { "approval.rejected" },
             "node_id": node_id,
             "step_id": step_id,
-            "data": {"approval_id": approval_id},
+            "data": {"approval_id": approval_id,"actor":actor,"handoff":handoff},
             "created_at": now
         }));
     }
-    if let Err(response) = save_document(&record, false).await {
+    finish_event(&mut record);
+    if let Err(response) = delivery::replace(&expected, &record).await {
         return response;
     }
     (StatusCode::ACCEPTED, Json(json!({"status": "recorded"}))).into_response()
+}
+
+fn finish_event(record: &mut Value) {
+    let status = record["status"].clone();
+    if let Some(events) = record["events"].as_array_mut() {
+        events.push(json!({"id":events.len()+1,"node_id":null,"step_id":null,"kind":"run.finished","data":{"status":status},"created_at":iso_now()}));
+    }
 }
 
 pub async fn stop(Params(run_id): Params<String>) -> Response {
@@ -519,6 +637,7 @@ pub async fn stop(Params(run_id): Params<String>) -> Response {
     }) else {
         return fail(404, "Unknown run");
     };
+    let before = record.clone();
     let status = record["status"].as_str().unwrap_or_default();
     if !matches!(status, "queued" | "running" | "waiting_approval" | "needs_decision") {
         return fail(409, "Only an active run can be stopped");
@@ -535,7 +654,8 @@ pub async fn stop(Params(run_id): Params<String>) -> Response {
             }
         }
     }
-    if let Err(response) = save_document(&record, false).await {
+    finish_event(&mut record);
+    if let Err(response) = delivery::replace(&before, &record).await {
         return response;
     }
     (StatusCode::ACCEPTED, Json(json!({"status": "stopped"}))).into_response()
@@ -564,7 +684,11 @@ pub async fn add_feedback(Params(run_id): Params<String>, request: Request) -> R
     let Ok(payload) = request.parse::<Value>() else {
         return fail(422, "invalid JSON");
     };
-    let Some(metric) = payload.get("metric").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
+    let Some(metric) = payload
+        .get("metric")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
         return fail(422, "metric is required");
     };
     let Some(value) = payload.get("value").and_then(Value::as_f64) else {
@@ -577,6 +701,10 @@ pub async fn add_feedback(Params(run_id): Params<String>, request: Request) -> R
         return fail(404, "Unknown run");
     };
     let now = iso_now();
+    if matches!(record["status"].as_str(), Some("queued" | "running" | "delivering")) {
+        return fail(409, "Run is active");
+    }
+    let before = record.clone();
     let feedback = record
         .as_object_mut()
         .unwrap()
@@ -585,7 +713,7 @@ pub async fn add_feedback(Params(run_id): Params<String>, request: Request) -> R
     let item = json!({"id": new_id(), "metric": metric, "value": value, "detail": payload.get("detail").and_then(Value::as_str).unwrap_or_default()});
     feedback.as_array_mut().unwrap().push(item.clone());
     record["updated_at"] = json!(now);
-    if let Err(response) = save_document(&record, false).await {
+    if let Err(response) = delivery::replace(&before, &record).await {
         return response;
     }
     (StatusCode::CREATED, Json(item)).into_response()
@@ -602,9 +730,69 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     if !matches!(status, "failed" | "stopped") {
         return fail(409, "Only a failed or stopped feature run can be continued");
     }
-    let id = new_id();
+    let Some(key) = payload["request_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    else {
+        return fail(422, "request_id is required");
+    };
+    let hash = delivery::digest(json!([run_id, kind, key]).to_string());
+    let id = format!(
+        "{}-{}-4{}-8{}-{}",
+        &hash[..8],
+        &hash[8..12],
+        &hash[13..16],
+        &hash[17..20],
+        &hash[20..32]
+    );
+    let fingerprint = delivery::digest(payload.to_string());
+    if let Ok(Some(existing)) = document(&id).await {
+        if existing["_request"] != fingerprint {
+            return fail(409, "Recovery request changed");
+        }
+        return (StatusCode::ACCEPTED, Json(json!({"id":id}))).into_response();
+    }
+    if payload.get("run_in").is_some_and(|v| v != "managed")
+        || payload
+            .get("runner")
+            .is_some_and(|v| *v != source["inputs"]["_sdlc_feature"]["runner"])
+        || payload.get("node_models").is_some_and(|v| !v.is_object())
+    {
+        return fail(422, "Invalid recovery settings");
+    }
+    if let Err(e) = delivery::revalidate(&source, kind == "proceed") {
+        return fail(409, e);
+    }
     let now = iso_now();
     let mut child = source.clone();
+    child["_request"] = json!(fingerprint);
+    if kind == "proceed" {
+        child["_previous_patch"] = source["_patch"].clone();
+        child["inputs"]["_sdlc_feature"]["repair_instructions"] = payload["repair_instructions"].clone();
+    } else {
+        child.as_object_mut().unwrap().remove("_previous_patch");
+    }
+    for key in [
+        "candidate",
+        "checks",
+        "reviews",
+        "patch",
+        "_patch",
+        "_files",
+        "_plan",
+        "commit",
+        "_diffs",
+        "_output",
+        "_patch_digest",
+        "_last_failure",
+        "repairs",
+        "discarded",
+    ] {
+        child.as_object_mut().unwrap().remove(key);
+    }
+    for key in ["steps", "artifacts", "approvals", "feedback"] {
+        child[key] = json!([]);
+    }
     child["id"] = json!(id);
     child["status"] = json!("queued");
     child["step_count"] = json!(0);
@@ -614,21 +802,62 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     child["handoff"] = Value::Null;
     child["outcome"] = Value::Null;
     child["lineage"] = json!({"kind": kind, "source_run": run_id});
-    let mut chain = source.get("chain").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![json!(run_id)]);
+    let mut chain = source
+        .get("chain")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| vec![json!(run_id)]);
     chain.push(json!(id));
     child["chain"] = json!(chain);
     if let Some(run_in) = payload.get("run_in").and_then(Value::as_str) {
         child["inputs"]["_sdlc_feature"]["run_in"] = json!(run_in);
     }
     if let Some(models) = payload.get("node_models").filter(|value| value.is_object()) {
-        child["inputs"]["_sdlc_feature"]["node_models"] = models.clone();
+        let config = match super::api::source("KATA_DISCOVERY_CONFIG") {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let runner = source["inputs"]["_sdlc_feature"]["runner"].as_str().unwrap_or_default();
+        for (node, choice) in models.as_object().unwrap() {
+            if source["graph"]["nodes"].get(node).is_none() {
+                return fail(422, "Invalid recovery node");
+            }
+            if choice.is_null() {
+                child["inputs"]["_sdlc_feature"]["node_models"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(node);
+                continue;
+            }
+            if !config["models"][runner].as_array().is_some_and(|items| {
+                items.iter().any(|m| {
+                    m["id"].is_string()
+                        && m["id"] == choice["model"]
+                        && (choice["effort"].is_null()
+                            || m["efforts"].as_array().is_some_and(|a| a.contains(&choice["effort"])))
+                })
+            }) {
+                return fail(422, "Invalid recovery model");
+            }
+            child["inputs"]["_sdlc_feature"]["node_models"][node] = choice.clone();
+        }
     }
-    if let Some(title) = child["inputs"]["_sdlc_feature"]["spec"]["title"].as_str().map(str::to_owned) {
-        let project = child["inputs"]["_sdlc_feature"]["project"].as_str().unwrap_or("project");
+    if let Some(title) = child["inputs"]["_sdlc_feature"]["spec"]["title"]
+        .as_str()
+        .map(str::to_owned)
+    {
+        let project = child["inputs"]["_sdlc_feature"]["project"]
+            .as_str()
+            .unwrap_or("project");
         child["run_title"] = json!(format!("{project}/{title}/feature/{id}"));
     }
     child["events"] = json!([{"id": 1, "kind": "run.started", "node_id": null, "step_id": null, "data": {"continuation": kind, "source_run": run_id}, "created_at": now}]);
     if let Err(response) = save_document(&child, true).await {
+        if let Ok(Some(existing)) = document(&id).await {
+            if existing["_request"] == fingerprint {
+                return (StatusCode::ACCEPTED, Json(json!({"id":id}))).into_response();
+            }
+        }
         return response;
     }
     (StatusCode::ACCEPTED, Json(json!({"id": id}))).into_response()
@@ -654,13 +883,23 @@ pub async fn discard_changes(Params(run_id): Params<String>) -> Response {
     if record["status"].as_str() != Some("stopped") {
         return fail(409, "Only a stopped run can discard local changes");
     }
+    let before = record.clone();
+    for key in ["_patch", "_previous_patch", "_diffs", "patch", "_patch_digest"] {
+        record.as_object_mut().unwrap().remove(key);
+    }
+    record["discarded"] = json!(true);
     let now = iso_now();
     record["updated_at"] = json!(now);
     if let Some(events) = record.get_mut("events").and_then(Value::as_array_mut) {
-        let id = events.iter().filter_map(|event| event["id"].as_i64()).max().unwrap_or(0) + 1;
+        let id = events
+            .iter()
+            .filter_map(|event| event["id"].as_i64())
+            .max()
+            .unwrap_or(0)
+            + 1;
         events.push(json!({"id": id, "kind": "run.changes_discarded", "node_id": null, "step_id": null, "data": {}, "created_at": now}));
     }
-    if let Err(response) = save_document(&record, false).await {
+    if let Err(response) = delivery::replace(&before, &record).await {
         return response;
     }
     Json(json!({"status": "discarded"})).into_response()
@@ -671,9 +910,11 @@ pub async fn bulk_delete(request: Request) -> Response {
         return fail(422, "invalid JSON");
     };
     let all = payload.get("all").and_then(Value::as_bool).unwrap_or(false);
-    let ids: Vec<String> = payload.get("ids").and_then(Value::as_array).map(|items| {
-        items.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-    }).unwrap_or_default();
+    let ids: Vec<String> = payload
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
     if !all && ids.is_empty() {
         return fail(422, "Provide ids or all=true");
     }
@@ -710,9 +951,64 @@ pub async fn feature_patch(Params(run_id): Params<String>) -> Response {
         return fail(404, "Unknown run");
     };
     match record.get("patch").and_then(Value::as_str) {
-        Some(patch) if !patch.is_empty() => (StatusCode::OK, [("content-type", "text/x-diff")], patch.to_string()).into_response(),
+        Some(patch) if !patch.is_empty() => {
+            if record["status"] != "succeeded"
+                || record["handoff"] != "patch"
+                || !record["candidate"].is_string()
+                || record["outcome"]["candidate"] != record["candidate"]
+                || patch.len() > 2_000_000
+                || record["_patch_digest"] != delivery::digest(json!([record["candidate"], patch]).to_string())
+            {
+                return fail(409, "Patch evidence is inconsistent");
+            }
+            (StatusCode::OK, [("content-type", "text/x-diff")], patch.to_string()).into_response()
+        }
         _ => fail(404, "No verified feature patch is available"),
     }
+}
+
+fn valid_flow(graph: &Value) -> bool {
+    let Some(nodes) = graph["nodes"].as_object() else {
+        return false;
+    };
+    let Some(edges) = graph["edges"].as_array() else {
+        return false;
+    };
+    let Some(id) = graph["id"].as_str() else { return false };
+    id.starts_with("feature-flow-")
+        && id.len() > 13
+        && id.len() <= 100
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && graph.to_string().len() <= 262144
+        && graph["name"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && graph["entry"] == "intake"
+        && graph["max_steps"].as_u64().is_some_and(|n| (8..=1000).contains(&n))
+        && [
+            "intake",
+            "baseline",
+            "plan",
+            "implement",
+            "checks",
+            "acceptance",
+            "maintainability",
+            "outcome_review",
+        ]
+        .iter()
+        .all(|k| nodes.contains_key(*k))
+        && nodes.values().all(|n| {
+            matches!(
+                n["kind"].as_str(),
+                Some("action" | "approval" | "terminal" | "fork" | "join")
+            )
+        })
+        && !edges.is_empty()
+        && edges.iter().all(|e| {
+            ["source", "target"]
+                .iter()
+                .all(|k| e[*k].as_str().is_some_and(|name| nodes.contains_key(name)))
+        })
 }
 
 pub async fn validate_flow(request: Request) -> Response {
@@ -720,12 +1016,18 @@ pub async fn validate_flow(request: Request) -> Response {
         return fail(422, "invalid JSON");
     };
     match graph.as_object() {
-        Some(object) if object.get("id").and_then(Value::as_str).is_some() && object.get("nodes").map(Value::is_object).unwrap_or(false) => Json(graph).into_response(),
+        Some(_) if valid_flow(&graph) => Json(graph).into_response(),
         _ => fail(422, "invalid feature flow"),
     }
 }
 
 pub(crate) async fn stored_flows() -> Result<Vec<Value>, Response> {
+    if !db::transaction(async |tx| Ok(tx.schema().has_table("kata_feature_flows").await?))
+        .await
+        .map_err(|_| fail(503, "database unavailable"))?
+    {
+        return Ok(vec![]);
+    }
     let rows = db::query!("SELECT graph FROM kata_feature_flows ORDER BY id")
         .select()
         .await
@@ -748,38 +1050,46 @@ pub async fn save_flow(request: Request) -> Response {
     let Some(id) = graph.get("id").and_then(Value::as_str).map(str::to_owned) else {
         return fail(422, "invalid feature flow");
     };
-    if graph.get("nodes").map(Value::is_object) != Some(true) {
+    if !valid_flow(&graph) {
         return fail(422, "invalid feature flow");
     }
     let existing = match db::query!("SELECT graph FROM kata_feature_flows WHERE id = {id}")
         .select()
         .await
     {
-        Ok(rows) => rows
-            .first()
-            .map(|row| row.try_get::<String>("graph"))
-            .transpose()
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|value| value.get("version").and_then(Value::as_i64))
-            .unwrap_or(0),
+        Ok(rows) => rows.first().and_then(|row| row.try_get::<String>("graph").ok()),
         Err(_) => return fail(503, "database unavailable"),
     };
-    let expected = payload.get("expected_version").and_then(Value::as_i64).unwrap_or(0);
-    if existing != expected {
+    let Some(expected) = payload["expected_version"]
+        .as_i64()
+        .filter(|v| (0..i64::MAX).contains(v))
+    else {
+        return fail(422, "Invalid expected version");
+    };
+    let version = existing
+        .as_ref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|g| g["version"].as_i64())
+        .unwrap_or(0);
+    if version != expected {
         return fail(409, "This flow changed. Reload it or save a new copy.");
     }
     graph["version"] = json!(expected + 1);
     let raw = graph.to_string();
     let now = iso_now();
-    let _ = db::query!("DELETE FROM kata_feature_flows WHERE id = {id}").delete().await;
-    if db::query!(
-        "INSERT INTO kata_feature_flows (id, updated_at, graph) VALUES ({id}, {now}, {raw})"
-    )
-    .insert()
-    .await
-    .is_err()
+    if let Some(old) = existing {
+        match db::query!("UPDATE kata_feature_flows SET updated_at={now},graph={raw} WHERE id={id} AND graph={old}")
+            .update()
+            .await
+        {
+            Ok(1) => (),
+            Ok(_) => return fail(409, "Flow changed"),
+            Err(_) => return fail(503, "database unavailable"),
+        }
+    } else if db::query!("INSERT INTO kata_feature_flows (id, updated_at, graph) VALUES ({id}, {now}, {raw})")
+        .insert()
+        .await
+        .is_err()
     {
         return fail(503, "database unavailable");
     }
@@ -790,31 +1100,59 @@ pub async fn register_workspace(request: Request) -> Response {
     let Ok(payload) = request.parse::<Value>() else {
         return fail(422, "invalid JSON");
     };
-    let Some(name) = payload.get("name").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(name) = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
         return fail(422, "name is required");
     };
-    let Some(location) = payload.get("path").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(location) = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
         return fail(422, "path is required");
     };
     let raw_roots = std::env::var("SDLC_FEATURE_WORKSPACE_ROOTS").unwrap_or_default();
-    let roots: Vec<PathBuf> = raw_roots.split(':').filter(|item| !item.is_empty()).map(PathBuf::from).collect();
+    let roots: Vec<PathBuf> = raw_roots
+        .split(':')
+        .filter(|item| !item.is_empty())
+        .map(PathBuf::from)
+        .collect();
     if roots.is_empty() {
         return fail(409, "Workspace registration is disabled on the host");
     }
     let requested = PathBuf::from(location);
-    if !requested.is_absolute() || !requested.is_dir() || requested.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
-        return fail(422, "Choose an existing directory inside an approved host workspace root");
+    if !requested.is_absolute()
+        || !requested.is_dir()
+        || requested
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    {
+        return fail(
+            422,
+            "Choose an existing directory inside an approved host workspace root",
+        );
     }
     let mut cursor = PathBuf::new();
     for component in requested.components() {
         cursor.push(component);
-        if std::fs::symlink_metadata(&cursor).map(|meta| meta.file_type().is_symlink()).unwrap_or(true) {
+        if std::fs::symlink_metadata(&cursor)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(true)
+        {
             return fail(422, "Folder links are not allowed");
         }
     }
     let canonical = std::fs::canonicalize(&requested).unwrap_or(requested);
     if !roots.iter().any(|root| canonical.starts_with(root)) {
-        return fail(422, "Choose an existing directory inside an approved host workspace root");
+        return fail(
+            422,
+            "Choose an existing directory inside an approved host workspace root",
+        );
     }
     let slug: String = name
         .to_ascii_lowercase()
@@ -827,7 +1165,8 @@ pub async fn register_workspace(request: Request) -> Response {
         return fail(422, "name must contain letters or digits");
     }
     let id = format!("workspace-{slug}");
-    let existing = match db::query!("SELECT id FROM kata_workspaces WHERE id = {id}")
+    let checkout = canonical.to_string_lossy().to_string();
+    let existing = match db::query!("SELECT id FROM kata_workspaces WHERE id = {id} OR checkout = {checkout}")
         .select()
         .await
     {
@@ -837,7 +1176,6 @@ pub async fn register_workspace(request: Request) -> Response {
     if !existing.is_empty() {
         return fail(422, "This workspace is already registered");
     }
-    let checkout = canonical.to_string_lossy().to_string();
     let now = iso_now();
     if db::query!(
         "INSERT INTO kata_workspaces (id, name, checkout, created_at) VALUES ({id}, {name}, {checkout}, {now})"
@@ -848,18 +1186,43 @@ pub async fn register_workspace(request: Request) -> Response {
     {
         return fail(503, "database unavailable");
     }
-    (StatusCode::CREATED, Json(json!({"id": id, "name": name, "draft_pr": false}))).into_response()
+    (
+        StatusCode::CREATED,
+        Json(json!({"id": id, "name": name, "draft_pr": false})),
+    )
+        .into_response()
 }
 
-pub async fn runner_output(Params(run_id): Params<String>) -> Response {
-    match document(&run_id).await {
-        Ok(Some(_)) => (
-            StatusCode::OK,
-            [("content-type", "text/event-stream")],
-            "event: end\ndata: {}\n\n",
-        )
-            .into_response(),
-        Ok(None) => fail(404, "Unknown run"),
-        Err(response) => response,
-    }
+pub async fn runner_output(Params(run_id): Params<String>, request: Request) -> Response {
+    use laravel::http::sse::{Event, EventStream};
+    use laravel::time::ToSpan;
+    let Ok(mut cursor) = request.header("last-event-id").unwrap_or("0").parse::<usize>() else {
+        return fail(422, "Invalid cursor");
+    };
+    let mut record = match document(&run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return fail(404, "Unknown run"),
+        Err(e) => return e,
+    };
+    EventStream::channel(async move |sender| {
+        loop {
+            if let Some(rows) = record["_output"].as_array() {
+                for row in rows.iter().skip(cursor) {
+                    cursor += 1;
+                    sender
+                        .send(Event::new("message", Json(row.clone())).id(cursor.to_string()))
+                        .await?;
+                }
+            }
+            if !matches!(record["status"].as_str(), Some("queued" | "running")) {
+                break;
+            }
+            laravel::task::sleep(1.seconds()).await;
+            let Ok(Some(next)) = document(&run_id).await else { break };
+            record = next;
+        }
+        sender.send(Event::new("end", "{}")).await?;
+        Ok(())
+    })
+    .into_response()
 }

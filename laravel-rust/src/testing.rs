@@ -8,14 +8,25 @@ pub fn create() -> Application {
 }
 
 pub fn configure() -> ApplicationBuilder {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock before epoch").as_nanos();
-    let postgres = std::env::var("KATA_TEST_POSTGRES_URL")
-        .ok()
-        .filter(|value| value.starts_with("postgres://") || value.starts_with("postgresql://"));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before epoch")
+        .as_nanos();
+    let postgres = std::env::var("KATA_TEST_POSTGRES_URL").ok();
+    if let Some(value) = &postgres {
+        let name = value.rsplit('/').next().unwrap_or_default();
+        assert!(
+            (value.starts_with("postgres://") || value.starts_with("postgresql://"))
+                && name.starts_with("kata_test_")
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "Expected an explicit disposable PostgreSQL database named kata_test_*"
+        );
+    }
     let database_url = if let Some(url) = postgres.clone() {
         url
     } else {
-        let database = std::env::temp_dir().join(format!("kata-laravel-rust-test-{}-{nonce}.sqlite", std::process::id()));
+        let database =
+            std::env::temp_dir().join(format!("kata-laravel-rust-test-{}-{nonce}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&database);
         format!("sqlite:{}", database.display())
     };

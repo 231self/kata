@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+: "${KATA_RUST_BINARY:?Set an absolute path to the compiled kata-laravel-rust binary}"
+: "${SDLC_FEATURE_PROJECTS:?Set the absolute project registry path}"
+: "${KATA_DISCOVERY_CONFIG:?Set the absolute discovery configuration path}"
+: "${DATABASE_URL:?Set the migrated database URL}"
+: "${DB_CONNECTION:?Choose sqlite or postgres}"
+: "${APP_KEY:?Set the Laravel application key}"
+test -x "$KATA_RUST_BINARY"
+test -f public/build/manifest.json
+test -r "$SDLC_FEATURE_PROJECTS"
+test -r "$KATA_DISCOVERY_CONFIG"
+export QUEUE_CONNECTION=database WORKFLOW_STORE=database INERTIA_SSR=false APP_DEBUG=false
+export APP_ENV="${APP_ENV:-production}"
+"$KATA_RUST_BINARY" queue:work --sleep=1 &
+worker=$!
+"$KATA_RUST_BINARY" &
+server=$!
+stop() {
+  trap - EXIT HUP INT TERM
+  kill "$worker" "$server" 2>/dev/null || :
+  wait "$worker" || :
+  wait "$server" || :
+}
+trap stop EXIT HUP INT TERM
+while kill -0 "$worker" 2>/dev/null && kill -0 "$server" 2>/dev/null; do
+  sleep 1
+done
+exit 1

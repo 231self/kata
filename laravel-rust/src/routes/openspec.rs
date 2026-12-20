@@ -28,8 +28,13 @@ struct Requirement {
 fn slug(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 120
-        && value.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn no_symlink_path(path: &Path) -> bool {
@@ -179,10 +184,7 @@ fn parse_requirements(text: &str, path: &str, standalone: bool) -> Vec<Requireme
     let mut requirements = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
 
-    let push_block = |requirements: &mut Vec<Requirement>,
-                      operation: &str,
-                      name: &str,
-                      markdown: &str| {
+    let push_block = |requirements: &mut Vec<Requirement>, operation: &str, name: &str, markdown: &str| {
         if !operation.is_empty() && operation != "RENAMED" && !name.is_empty() {
             requirements.push(Requirement {
                 id: requirements.len() + 1,
@@ -198,9 +200,7 @@ fn parse_requirements(text: &str, path: &str, standalone: bool) -> Vec<Requireme
         if let Some((marker, run, suffix)) = fence_marker(line) {
             match fence {
                 None => fence = Some((marker, run)),
-                Some((open, open_run))
-                    if open == marker && run >= open_run && suffix.trim().is_empty() =>
-                {
+                Some((open, open_run)) if open == marker && run >= open_run && suffix.trim().is_empty() => {
                     fence = None;
                 }
                 _ => {}
@@ -268,12 +268,7 @@ fn parse_requirements(text: &str, path: &str, standalone: bool) -> Vec<Requireme
     }
     if let Some(block_start) = start {
         if operation != "RENAMED" {
-            push_block(
-                &mut requirements,
-                &operation,
-                &name,
-                &lines[block_start..].join("\n"),
-            );
+            push_block(&mut requirements, &operation, &name, &lines[block_start..].join("\n"));
         }
     }
     requirements
@@ -323,11 +318,7 @@ fn requirement_json(requirement: &Requirement) -> String {
 fn digest(requirements: &[Requirement], source: Option<&str>) -> String {
     let list = format!(
         "[{}]",
-        requirements
-            .iter()
-            .map(requirement_json)
-            .collect::<Vec<_>>()
-            .join(", ")
+        requirements.iter().map(requirement_json).collect::<Vec<_>>().join(", ")
     );
     let canonical = match source {
         Some(value) => format!("[{}, {}]", python_json_string(value), list),
@@ -402,7 +393,10 @@ fn read_change_under(root: &Path, change: &str) -> Result<Option<Vec<Requirement
             return Err(fail(422, "OpenSpec change is too large"));
         }
         let parsed = parse_requirements(&content, &format!("specs/{capability}/spec.md"), false);
-        requirements.extend(parsed);
+        for mut requirement in parsed {
+            requirement.id = requirements.len() + 1;
+            requirements.push(requirement);
+        }
         if requirements.len() > MAX_REQUIREMENTS {
             return Err(fail(422, "too many requirements"));
         }
@@ -413,32 +407,73 @@ fn read_change_under(root: &Path, change: &str) -> Result<Option<Vec<Requirement
     Ok(Some(requirements))
 }
 
-pub async fn read(Params((id, change)): Params<(String, String)>) -> Response {
+pub(crate) fn snapshot(id: &str, change: &str) -> Result<Value, Response> {
     if !slug(&change) || change == "archive" {
-        return fail(404, "change not found");
+        return Err(fail(404, "change not found"));
     }
-    let checkout = match project_checkout(&id) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
+    let checkout = project_checkout(id)?;
     for prefix in ["openspec/changes", "docs/openspec/changes"] {
         let root = checkout.join(prefix);
         match read_change_under(&root, &change) {
             Ok(Some(requirements)) => {
                 let source = format!("{prefix}/{change}");
                 let digest = digest(&requirements, Some(&source));
-                return Json(json!({
+                return Ok(json!({
                     "digest": digest,
                     "requirements": requirements,
                     "source": source,
-                }))
-                .into_response();
+                }));
             }
             Ok(None) => {}
-            Err(response) => return response,
+            Err(response) => return Err(response),
         }
     }
-    fail(404, "change not found")
+    Err(fail(404, "change not found"))
+}
+
+pub async fn read(Params((id, change)): Params<(String, String)>) -> Response {
+    snapshot(&id, &change).map(Json).into_response()
+}
+
+pub(crate) fn selected(project: &str, selection: &Value, limit: usize) -> Result<Value, Response> {
+    let invalid = || fail(422, "Invalid OpenSpec selection");
+    let change = selection["change"].as_str().ok_or_else(invalid)?;
+    let data = if let Some(markdown) = selection["markdown"].as_str() {
+        if change != "imported-spec" || markdown.len() > MAX_FILE_BYTES as usize {
+            return Err(invalid());
+        }
+        let requirements = parse_requirements(markdown, "provided Markdown", true);
+        if requirements.len() > MAX_REQUIREMENTS {
+            return Err(invalid());
+        }
+        json!({"digest":digest(&requirements,None),"requirements":requirements})
+    } else {
+        snapshot(project, change)?
+    };
+    if selection["digest"] != data["digest"] {
+        return Err(fail(409, "OpenSpec changed. Refresh selection."));
+    }
+    let ids = selection["requirements"].as_array().ok_or_else(invalid)?;
+    if ids.is_empty() || ids.len() > limit {
+        return Err(invalid());
+    }
+    let mut seen = BTreeSet::new();
+    let mut acceptance = vec![];
+    let mut names = vec![];
+    for id in ids {
+        if !seen.insert(id.as_u64().ok_or_else(invalid)?) {
+            return Err(invalid());
+        }
+        let item = data["requirements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == *id)
+            .ok_or_else(invalid)?;
+        names.push(item["name"].as_str().ok_or_else(invalid)?);
+        acceptance.push(&item["markdown"]);
+    }
+    Ok(json!({"title":names.join(", "), "brief":change, "acceptance":acceptance, "source":data["source"]}))
 }
 
 pub async fn preview(request: Request) -> Response {
