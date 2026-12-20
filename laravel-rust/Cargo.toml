@@ -25,3 +25,8 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Offline tests link several static binaries in a memory-backed filesystem.
+[profile.test]
+debug = false
+incremental = false
