@@ -36,6 +36,9 @@ pub(super) fn target<'a>(graph: &'a Value, node: &'a str, result: &str) -> Optio
 
 pub(crate) fn valid(graph: &Value) -> bool {
     let nodes = &graph["nodes"];
+    if endings(graph, true).is_none() || endings(graph, false).is_none() {
+        return false;
+    }
     if !nodes["needs_decision"].is_null()
         && (nodes["needs_decision"]["kind"] != "approval"
             || nodes["resolve_review"]["kind"] != "action"
@@ -112,6 +115,37 @@ pub(crate) fn valid(graph: &Value) -> bool {
         }
     }
     true
+}
+
+pub(crate) fn endings(graph: &Value, approved: bool) -> Option<Vec<&str>> {
+    let nodes = &graph["nodes"];
+    let mut path = vec![];
+    let mut node = target(graph, "outcome_review", if approved { "approved" } else { "rejected" })?;
+    if approved {
+        if node != "accept"
+            || nodes[node]["kind"] != "action"
+            || nodes[node]["params"]["requires_approval"] != "outcome_review"
+        {
+            return None;
+        }
+        path.push(node);
+        node = target(graph, node, "pass")?;
+        if graph["id"] != "feature-bugfix" {
+            if node != "spec_progress" || nodes[node]["kind"] != "action" {
+                return None;
+            }
+            path.push(node);
+            node = target(graph, node, "pass")?;
+        }
+    }
+    if nodes[node]["kind"] != "terminal"
+        || nodes[node]["params"]["status"] != if approved { "succeeded" } else { "failed" }
+        || edges(graph, node).next().is_some()
+    {
+        return None;
+    }
+    path.push(node);
+    Some(path)
 }
 
 pub(super) fn can_repair(graph: &Value, node: &str) -> bool {

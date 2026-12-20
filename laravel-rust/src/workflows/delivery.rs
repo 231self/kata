@@ -124,8 +124,19 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         return Ok("stop".into());
     }
     let mut started = before.clone();
-    let reason = if before["_active_step"].is_object() {
-        Some("Interrupted step. Inspect the prior attempt before retrying.")
+    let active = &before["_active_step"];
+    let replay = active.is_object();
+    if index != steps.len()
+        || (replay && (active["node"] != node || active["index"] != index || !active["id"].is_string()))
+    {
+        return Err(std::io::Error::other("Active step does not match workflow replay").into());
+    }
+    let reason = if replay
+        && matches!(
+            node,
+            "plan" | "implement" | "repair" | "reproduce" | "acceptance" | "maintainability"
+        ) {
+        Some("Runner interrupted. Inspect the prior attempt, then use Retry to start a fresh run.")
     } else if before["graph"]["nodes"][node]["max_visits"]
         .as_u64()
         .is_some_and(|max| u64::from(visit) >= max)
@@ -145,26 +156,31 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
             .map_err(|_| std::io::Error::other("Run changed"))?;
         return Ok("stop".into());
     }
-    let step = new_id();
-    started["status"] = json!("running");
-    started["_active_step"] = json!({"id":step,"node":node,"index":index});
-    activity(&mut started, node, &step, "session_started");
-    started["updated_at"] = json!(iso_now());
-    let events = started["events"].as_array_mut().unwrap();
-    if let Some(last) = steps.last() {
-        for edge in before["graph"]["edges"].as_array().into_iter().flatten().filter(|e| {
-            e["target"] == node
-                && match node {
-                    "acceptance" | "maintainability" => e["source"] == "review",
-                    "review_join" => matches!(e["source"].as_str(), Some("acceptance" | "maintainability")),
-                    _ => e["source"] == last["node_id"],
-                }
-        }) {
-            let from = &edge["source"];
-            events.push(json!({"id":events.len()+1,"node_id":from,"step_id":step,"kind":"edge.selected","data":{"source":from,"target":node},"created_at":iso_now()}));
+    let step = active["id"].as_str().map(str::to_owned).unwrap_or_else(new_id);
+    if replay {
+        let events = started["events"].as_array_mut().unwrap();
+        events.push(json!({"id":events.len()+1,"node_id":node,"step_id":step,"kind":"node.resumed","data":{},"created_at":iso_now()}));
+    } else {
+        started["status"] = json!("running");
+        started["_active_step"] = json!({"id":step,"node":node,"index":index});
+        activity(&mut started, node, &step, "session_started");
+        started["updated_at"] = json!(iso_now());
+        let events = started["events"].as_array_mut().unwrap();
+        if let Some(last) = steps.last() {
+            for edge in before["graph"]["edges"].as_array().into_iter().flatten().filter(|e| {
+                e["target"] == node
+                    && match node {
+                        "acceptance" | "maintainability" => e["source"] == "review",
+                        "review_join" => matches!(e["source"].as_str(), Some("acceptance" | "maintainability")),
+                        _ => e["source"] == last["node_id"],
+                    }
+            }) {
+                let from = &edge["source"];
+                events.push(json!({"id":events.len()+1,"node_id":from,"step_id":step,"kind":"edge.selected","data":{"source":from,"target":node},"created_at":iso_now()}));
+            }
         }
+        events.push(json!({"id":events.len()+1,"node_id":node,"step_id":step,"kind":"node.started","data":{},"created_at":iso_now()}));
     }
-    events.push(json!({"id":events.len()+1,"node_id":node,"step_id":step,"kind":"node.started","data":{},"created_at":iso_now()}));
     replace(&before, &started)
         .await
         .map_err(|_| std::io::Error::other("Step start conflict"))?;
@@ -339,6 +355,7 @@ fn recheck_child(parent: &mut Value) -> Option<Value> {
         "graph_version":parent["graph_version"],"inputs":parent["inputs"],"_policy":parent["_policy"],"_workspace":parent["_workspace"],
         "lineage":{"kind":"proceed","source_run":parent["id"]},"chain":chain,"god_event":action,
         "_recheck":parent["candidate"],"_patch":parent["_patch"],"candidate":parent["candidate"],"_files":parent["_files"],
+        "_decisions":parent["_decisions"].as_array().cloned().unwrap_or_default(),
         "_blocker_limit":parent["_blocker_limit"],"_blocker_count":parent["_blocker_count"],"_plan":parent["_plan"],
         "step_count":0,"steps":[],"approvals":[],"artifacts":[],"feedback":[],
         "events":[{"id":1,"kind":"run.started","node_id":null,"step_id":null,"data":action,"created_at":now}]});
@@ -870,7 +887,7 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
                 .flatten()
         })
         .or_else(|| {
-            (node == "supervisor")
+            matches!(node, "supervisor" | "suggest")
                 .then(|| config["models"]["plan"].as_str())
                 .flatten()
         })
@@ -918,6 +935,9 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
         cmd.args(["--thinking", effort]);
     }
     let instruction = match node {
+        "suggest" => {
+            "Inspect the failed candidate read-only. Suggest one offline regression test for the reported behavior. Return only JSON with candidate (exact supplied revision), title, expected_behavior, rationale and test_path (new allowed test_*.py file). If no concrete regression is supported by evidence return {}."
+        }
         "reproduce" => {
             "Add only bugfix.test_path as a new regular Python file with one offline pytest test named test_bugfix_regression. Exercise actual project behavior and assert the expected result. Do not fix the code yet, skip tests or use xfail."
         }
@@ -1390,7 +1410,7 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
         return Err("Bugfix requires patch handoff");
     }
     let (project, adapters) = context(record)?;
-    let input = &record["inputs"]["_sdlc_feature"];
+    let input = record["inputs"]["_sdlc_feature"].clone();
     let base = text(&input["base_sha"])?;
     let repo = Path::new(text(&project["checkout"])?);
     let contract = contract(repo, base, &project)?;
@@ -1414,6 +1434,8 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
         }
         "pr" => {
             let repository = text(&project["github_repo"])?;
+            text(&adapters["publish"])?;
+            record["_effect_started"] = json!(true);
             let reply = adapter(
                 &adapters["publish"],
                 json!({"repository":repository,"base":base,"candidate":sha,"patch":patch,"draft":true,"run":record["id"]}),
@@ -1482,7 +1504,8 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
             }
             let changes = diff(dir)?;
             if jujutsu {
-                let head = jj::deliver(repo, dir, base, kind, &sha, text(&record["id"])?)?;
+                let run = text(&record["id"])?.to_owned();
+                let head = jj::deliver(repo, dir, base, kind, &sha, &run, &mut record["_effect_started"])?;
                 if kind == "commit" {
                     record["commit"] = json!(head);
                 }
@@ -1500,6 +1523,7 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
                     ],
                     None,
                 )?;
+                record["_effect_started"] = json!(true);
                 git(
                     repo,
                     &["merge", "--ff-only", "--no-overwrite-ignore", head.trim()],
@@ -1508,6 +1532,7 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
                 record["commit"] = json!(head.trim());
             } else {
                 git(repo, &["apply", "--check", "--index", "-"], Some(&changes))?;
+                record["_effect_started"] = json!(true);
                 git(repo, &["apply", "-"], Some(&changes))?;
             }
             if let Some(progress) = progress {

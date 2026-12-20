@@ -65,7 +65,7 @@ fn iso_after(offset: i64) -> String {
     )
 }
 
-async fn expire_pending(mut run: Value) -> Result<Value, Response> {
+async fn expire_pending(mut run: Value, persist: bool) -> Result<Value, Response> {
     if run["_legacy"] == true || !matches!(run["status"].as_str(), Some("waiting_approval" | "needs_decision")) {
         return Ok(run);
     }
@@ -77,7 +77,7 @@ async fn expire_pending(mut run: Value) -> Result<Value, Response> {
     }) else {
         return Ok(run);
     };
-    let before = run.clone();
+    let before = persist.then(|| run.clone());
     let approval = &mut run["approvals"][pending];
     approval["status"] = json!("expired");
     approval["decided_at"] = json!(now);
@@ -92,7 +92,9 @@ async fn expire_pending(mut run: Value) -> Result<Value, Response> {
     run["error"] = json!("Approval expired");
     run["updated_at"] = json!(now);
     finish_event(&mut run);
-    delivery::replace(&before, &run).await?;
+    if let Some(before) = before {
+        delivery::replace(&before, &run).await?;
+    }
     Ok(run)
 }
 
@@ -108,9 +110,27 @@ async fn documents() -> Result<Vec<Value>, Response> {
         if document.get("status").and_then(Value::as_str) == Some("deleted") {
             continue;
         }
-        documents.push(expire_pending(document).await?);
+        documents.push(expire_pending(document, false).await?);
     }
     Ok(documents)
+}
+
+fn handoff_lock() -> Result<std::fs::File, Response> {
+    let root = std::env::var_os("KATA_SCRATCH_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let lock = std::fs::File::open(root).map_err(|_| fail(503, "Handoff directory unavailable"))?;
+    lock.try_lock()
+        .map_err(|_| fail(409, "Another handoff is in progress"))?;
+    Ok(lock)
+}
+
+fn interrupted_handoff(record: &mut Value) {
+    record["status"] = json!("failed");
+    record["updated_at"] = json!(iso_now());
+    record["error"] = json!("Handoff interrupted. Inspect the destination before starting a new run.");
+    record["_uncertain_handoff"] = json!(true);
+    finish_event(record);
 }
 
 pub(crate) async fn document(run_id: &str) -> Result<Option<Value>, Response> {
@@ -125,7 +145,15 @@ pub(crate) async fn document(run_id: &str) -> Result<Option<Value>, Response> {
     if document.get("status").and_then(Value::as_str) == Some("deleted") {
         return Ok(None);
     }
-    Ok(Some(expire_pending(document).await?))
+    if document["status"] == "delivering" && document["_legacy"] != true {
+        if let Ok(_lock) = handoff_lock() {
+            let mut failed = document.clone();
+            interrupted_handoff(&mut failed);
+            delivery::replace(&document, &failed).await?;
+            return Ok(Some(failed));
+        }
+    }
+    Ok(Some(expire_pending(document, true).await?))
 }
 
 pub(crate) fn new_id() -> String {
@@ -824,7 +852,24 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
         }
         return (StatusCode::ACCEPTED, Json(json!({"status":"recorded"}))).into_response();
     }
+    let Some(ending) = delivery::graph::endings(&original["graph"], approved) else {
+        return fail(409, "Invalid outcome route");
+    };
+    if original["step_count"].as_u64().unwrap_or(0) + ending.len() as u64
+        > original["graph"]["max_steps"].as_u64().unwrap_or(0)
+    {
+        return fail(409, "Step budget exhausted before handoff");
+    }
+    let _handoff_guard;
     if approved {
+        let lock = match handoff_lock() {
+            Ok(lock) => lock,
+            Err(e) => return e,
+        };
+        let Ok(worker_lock) = lock.try_clone() else {
+            return fail(503, "Cannot secure handoff");
+        };
+        _handoff_guard = lock;
         expected = record.clone();
         expected["status"] = json!("delivering");
         if let Err(e) = delivery::replace(&original, &expected).await {
@@ -832,6 +877,7 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
         }
         let kind = handoff.unwrap().to_owned();
         let Ok((delivered, result)) = tokio::task::spawn_blocking(move || {
+            let _guard = worker_lock;
             let result = delivery::handoff(&mut record, &kind);
             (record, result)
         })
@@ -841,7 +887,13 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
         };
         record = delivered;
         if let Err(error) = result {
-            if let Err(e) = delivery::replace(&expected, &original).await {
+            let rollback = if record["_effect_started"] == true {
+                interrupted_handoff(&mut record);
+                &record
+            } else {
+                &original
+            };
+            if let Err(e) = delivery::replace(&expected, rollback).await {
                 return e;
             }
             return fail(409, error);
@@ -862,11 +914,34 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
             "created_at": now
         }));
     }
+    record_ending(&mut record, &ending);
     finish_event(&mut record);
     if let Err(response) = delivery::replace(&expected, &record).await {
         return response;
     }
     (StatusCode::ACCEPTED, Json(json!({"status": "recorded"}))).into_response()
+}
+
+fn record_ending(record: &mut Value, ending: &[&str]) {
+    let mut source = "outcome_review";
+    for &node in ending {
+        let step = new_id();
+        let output = match node {
+            "accept" => json!({"candidate":record["candidate"],"handoff":record["handoff"]}),
+            "spec_progress" => record["outcome"]["spec_progress"].clone(),
+            _ => json!({"status":record["status"]}),
+        };
+        let now = iso_now();
+        let events = record["events"].as_array_mut().unwrap();
+        events.push(json!({"id":events.len()+1,"kind":"edge.selected","node_id":source,"step_id":step,"data":{"source":source,"target":node},"created_at":now}));
+        for kind in ["node.started", "node.completed"] {
+            events.push(json!({"id":events.len()+1,"kind":kind,"node_id":node,"step_id":step,"data":if kind=="node.completed"{output.clone()}else{json!({})},"created_at":now}));
+        }
+        let steps = record["steps"].as_array_mut().unwrap();
+        steps.push(json!({"id":step,"node_id":node,"status":"succeeded","output":output,"visit":0}));
+        record["step_count"] = json!(steps.len());
+        source = node;
+    }
 }
 
 fn finish_event(record: &mut Value) {
@@ -996,6 +1071,9 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     }) else {
         return fail(404, "Unknown run");
     };
+    if source["_uncertain_handoff"] == true {
+        return fail(409, "Inspect the destination and start a new run");
+    }
     let status = source["status"].as_str().unwrap_or_default();
     if source["mode"] != "feature"
         || source["inputs"]["_sdlc_feature"]["bugfix"].is_object()
@@ -1255,11 +1333,15 @@ pub async fn bulk_delete(request: Request) -> Response {
     };
     let mut deleted = Vec::new();
     let mut skipped = Vec::new();
-    for mut record in documents {
+    for record in documents {
         let id = record["id"].as_str().unwrap_or_default().to_string();
         if !all && !ids.contains(&id) {
             continue;
         }
+        let Ok(Some(mut record)) = document(&id).await else {
+            skipped.push(json!({"id":id,"reason":"Run changed or database unavailable"}));
+            continue;
+        };
         let status = record["status"].as_str().unwrap_or_default();
         if matches!(status, "succeeded" | "failed" | "stopped" | "rejected" | "completed") {
             let before = record.clone();
@@ -1501,6 +1583,12 @@ pub async fn register_workspace(request: Request) -> Response {
     }
     let id = format!("workspace-{slug}");
     let checkout = canonical.to_string_lossy().to_string();
+    if super::api::workspace_project(name, &checkout).is_err() {
+        return fail(
+            422,
+            "Select an operator-owned repository within an approved root with a configured workspace policy",
+        );
+    }
     let existing = match db::query!("SELECT id FROM kata_workspaces WHERE id = {id} OR checkout = {checkout}")
         .select()
         .await

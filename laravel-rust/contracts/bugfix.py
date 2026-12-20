@@ -21,6 +21,14 @@ def exercise(root, graph):
     discovery = json.loads(config.read_text())
     discovery["flows"].append(graph)
     runner = discovery["adapters"]["pi"]
+    runner["suggest"] = executable(
+        root / "suggest",
+        """import json,sys
+d=json.load(sys.stdin)
+assert d['execution']=='files' and '+after' in d['patch']
+print(json.dumps(dict(candidate=d['candidate'],title='Fix message',expected_behavior='Show fixed',
+    rationale='The message is incomplete',test_path='src/test_message.py')))""",
+    )
     runner["reproduce"] = executable(
         root / "reproduce",
         r'''import json,sys
@@ -84,6 +92,13 @@ print(json.dumps({'patch':patch}))""",
         assert before["status"] == "failed"
         url = parent + "/bugfix"
         assert post(url + "/preflight", {}, 200)["ready"]
+        post(url + "/suggest", {"runner": "unknown"}, 409)
+        suggestion = post(url + "/suggest", {"runner": "pi"}, 200)
+        assert (
+            suggestion["test_path"] == "src/test_message.py"
+            and suggestion["title"] == "Fix message"
+        )
+        assert request(parent) == before
         body = {
             "spec": spec,
             "runner": "pi",

@@ -41,6 +41,10 @@ pub fn routes(route: &mut Router) {
     route.post("/runs/{run_id}/feedback", runs::add_feedback);
     route.post("/runs/{run_id}/proceed", runs::proceed);
     route.post("/runs/{run_id}/bugfix/preflight", runs::bugfix_preflight);
+    route.post(
+        "/runs/{run_id}/bugfix/suggest",
+        crate::http::handlers::bugfix_suggestion::store,
+    );
     route.post("/runs/{run_id}/bugfix", runs::bugfix);
     route.post("/runs/{run_id}/retry-feature", runs::retry_feature);
     route.post("/runs/{run_id}/discard-changes", runs::discard_changes);
@@ -184,12 +188,28 @@ async fn projects() -> Response {
     }
     Json(out).into_response()
 }
+fn trusted_workspace(root: &FsPath, path: &FsPath) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let uid = rustix::process::geteuid().as_raw();
+    let owned =
+        |p: &FsPath| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0);
+    if path == root || !path.starts_with(root) || !path.ancestors().take_while(|p| p.starts_with(root)).all(owned) {
+        return false;
+    }
+    let jj = path.join(".jj");
+    let git = path.join(".git");
+    if jj.symlink_metadata().is_ok() {
+        owned(&jj)
+    } else {
+        owned(&git)
+    }
+}
+
 pub(crate) fn workspace_project(name: &str, checkout: &str) -> Result<Value, Response> {
     let path = FsPath::new(checkout);
     if !path.is_dir()
         || path.canonicalize().ok().as_deref() != Some(path)
-        || !roots()?.iter().any(|root| path.starts_with(root))
-        || !(path.join(".jj").is_dir() || path.join(".git").exists())
+        || !roots()?.iter().any(|root| trusted_workspace(root, path))
     {
         return Err(fail(409, "Workspace is no longer an approved checkout"));
     }

@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import urllib.error
@@ -163,6 +164,38 @@ print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.
         "max_visits": 6,
     }
     flow["nodes"]["outcome_review"]["kind"] = "approval"
+    flow["nodes"].update(
+        {
+            "accept": {
+                "kind": "action",
+                "label": "Accept",
+                "params": {"requires_approval": "outcome_review"},
+            },
+            "spec_progress": {"kind": "action", "label": "Spec progress", "params": {}},
+            "done": {
+                "kind": "terminal",
+                "label": "Done",
+                "params": {"status": "succeeded"},
+            },
+            "declined": {
+                "kind": "terminal",
+                "label": "Declined",
+                "params": {"status": "failed"},
+            },
+        }
+    )
+    flow["edges"].extend(
+        [
+            {
+                "source": "outcome_review",
+                "target": "accept",
+                "condition": {"op": "eq", "path": "output.approved", "value": True},
+            },
+            {"source": "outcome_review", "target": "declined"},
+            {"source": "accept", "target": "spec_progress"},
+            {"source": "spec_progress", "target": "done"},
+        ]
+    )
     flow["nodes"]["review"].update(kind="fork", join="review_join")
     flow["nodes"]["review_join"]["kind"] = "join"
     flow["nodes"]["maintainability"] = {
@@ -331,6 +364,12 @@ def exercise(root):
             ["git", "clone", "-q", "--no-local", str(repo), str(workspace)], check=True
         )
         registration = {"path": str(workspace), "name": "Extra " + suffix}
+        folder = root / "ordinary"
+        folder.mkdir()
+        post("/api/feature-workspaces", dict(registration, path=str(folder)), 422)
+        workspace.chmod(0o777)
+        post("/api/feature-workspaces", registration, 422)
+        workspace.chmod(0o755)
         registered = post("/api/feature-workspaces", registration, 201)
         post("/api/feature-workspaces", registration, 422)
         (root / "link").symlink_to(workspace)
@@ -459,9 +498,44 @@ def exercise(root):
                 dict(blocked, spec=dict(blocked["spec"], title="repair")),
             )["id"]
         )
+    if env["DB_CONNECTION"] == "sqlite":
+        # Simulate a worker exit between persisting the start and recording the result.
+        with sqlite3.connect(root / "test.sqlite") as db:
+            run_id = limited_run.split("/")[-1]
+            row = db.execute(
+                "SELECT payload FROM kata_runs WHERE id=?", (run_id,)
+            ).fetchone()
+            active = json.loads(row[0])
+            active["status"] = "running"
+            active["_active_step"] = {"id": "interrupted", "node": "intake", "index": 0}
+            active["events"].append(
+                {
+                    "id": len(active["events"]) + 1,
+                    "kind": "node.started",
+                    "node_id": "intake",
+                    "step_id": "interrupted",
+                    "data": {},
+                    "created_at": active["created_at"],
+                }
+            )
+            db.execute(
+                "UPDATE kata_runs SET payload=? WHERE id=?",
+                (
+                    json.dumps(
+                        active,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ),
+                    run_id,
+                ),
+            )
     work()
     with server(env):
         exhausted = request(limited_run)
+        if env["DB_CONNECTION"] == "sqlite":
+            assert exhausted["steps"][0]["id"] == "interrupted"
+            assert sum(e["kind"] == "node.resumed" for e in exhausted["events"]) == 1
         expired = request(expiring)
         decision = expired["approvals"][0]
         assert decision["status"] == "expired" and expired["status"] == "failed"
@@ -577,6 +651,8 @@ def exercise(root):
         post(workspace_decision, approval, 409)
         assert request(workspace_run) == workspace_record
         config.write_text(saved_config)
+        post(workspace_decision, dict(approval, handoff="pr"), 409)
+        assert request(workspace_run) == workspace_record
         post(workspace_decision, approval)
         assert request(workspace_run)["status"] == "succeeded"
         recovery = {"request_id": "retry-1"}
@@ -613,6 +689,7 @@ def exercise(root):
                 "handoff": kind,
             }
             if kind == "patch":
+                request(path + "/feature-patch", 404)
                 assert "+after" in request(path + "/outcome?file=0")["text"]
                 request(path + "/outcome?file=8", 404)
                 assert request(path + "/events?after=2") == run["events"][2:]
@@ -663,6 +740,9 @@ def exercise(root):
             post(decision, payload, 409)
             result = request(path)
             assert result["status"] == ("failed" if kind == "decline" else "succeeded")
+            assert result["steps"][-1]["node_id"] == (
+                "declined" if kind == "decline" else "done"
+            )
             if kind == "patch":
                 assert (
                     b"+after"
@@ -684,6 +764,26 @@ def exercise(root):
                 else:
                     assert git("rev-parse", "HEAD") == result["commit"] != base
             assert not git("status", "--porcelain")
+        if env["DB_CONNECTION"] == "sqlite":
+            with sqlite3.connect(root / "test.sqlite") as db:
+                db.execute(
+                    "UPDATE kata_runs SET payload=json_set(payload,'$.patch','tampered') WHERE id=?",
+                    (ids[0],),
+                )
+                db.execute(
+                    "UPDATE kata_runs SET payload=json_set(payload,'$.status','delivering') WHERE id=?",
+                    (ids[2],),
+                )
+            request("/api/runs/" + ids[0] + "/feature-patch", 409)
+            uncertain = "/api/runs/" + ids[2]
+            failed_publish = request(uncertain)
+            assert (
+                failed_publish["status"] == "failed"
+                and "Inspect the destination" in failed_publish["error"]
+            )
+            post(
+                uncertain + "/retry-feature", {"request_id": "repeat-publication"}, 409
+            )
     print("HTTP lifecycle passed:", env["DB_CONNECTION"])
 
 

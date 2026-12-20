@@ -40,6 +40,15 @@ bookmark. Kata stages files in a temporary jj workspace and compares the tree
 with the approved change plus mapped progress. Apply leaves changes in `@`.
 Commit creates an empty working copy above the delivered revision.
 
+Use one shared private `KATA_SCRATCH_ROOT` for the server and worker. A
+directory lock serializes handoffs. If a handoff loses its worker, opening
+the run records the interruption. Check the local tree, revision and any
+draft publication before starting a new run. Kata blocks automatic retries
+when the destination may already have changed. Interrupted runner actions
+also require inspection and an explicit retry. Internal workflow steps can
+resume from the last saved step. Approval deadlines are checked when reading
+a run or submitting a decision. History lists show expiry without writing.
+
 ## Backup and rehearsal
 
 1. Drain outstanding approvals and active work. Freeze writes before the final
@@ -107,6 +116,10 @@ set `workspace_policy` in the discovery file with only `base_branch`,
 `allowed_paths`, `check_image`, and `checks`. An absolute JSON policy file in
 `SDLC_FEATURE_WORKSPACE_POLICY` takes precedence. These workspaces cannot
 publish pull requests. Changing the host policy invalidates pending approvals.
+The service account must own each workspace root, each directory down to the
+checkout, and its `.jj` or `.git` directory. Group or public write access
+prevents registration and execution. Git linked worktrees with a `.git` file
+require an explicit trusted registry entry.
 Configure the discovery file's
 `adapters.pi` with `driver: "pi"`, absolute `executable`, `agent_directory`,
 `guard` (scripts/pi_guard.ts), and `models` keyed by workflow role. Docker

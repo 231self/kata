@@ -1,12 +1,60 @@
 use super::*;
 
-pub(crate) fn preflight(parent: &Value) -> Result<Value> {
-    if parent["mode"] != "feature"
+fn eligible(parent: &Value) -> Result<()> {
+    if parent["_legacy"] == true
+        || parent["mode"] != "feature"
         || parent["status"] != "failed"
         || parent["inputs"]["_sdlc_feature"]["bugfix"].is_object()
     {
         return Err("Start Bugfix from a failed feature with a saved candidate");
     }
+    Ok(())
+}
+
+pub(crate) fn suggest(parent: &Value, runner: &str) -> Result<Value> {
+    eligible(parent)?;
+    let input = &parent["inputs"]["_sdlc_feature"];
+    if input["runner"] != runner {
+        return Err("Select the parent runner");
+    }
+    let (project, adapters) = context(parent)?;
+    let repo = Path::new(text(&project["checkout"])?);
+    let base = text(&input["base_sha"])?;
+    let contract = contract(repo, base, &project)?;
+    let scratch = Scratch::create(repo, base)?;
+    let (sha, _) = candidate(&scratch.0, base, text(&parent["_patch"])?, &project, &contract)?;
+    if parent["candidate"] != sha {
+        return Err("Parent candidate changed");
+    }
+    let config = &adapters[runner];
+    let request = json!({"node":"suggest","candidate":sha,"spec":input["spec"],"patch":parent["_patch"],
+        "failure":parent["_last_failure"],"reviews":parent["reviews"],"allowed_paths":project["allowed_paths"],"execution":"files"});
+    let reply = if config["driver"] == "pi" {
+        pi(config, &scratch.0, &request)?
+    } else {
+        adapter(&config["suggest"], request)?
+    };
+    if reply["candidate"] != sha {
+        return Err("No verified suggestion for this candidate");
+    }
+    let path = text(&reply["test_path"])?;
+    validate_path(path, &project)?;
+    if !git(&scratch.0, &["ls-tree", &sha, "--", path], None)?.is_empty() {
+        return Err("Suggested test already exists");
+    }
+    let mut result = json!({"test_path":path});
+    for (key, max) in [("title", 160), ("expected_behavior", 2000), ("rationale", 2000)] {
+        let field = text(&reply[key])?.trim();
+        if field.is_empty() || field.len() > max {
+            return Err("Invalid Bugfix suggestion");
+        }
+        result[key] = json!(field);
+    }
+    Ok(result)
+}
+
+pub(crate) fn preflight(parent: &Value) -> Result<Value> {
+    eligible(parent)?;
     revalidate(parent, true)?;
     let (project, _) = context(parent)?;
     let image = text(&project["check_image"])?;
@@ -26,24 +74,37 @@ pub(crate) fn prepare(parent: &Value, child: &mut Value, payload: &Value) -> Res
     for item in array(&spec["acceptance"])? {
         text(item)?;
     }
+    if spec.get("source").is_some() {
+        return Err("Bugfix requires a manual specification");
+    }
     let path = text(&payload["test_path"])?;
+    let (project, _) = context(parent)?;
+    validate_path(path, &project)?;
+    configure(parent, child, spec, path)
+}
+
+fn validate_path(path: &str, project: &Value) -> Result<()> {
     let filename = path.rsplit('/').next().unwrap_or_default();
     if !safe(path)
         || path.len() > 240
         || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
         || !filename.starts_with("test_")
         || !filename.ends_with(".py")
-        || spec.get("source").is_some()
+        || path.starts_with(".kata/")
+        || path.contains("openspec/changes/")
     {
         return Err("Choose a new test_*.py file under an allowed path");
     }
-    let (project, _) = context(parent)?;
     if !array(&project["allowed_paths"])?
         .iter()
         .any(|v| v == "*" || v.as_str().is_some_and(|p| Path::new(path).starts_with(p)))
     {
         return Err("Test path outside project policy");
     }
+    Ok(())
+}
+
+fn configure(parent: &Value, child: &mut Value, spec: &Value, path: &str) -> Result<()> {
     let config = source("KATA_DISCOVERY_CONFIG").map_err(|_| "Missing discovery")?;
     let flow = array(&config["flows"])?
         .iter()

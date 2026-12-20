@@ -77,7 +77,15 @@ fn stage(repo: &Path, work: &Path, dir: &Path, base: &str, expected: &str) -> Re
     Ok(head)
 }
 
-pub(super) fn deliver(repo: &Path, dir: &Path, base: &str, kind: &str, candidate: &str, run: &str) -> Result<String> {
+pub(super) fn deliver(
+    repo: &Path,
+    dir: &Path,
+    base: &str,
+    kind: &str,
+    candidate: &str,
+    run: &str,
+    effect: &mut serde_json::Value,
+) -> Result<String> {
     let original = clean(repo, base)?;
     let expected = git(dir, &["write-tree"], None)?;
     let name = format!("kata-{}", new_id());
@@ -106,6 +114,7 @@ pub(super) fn deliver(repo: &Path, dir: &Path, base: &str, kind: &str, candidate
         if clean(repo, base)? != original {
             return Err("jj checkout changed during handoff");
         }
+        *effect = serde_json::Value::Bool(true);
         if kind == "commit" {
             jj(repo, &["new", &head])?;
             if base_revision(repo, "jj:@-")? != head {
@@ -144,11 +153,43 @@ mod tests {
             let scratch = Scratch::create(repo, &base).unwrap();
             fs::write(scratch.0.join("message"), "after\n").unwrap();
             git(&scratch.0, &["add", "message"], None).unwrap();
-            let send = || deliver(repo, &scratch.0, &base, kind, "verified", "fixture");
+            let send = || {
+                deliver(
+                    repo,
+                    &scratch.0,
+                    &base,
+                    kind,
+                    "verified",
+                    "fixture",
+                    &mut serde_json::Value::Null,
+                )
+            };
             fs::write(repo.join("message"), "local\n").unwrap();
             assert!(send().is_err());
             assert_eq!(fs::read_to_string(repo.join("message")).unwrap(), "local\n");
             fs::write(repo.join("message"), "before\n").unwrap();
+            let work = scratch.0.canonicalize().unwrap().join(".git/test-stage");
+            jj(
+                repo,
+                &[
+                    "workspace",
+                    "add",
+                    "--no-colocate",
+                    "--name",
+                    "test-stage",
+                    "-r",
+                    &base,
+                    work.to_str().unwrap(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                stage(repo, &work, &scratch.0, &base, "incorrect tree"),
+                Err("Staged jj tree differs from approved files")
+            );
+            assert_eq!(fs::read_to_string(work.join("message")).unwrap(), "after\n");
+            assert_eq!(fs::read_to_string(repo.join("message")).unwrap(), "before\n");
+            jj(repo, &["workspace", "forget", "test-stage"]).unwrap();
             let head = send().unwrap();
             assert_eq!(fs::read_to_string(repo.join("message")).unwrap(), "after\n");
             assert_eq!(
