@@ -25,6 +25,7 @@ pub fn routes(route: &mut Router) {
     route.get("/feature-projects/{project}/openspec/{change}", openspec::read);
     route.post("/feature-spec/openspec-preview", openspec::preview);
     route.get("/runs", runs::list);
+    route.post("/runs", runs::start_demo);
     route.get("/runs/history", runs::history);
     route.get("/runs/{run_id}", runs::show);
     route.get("/runs/{run_id}/chain", runs::chain);

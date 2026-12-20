@@ -63,7 +63,19 @@
         "integrity": [
           {
             "path": "laravel-rust/contracts/run_delivery.sh",
-            "sha256": "690918f02224480eb83b21c9a9b777c2ac2d4f21c63ea7c338212bee0acc284a"
+            "sha256": "ffd1250159c77e93a4a1a7bce2b8935d72c04a8007e1edd6889313a8cc0015af"
+          },
+          {
+            "path": "laravel-rust/contracts/demo.py",
+            "sha256": "80380b72d6cbadec18b960043a582bb8cab782bf559c703f9a1ee354782cc9b3"
+          },
+          {
+            "path": "laravel-rust/contracts/history.py",
+            "sha256": "561d9d811233f201d3263bf57692b78c8b240a1ecd8428b9e705191398128f9b"
+          },
+          {
+            "path": "workflows/demo.yaml",
+            "sha256": "5b9c900b9db990acd5fa761da73375bf2c448f70ea57e8bf6fce3e5d3e59e82c"
           },
           {
             "path": "laravel-rust/contracts/delivery.py",

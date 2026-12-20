@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::api::{fail, source, valid_project_entry};
 use crate::workflows::delivery;
+use crate::workflows::demo;
 
 #[laravel::query]
 pub struct LimitQuery {
@@ -117,6 +118,52 @@ pub(crate) fn new_id() -> String {
         bytes[14],
         bytes[15]
     )
+}
+
+pub async fn start_demo(request: Request) -> Response {
+    let Ok(body) = request.parse::<Value>() else {
+        return fail(422, "Invalid JSON");
+    };
+    if body["graph_id"] != "sdlc-demo" {
+        return fail(422, "Select the demo graph");
+    }
+    let config = match source("KATA_DISCOVERY_CONFIG") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if body["mode"] != "demo"
+        || body.get("planner").is_some_and(|p| p != "deterministic")
+        || !config["modes"].as_array().is_some_and(|a| a.contains(&json!("demo")))
+        || !config["planners"]
+            .as_array()
+            .is_some_and(|a| a.contains(&json!("deterministic")))
+    {
+        return fail(409, "Deterministic demo unavailable");
+    }
+    let Some(graph) = config["flows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|g| g["id"] == "sdlc-demo")
+    else {
+        return fail(404, "Demo unavailable");
+    };
+    if graph["entry"] != "requirements"
+        || graph["nodes"]["approve"]["kind"] != "approval"
+        || !graph["max_steps"].as_u64().is_some_and(|n| (1..=1000).contains(&n))
+    {
+        return fail(422, "Invalid demo graph");
+    }
+    let id = new_id();
+    let now = iso_now();
+    let record = json!({"id":id,"mode":"demo","graph":graph,"graph_id":graph["id"],"graph_name":graph["name"],"graph_version":graph["version"],
+        "run_title":format!("Batch capacity/demo/{id}"),"status":"queued","created_at":now,"updated_at":now,
+        "_next":graph["entry"],"inputs":{},"step_count":0,"steps":[],"approvals":[],"feedback":[],"artifacts":[],
+        "events":[{"id":1,"kind":"run.started","created_at":now,"data":{}}]});
+    if let Err(response) = enqueue(&record).await {
+        return response;
+    }
+    (StatusCode::ACCEPTED, Json(json!({"id":id}))).into_response()
 }
 
 pub async fn start_feature(request: Request) -> Response {
@@ -395,7 +442,16 @@ async fn enqueue(document: &Value) -> Result<(), Response> {
         )
         .insert()
         .await?;
-        delivery::Deliver { id: id.to_owned() }.start().await?;
+        if document["mode"] == "demo" {
+            demo::Demo {
+                id: id.to_owned(),
+                start: 0,
+            }
+            .start()
+            .await?;
+        } else {
+            delivery::Deliver { id: id.to_owned() }.start().await?;
+        }
         Ok(())
     })
     .await
@@ -633,7 +689,8 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
     let now = iso_now();
     let original = record.clone();
     let mut expected = original.clone();
-    if approved && !matches!(handoff, Some("patch" | "apply" | "commit" | "pr")) {
+    let is_demo = original["mode"] == "demo";
+    if !is_demo && approved && !matches!(handoff, Some("patch" | "apply" | "commit" | "pr")) {
         return fail(409, "Select a supported handoff");
     }
     let (node_id, step_id) = {
@@ -647,7 +704,7 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
             return fail(404, "Unknown approval");
         };
         if original["status"] != "waiting_approval"
-            || approval["node_id"] != "outcome_review"
+            || approval["node_id"] != if is_demo { "approve" } else { "outcome_review" }
             || approval["candidate"] != original["candidate"]
             || approval["status"].as_str() != Some("pending")
         {
@@ -661,6 +718,40 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
         (approval["node_id"].clone(), approval["step_id"].clone())
     };
     record["updated_at"] = json!(now);
+    if is_demo {
+        if handoff.is_some() {
+            return fail(422, "Demo releases are local");
+        }
+        if let Err(e) = demo::resume(&mut record, approved) {
+            return fail(409, e);
+        }
+        let old = original.to_string();
+        let payload = record.to_string();
+        let start = record["step_count"].as_u64().unwrap_or_default() as usize;
+        let result = db::transaction(async |tx| {
+            let count = db::query!(
+                tx,
+                "UPDATE kata_runs SET updated_at={now},payload={payload} WHERE id={run_id} AND payload={old}"
+            )
+            .update()
+            .await?;
+            if count != 1 {
+                return Err(std::io::Error::other("Decision conflict").into());
+            }
+            demo::Demo {
+                id: run_id.clone(),
+                start,
+            }
+            .start()
+            .await?;
+            Ok(())
+        })
+        .await;
+        if result.is_err() {
+            return fail(409, "Demo decision conflict");
+        }
+        return (StatusCode::ACCEPTED, Json(json!({"status":"recorded"}))).into_response();
+    }
     if approved {
         expected = record.clone();
         expected["status"] = json!("delivering");
