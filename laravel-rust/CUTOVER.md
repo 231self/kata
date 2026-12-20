@@ -88,9 +88,19 @@ Use absolute paths for `KATA_RUST_BINARY`, `SDLC_FEATURE_PROJECTS`,
 `KATA_DISCOVERY_CONFIG` and approved `SDLC_FEATURE_WORKSPACE_ROOTS`. Default
 `KATA_SCRATCH_ROOT` to a dedicated private directory outside all checkouts,
 shared with the Docker VM. macOS temporary directories may appear empty there.
-The default
-trusted hosts are local. Restrict access to the operator; host validation does
-not authenticate users. Keep the registry and discovery files outside checkouts.
+Bind the service to loopback. Use TLS for any remote access. The dashboard
+and API require HTTP Basic authentication outside Laravel's testing environment.
+Only GET requests for `/api/version`, `/api/health` and `/up` are public.
+Choose a unique random password with at least 32 bytes of entropy in a password
+manager. Set `KATA_OPERATOR_AUTH_SHA256` to the output of:
+
+```sh
+python3 -c 'import base64,getpass,hashlib; print(hashlib.sha256(base64.b64encode(("kata:"+getpass.getpass()).encode())).hexdigest())'
+```
+
+Sign in as `kata`. The reviewer name is an audit label within this single
+operator account. Rotate the password by updating the digest and restarting.
+Keep the registry and discovery files outside checkouts.
 The registry supplies `checkout`, `base_branch`, `name`, `github_repo`,
 `allowed_paths`, `check_image` and `checks`. For browser-registered workspaces,
 set `workspace_policy` in the discovery file with only `base_branch`,

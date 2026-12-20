@@ -7,6 +7,9 @@ cd "$(dirname "$0")/.."
 : "${DATABASE_URL:?Set the migrated database URL}"
 : "${DB_CONNECTION:?Choose sqlite or postgres}"
 : "${APP_KEY:?Set the Laravel application key}"
+: "${KATA_OPERATOR_AUTH_SHA256:?Configure operator authentication}"
+test "${#KATA_OPERATOR_AUTH_SHA256}" -eq 64
+case "$KATA_OPERATOR_AUTH_SHA256" in *[!0-9a-f]*) exit 2;; esac
 : "${KATA_SCRATCH_ROOT:?Set an absolute scratch directory shared with Docker}"
 test -d "$KATA_SCRATCH_ROOT"
 test -w "$KATA_SCRATCH_ROOT"
@@ -15,7 +18,7 @@ test -f public/build/manifest.json
 test -r "$SDLC_FEATURE_PROJECTS"
 test -r "$KATA_DISCOVERY_CONFIG"
 export QUEUE_CONNECTION=database WORKFLOW_STORE=database INERTIA_SSR=false APP_DEBUG=false
-export APP_ENV="${APP_ENV:-production}"
+export APP_ENV=production
 "$KATA_RUST_BINARY" queue:work --sleep=1 &
 worker=$!
 "$KATA_RUST_BINARY" &

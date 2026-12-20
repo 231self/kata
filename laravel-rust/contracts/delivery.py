@@ -1,5 +1,6 @@
 """Exercise the compiled HTTP server and database queue worker offline."""
 
+import base64
 import hashlib
 import itertools
 import json
@@ -241,6 +242,34 @@ print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.
 
 def exercise(root):
     env, repo, git, base = fixture(root)
+    credentials = base64.b64encode(b"kata:disposable-secret")
+    production = dict(env, APP_ENV="production", APP_DEBUG="false")
+    with server(production):
+        request("/api/runs", 503)
+    with server(
+        dict(
+            production,
+            KATA_OPERATOR_AUTH_SHA256=hashlib.sha256(credentials).hexdigest(),
+        )
+    ):
+        request("/api/runs", 401)
+        request(
+            "/api/runs/missing/approvals/missing",
+            401,
+            method="POST",
+            payload={"actor": "operator", "approved": True},
+        )
+        for token, expected in [(b"d3Jvbmc=", 401), (credentials, 200)]:
+            req = urllib.request.Request(
+                "http://127.0.0.1:8000/api/runs",
+                headers={"Authorization": "Basic " + token.decode()},
+            )
+            try:
+                response = urllib.request.urlopen(req, timeout=5)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                assert response.code == expected
 
     def post(path, data, code=202):
         return request(path, code, method="POST", payload=data)
@@ -446,6 +475,8 @@ def exercise(root):
         assert (
             exhausted["status"] == "failed"
             and exhausted["error"] == "Step budget exhausted"
+            and exhausted["step_count"] == 8
+            and sum(e["kind"] == "node.started" for e in exhausted["events"]) == 8
             and not exhausted["approvals"]
         )
         failure = request(failed)
