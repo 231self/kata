@@ -286,7 +286,7 @@ fn recheck_child(parent: &mut Value) -> Option<Value> {
     );
     let mut child = json!({"id":id,"status":"queued","mode":"feature","created_at":now,"updated_at":now,
         "run_title":title,"graph":parent["graph"],"graph_id":parent["graph_id"],"graph_name":parent["graph_name"],
-        "graph_version":parent["graph_version"],"inputs":parent["inputs"],"_policy":parent["_policy"],
+        "graph_version":parent["graph_version"],"inputs":parent["inputs"],"_policy":parent["_policy"],"_workspace":parent["_workspace"],
         "lineage":{"kind":"proceed","source_run":parent["id"]},"chain":chain,"god_event":action,
         "_recheck":parent["candidate"],"_patch":parent["_patch"],"candidate":parent["candidate"],"_files":parent["_files"],
         "step_count":0,"steps":[],"approvals":[],"artifacts":[],"feedback":[],
@@ -454,24 +454,82 @@ fn text(v: &Value) -> Result<&str> {
 }
 
 pub(crate) fn contract(repo: &Path, base: &str, project: &Value) -> Result<Value> {
+    if !git(repo, &["ls-tree", base, "--", ".kata/project.json"], None)?.starts_with("100") {
+        return Err("Missing or unsafe project contract");
+    }
     let raw = git(repo, &["show", &format!("{base}:.kata/project.json")], None)?;
+    let file = repo.join(".kata/project.json");
+    if file.canonicalize().ok().as_ref() != Some(&file)
+        || !file.is_file()
+        || !file.metadata().is_ok_and(|m| m.len() == raw.len() as u64)
+        || fs::read_to_string(file).ok().as_ref() != Some(&raw)
+    {
+        return Err("Commit the project contract before starting or continuing delivery");
+    }
+    if raw.len() > 65536 {
+        return Err("Contract too large");
+    }
     let contract: Value = serde_json::from_str(&raw).map_err(|_| "Malformed project contract")?;
     validate_contract(repo, base, project, &contract)?;
     Ok(contract)
 }
 
 pub(crate) fn validate_contract(repo: &Path, base: &str, project: &Value, contract: &Value) -> Result<()> {
+    let slicing = &contract["slicing"];
     if contract["version"] != 1
-        || !contract["slicing"]["requirements_per_run"]
+        || slicing["requirements_per_run"] != 1
+        || !slicing["max_changed_files"]
             .as_u64()
-            .is_some_and(|n| n > 0)
-        || !contract["slicing"]["max_changed_files"].as_u64().is_some_and(|n| n > 0)
+            .is_some_and(|n| (1..=100).contains(&n))
+        || slicing
+            .get("max_routes_per_requirement")
+            .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=50).contains(&n)))
+        || slicing
+            .get("stop_after_repeated_blocker")
+            .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=10).contains(&n)))
+        || slicing.get("stop_on_no_change").is_some_and(|v| !v.is_boolean())
     {
         return Err("Invalid project limits");
     }
-    text(&contract["stack"]["name"])?;
-    array(&project["allowed_paths"])?;
-    array(&project["checks"])?;
+    let stack = text(&contract["stack"]["name"])?;
+    let root = text(&contract["stack"]["root"])?;
+    if stack.trim().is_empty()
+        || stack.len() > 80
+        || (root != "."
+            && (!safe(root) || git(repo, &["cat-file", "-t", &format!("{base}:{root}")], None)?.trim() != "tree"))
+    {
+        return Err("Invalid stack name or root");
+    }
+    for rule in array(&contract["definition_of_done"]["require"])? {
+        if text(rule)?.trim().is_empty() || text(rule)?.len() > 240 {
+            return Err("Invalid definition of done");
+        }
+    }
+    for allowed in array(&project["allowed_paths"])? {
+        if allowed != "*" && !safe(text(allowed)?) {
+            return Err("Invalid allowed path");
+        }
+    }
+    let candidate_checks = array(&contract["checks"]["candidate_only"])?;
+    if candidate_checks.len() > 8 {
+        return Err("Too many candidate checks");
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for check in array(&project["checks"])?.iter().chain(candidate_checks) {
+        if !names.insert(text(&check["name"])?.trim())
+            || text(&check["name"])?.trim().is_empty()
+            || check
+                .get("timeout")
+                .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=600).contains(&n)))
+        {
+            return Err("Invalid or duplicate check");
+        }
+        for arg in array(&check["argv"])? {
+            if text(arg)?.contains('\0') {
+                return Err("Invalid check command");
+            }
+        }
+    }
     text(&project["check_image"])?;
     let architecture = contract["architecture"]
         .as_object()
@@ -486,11 +544,7 @@ pub(crate) fn validate_contract(repo: &Path, base: &str, project: &Value, contra
             git(repo, &["cat-file", "-e", &format!("{base}:{path}")], None)?;
         }
     }
-    for check in array(&contract["checks"]["candidate_only"])? {
-        text(&check["name"])?;
-        for arg in array(&check["argv"])? {
-            text(arg)?;
-        }
+    for check in candidate_checks {
         for protected in array(&check["integrity"])? {
             let path = text(&protected["path"])?;
             if !safe(path)
@@ -545,6 +599,60 @@ impl Scratch {
 #[cfg(test)]
 mod checkout_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "runs all registered checks in separate offline Docker containers"]
+    fn verify_registered_revision() {
+        let registry = source("SDLC_FEATURE_PROJECTS").ok().unwrap();
+        let project = &registry["kata-self"];
+        let repo = Path::new(project["checkout"].as_str().unwrap());
+        let revision = std::env::var("KATA_VERIFY_REVISION").unwrap();
+        assert_eq!(revision.len(), 40);
+        assert!(revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        let scratch = Scratch::create(repo, &revision).unwrap();
+        let contract = contract(&scratch.0, &revision, project).unwrap();
+        let export = scratch.0.join(".git/export");
+        fs::create_dir(&export).unwrap();
+        git(&scratch.0, &["checkout-index", "--all", "--prefix=.git/export/"], None).unwrap();
+        let mut failures = Vec::new();
+        for check in array(&project["checks"])
+            .unwrap()
+            .iter()
+            .chain(array(&contract["checks"]["candidate_only"]).unwrap())
+        {
+            let argv = array(&check["argv"])
+                .unwrap()
+                .iter()
+                .map(|v| text(v).unwrap())
+                .collect::<Vec<_>>();
+            let result = crate::repository::timed_check(
+                text(&project["check_image"]).unwrap(),
+                &export,
+                &argv,
+                131072,
+                check["timeout"].as_u64().unwrap_or(600),
+            );
+            println!(
+                "{revision} {}: {}",
+                check["name"],
+                if result.is_ok() { "pass" } else { "fail" }
+            );
+            if let Err(error) = result {
+                failures.push((
+                    check["name"].clone(),
+                    error
+                        .chars()
+                        .rev()
+                        .take(1500)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<String>(),
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
 
     #[test]
     #[ignore = "requires the configured kata-self jj workspace and local Docker image"]
@@ -828,7 +936,21 @@ fn context(record: &Value) -> Result<(Value, Value)> {
     let projects = source("SDLC_FEATURE_PROJECTS").map_err(|_| "Registry unavailable")?;
     let config = source("KATA_DISCOVERY_CONFIG").map_err(|_| "Discovery unavailable")?;
     let input = &record["inputs"]["_sdlc_feature"];
-    let project = &projects[text(&input["project"])?];
+    let id = text(&input["project"])?;
+    let workspace;
+    let project = if record["_workspace"].is_object() {
+        if projects.get(id).is_some() {
+            return Err("Workspace registry changed");
+        }
+        workspace = crate::routes::api::workspace_project(
+            text(&record["_workspace"]["name"])?,
+            text(&record["_workspace"]["checkout"])?,
+        )
+        .map_err(|_| "Workspace disabled")?;
+        &workspace
+    } else {
+        &projects[id]
+    };
     if policy(project, &config) != record["_policy"] {
         return Err("Project policy changed");
     }
@@ -1127,7 +1249,7 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
             if let Some(root) = input["spec"]["source"].as_str() {
                 let selection = &input["openspec_source"];
                 let current = crate::routes::openspec::selected(
-                    text(&input["project"])?,
+                    repo,
                     selection,
                     contract["slicing"]["requirements_per_run"].as_u64().unwrap() as usize,
                 )

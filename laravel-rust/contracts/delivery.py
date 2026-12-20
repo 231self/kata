@@ -42,7 +42,8 @@ def fixture(root):
     }
     contract = {
         "version": 1,
-        "stack": {"name": "test"},
+        "stack": {"name": "test", "root": "."},
+        "definition_of_done": {"require": ["Verify the message"]},
         "architecture": {"domain": ["src"]},
         "slicing": {"requirements_per_run": 1, "max_changed_files": 1},
         "checks": {
@@ -149,7 +150,15 @@ print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.
     config = root / "discovery.json"
     config.write_text(
         json.dumps(
-            dict(DISCOVERY, flows=[flow], adapters={"pi": adapters, "publish": publish})
+            dict(
+                DISCOVERY,
+                flows=[flow],
+                adapters={"pi": adapters, "publish": publish},
+                workspace_policy={
+                    k: project[k]
+                    for k in ("base_branch", "checks", "allowed_paths", "check_image")
+                },
+            )
         )
     )
     database = root / "test.sqlite"
@@ -174,7 +183,9 @@ print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.
     }
     if "KATA_TEST_POSTGRES_URL" in os.environ:
         url = os.environ["KATA_TEST_POSTGRES_URL"]
-        if not re.fullmatch(r"postgres(?:ql)?://[^/?#\s]+/kata_test_[a-zA-Z0-9_]+", url):
+        if not re.fullmatch(
+            r"postgres(?:ql)?://[^/?#\s]+/kata_test_[a-zA-Z0-9_]+", url
+        ):
             raise ValueError("Select a disposable kata_test_* PostgreSQL database")
         env.update(DB_CONNECTION="postgres", DATABASE_URL=url)
     subprocess.run([BINARY, "migrate", "--force"], env=env, check=True)
@@ -235,7 +246,9 @@ def exercise(root):
         post("/api/feature-flows", {"graph": flow, "expected_version": 0}, 409)
         assert request("/api/graphs/" + flow["id"]) == saved
         workspace = root / "extra"
-        workspace.mkdir()
+        subprocess.run(
+            ["git", "clone", "-q", "--no-local", str(repo), str(workspace)], check=True
+        )
         registration = {"path": str(workspace), "name": "Extra " + suffix}
         registered = post("/api/feature-workspaces", registration, 201)
         post("/api/feature-workspaces", registration, 422)
@@ -254,6 +267,34 @@ def exercise(root):
         ]:
             post("/api/features", dict(data, **change), code)
         assert request("/api/runs") == initial
+        workspace_api = "/api/feature-projects/" + registered["id"]
+        assert request(workspace_api + "/contract")["valid"]
+        workspace_contract = workspace / ".kata" / "project.json"
+        original = workspace_contract.read_text()
+        draft = json.loads(original)
+        draft["slicing"]["requirements_per_run"] = 2
+        post(workspace_api + "/contract", {"contract": draft}, 422)
+        assert workspace_contract.read_text() == original
+        draft["slicing"]["requirements_per_run"] = 1
+        draft["stack"]["name"] = "updated"
+        post(workspace_api + "/contract", {"contract": draft}, 200)
+        pending = request(workspace_api + "/contract")
+        assert (
+            pending["status"] == "uncommitted"
+            and pending["contract"] == draft
+            and not pending["valid"]
+        )
+        post("/api/features", dict(data, project=registered["id"]), 409)
+        workspace_contract.write_text(original)
+        assert request(workspace_api + "/run-options")["base_sha"] == base
+        assert (
+            request(workspace_api + "/openspec/message")["digest"]
+            == selection["digest"]
+        )
+        workspace_run = (
+            "/api/runs/"
+            + post("/api/features", dict(data, project=registered["id"]))["id"]
+        )
         ids = [post("/api/features", data)["id"] for _ in range(5)]
         assert request("/api/runs/" + ids[0])["status"] == "queued"
         blocked = dict(
@@ -324,6 +365,24 @@ def exercise(root):
         assert result["skipped"][0]["id"] == ids[0]
         post(repaired + "/proceed", {"request_id": "no-candidate"}, 404)
         assert registered in request("/api/feature-projects")
+        workspace_record = request(workspace_run)
+        assert workspace_record["status"] == "waiting_approval", workspace_record[
+            "error"
+        ]
+        workspace_decision = (
+            workspace_run + "/approvals/" + workspace_record["approvals"][0]["id"]
+        )
+        approval = {"approved": True, "actor": "test", "handoff": "patch"}
+        config = Path(env["KATA_DISCOVERY_CONFIG"])
+        saved_config = config.read_text()
+        policy = json.loads(saved_config)
+        policy["workspace_policy"]["allowed_paths"] = ["*"]
+        config.write_text(json.dumps(policy))
+        post(workspace_decision, approval, 409)
+        assert request(workspace_run) == workspace_record
+        config.write_text(saved_config)
+        post(workspace_decision, approval)
+        assert request(workspace_run)["status"] == "succeeded"
         recovery = {"request_id": "retry-1"}
         child = "/api/runs/" + post(failed + "/retry-feature", recovery)["id"]
         assert child == "/api/runs/" + post(failed + "/retry-feature", recovery)["id"]

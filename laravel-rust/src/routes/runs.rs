@@ -126,7 +126,7 @@ pub async fn start_feature(request: Request) -> Response {
     let Some(project_id) = payload.get("project").and_then(Value::as_str) else {
         return fail(422, "project is required");
     };
-    let registry = match source("SDLC_FEATURE_PROJECTS") {
+    let registry = match super::api::registry_for(project_id).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -229,7 +229,7 @@ pub async fn start_feature(request: Request) -> Response {
     let spec = match (payload.get("spec"), payload.get("openspec")) {
         (Some(s), None) if s.is_object() && s.get("source").is_none() => s.clone(),
         (None, Some(s)) => match super::openspec::selected(
-            project_id,
+            &checkout,
             s,
             contract["slicing"]["requirements_per_run"].as_u64().unwrap_or_default() as usize,
         ) {
@@ -270,6 +270,7 @@ pub async fn start_feature(request: Request) -> Response {
         "graph_name": graph["name"],
         "graph":graph,
         "_policy":delivery::policy(project, &discovery),
+        "_workspace":if project["_workspace"]==true {json!({"checkout":checkout,"name":project["name"]})}else{Value::Null},
         "graph_version": flow_version,
         "mode": "feature",
         "status": "queued",

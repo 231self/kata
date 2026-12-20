@@ -186,22 +186,75 @@ async fn projects() -> Response {
     }
     Json(out).into_response()
 }
+pub(crate) fn workspace_project(name: &str, checkout: &str) -> Result<Value, Response> {
+    let path = FsPath::new(checkout);
+    if !path.is_dir()
+        || path.canonicalize().ok().as_deref() != Some(path)
+        || !roots()?.iter().any(|root| path.starts_with(root))
+        || !(path.join(".jj").is_dir() || path.join(".git").exists())
+    {
+        return Err(fail(409, "Workspace is no longer an approved checkout"));
+    }
+    let mut policy = if env::var_os("SDLC_FEATURE_WORKSPACE_POLICY").is_some() {
+        source("SDLC_FEATURE_WORKSPACE_POLICY")?
+    } else {
+        discovery()?["workspace_policy"].clone()
+    };
+    if !policy.as_object().is_some_and(|p| {
+        p.keys()
+            .all(|k| matches!(k.as_str(), "base_branch" | "allowed_paths" | "check_image" | "checks"))
+    }) || !policy["checks"].as_array().is_some_and(|items| !items.is_empty())
+        || !policy["allowed_paths"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        || !policy["check_image"].is_string()
+        || !policy["base_branch"].is_string()
+    {
+        return Err(fail(409, "Configure the host workspace check policy"));
+    }
+    policy["name"] = json!(name);
+    policy["checkout"] = json!(checkout);
+    policy["github_repo"] = Value::Null;
+    policy["_workspace"] = json!(true);
+    Ok(policy)
+}
+
+pub(crate) async fn registry_for(id: &str) -> Result<Value, Response> {
+    let mut registry = source("SDLC_FEATURE_PROJECTS")?;
+    if !registry.is_object() {
+        return Err(fail(503, "invalid registry"));
+    }
+    if registry.get(id).is_some() || !id.starts_with("workspace-") || roots()?.is_empty() {
+        return Ok(registry);
+    }
+    let rows = laravel::db::query!("SELECT name, checkout FROM kata_workspaces WHERE id={id}")
+        .select()
+        .await
+        .map_err(|_| fail(503, "database unavailable"))?;
+    if let Some(row) = rows.first() {
+        let name: String = row.try_get("name").map_err(|_| fail(503, "Invalid workspace"))?;
+        let checkout: String = row.try_get("checkout").map_err(|_| fail(503, "Invalid workspace"))?;
+        registry[id] = workspace_project(&name, &checkout)?;
+    }
+    Ok(registry)
+}
+
 async fn validate_contract(Params(id): Params<String>, request: Request) -> Response {
-    contract_edit(&id, request, false)
+    contract_edit(&id, request, false).await
 }
 
 async fn save_contract(Params(id): Params<String>, request: Request) -> Response {
-    contract_edit(&id, request, true)
+    contract_edit(&id, request, true).await
 }
 
-fn contract_edit(id: &str, request: Request, save: bool) -> Response {
+async fn contract_edit(id: &str, request: Request, save: bool) -> Response {
     use crate::workflows::delivery;
     use std::io::Write;
     let Ok(payload) = request.parse::<Value>() else {
         return fail(422, "Invalid JSON");
     };
     let contract = &payload["contract"];
-    let registry = match source("SDLC_FEATURE_PROJECTS") {
+    let registry = match registry_for(id).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -258,7 +311,7 @@ fn contract_edit(id: &str, request: Request, save: bool) -> Response {
 }
 
 async fn contract_status(Params(id): Params<String>) -> Response {
-    let registry = match source("SDLC_FEATURE_PROJECTS") {
+    let registry = match registry_for(&id).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -271,29 +324,46 @@ async fn contract_status(Params(id): Params<String>) -> Response {
         return fail(409, "Base unavailable");
     };
     let path = ".kata/project.json";
-    let result = crate::workflows::delivery::contract(repo, &base, project);
-    let valid = result.is_ok();
-    let status = if valid {
-        "ready"
-    } else if crate::workflows::delivery::git(repo, &["cat-file", "-e", &format!("{base}:{path}")], None).is_ok() {
-        "invalid"
-    } else if repo.join(path).is_file() {
-        "uncommitted"
-    } else {
-        "missing"
+    use crate::workflows::delivery;
+    let committed = delivery::git(repo, &["show", &format!("{base}:{path}")], None).ok();
+    let file = repo.join(path);
+    let working = match fs::symlink_metadata(&file) {
+        Ok(meta) if meta.is_file() && meta.len() <= 65536 && file.canonicalize().ok().as_ref() == Some(&file) => {
+            match fs::read_to_string(&file) {
+                Ok(v) => Some(v),
+                Err(_) => return fail(409, "Cannot read contract"),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => return fail(409, "Unsafe or oversized contract"),
     };
+    let result = working
+        .as_deref()
+        .map(|raw| {
+            let contract = serde_json::from_str::<Value>(raw).map_err(|_| "Malformed contract")?;
+            delivery::validate_contract(repo, &base, project, &contract)?;
+            Ok::<_, &str>(contract)
+        })
+        .transpose();
+    let status = match &result {
+        Err(_) => "invalid",
+        Ok(None) if committed.is_none() => "missing",
+        Ok(_) if working != committed => "uncommitted",
+        Ok(_) if delivery::contract(repo, &base, project).is_ok() => "ready",
+        _ => "invalid",
+    };
+    let valid = status == "ready";
     let errors = result.as_ref().err().into_iter().collect::<Vec<_>>();
-    let contract = result.as_ref().ok();
-    let sha = contract
-        .map(|c| crate::workflows::delivery::digest(c.to_string()))
-        .unwrap_or_default();
+    let contract = result.as_ref().ok().and_then(Option::as_ref);
+    let sha = delivery::digest(working.as_deref().unwrap_or_default());
     let template = json!({"version":1,"stack":{"name":"","root":"."},"architecture":{"domain":["src"],"tests":["tests"]},
+        "definition_of_done":{"require":["Verify every selected requirement with behavior tests"],"forbid":[]},
         "slicing":{"requirements_per_run":1,"max_changed_files":8,"stop_on_no_change":true,"stop_after_repeated_blocker":2},
         "checks":{"candidate_only":[{"name":"Acceptance","argv":[],"timeout":600,"integrity":[{"path":"","sha256":""}]}]}});
     Json(json!({"project":id,"path":path,"base_sha":base,"status":status,"valid":valid,"errors":errors,"contract":contract,"sha256":sha,"template":template})).into_response()
 }
 async fn options(Params(id): Params<String>) -> Response {
-    let v = match source("SDLC_FEATURE_PROJECTS") {
+    let v = match registry_for(&id).await {
         Ok(v) => v,
         Err(e) => return e,
     };

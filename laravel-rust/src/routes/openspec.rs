@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::api::{fail, source, valid_project_entry};
+use super::api::{fail, registry_for, valid_project_entry};
 
 const MAX_ENTRIES: usize = 250;
 const MAX_FILE_BYTES: u64 = 32_768;
@@ -49,8 +49,8 @@ fn no_symlink_path(path: &Path) -> bool {
     true
 }
 
-fn project_checkout(id: &str) -> Result<PathBuf, Response> {
-    let registry = source("SDLC_FEATURE_PROJECTS")?;
+async fn project_checkout(id: &str) -> Result<PathBuf, Response> {
+    let registry = registry_for(id).await?;
     let Some(entry) = registry.get(id) else {
         return Err(fail(404, "project not found"));
     };
@@ -75,7 +75,7 @@ fn change_roots(checkout: &Path) -> Vec<(&'static str, PathBuf)> {
 }
 
 pub async fn list(Params(id): Params<String>) -> Response {
-    let checkout = match project_checkout(&id) {
+    let checkout = match project_checkout(&id).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -407,11 +407,13 @@ fn read_change_under(root: &Path, change: &str) -> Result<Option<Vec<Requirement
     Ok(Some(requirements))
 }
 
-pub(crate) fn snapshot(id: &str, change: &str) -> Result<Value, Response> {
+fn snapshot(checkout: &Path, change: &str) -> Result<Value, Response> {
     if !slug(&change) || change == "archive" {
         return Err(fail(404, "change not found"));
     }
-    let checkout = project_checkout(id)?;
+    if !checkout.is_absolute() || !no_symlink_path(checkout) || !checkout.is_dir() {
+        return Err(fail(503, "invalid checkout"));
+    }
     for prefix in ["openspec/changes", "docs/openspec/changes"] {
         let root = checkout.join(prefix);
         match read_change_under(&root, &change) {
@@ -432,10 +434,14 @@ pub(crate) fn snapshot(id: &str, change: &str) -> Result<Value, Response> {
 }
 
 pub async fn read(Params((id, change)): Params<(String, String)>) -> Response {
-    snapshot(&id, &change).map(Json).into_response()
+    project_checkout(&id)
+        .await
+        .and_then(|checkout| snapshot(&checkout, &change))
+        .map(Json)
+        .into_response()
 }
 
-pub(crate) fn selected(project: &str, selection: &Value, limit: usize) -> Result<Value, Response> {
+pub(crate) fn selected(project: &Path, selection: &Value, limit: usize) -> Result<Value, Response> {
     let invalid = || fail(422, "Invalid OpenSpec selection");
     let change = selection["change"].as_str().ok_or_else(invalid)?;
     let data = if let Some(markdown) = selection["markdown"].as_str() {

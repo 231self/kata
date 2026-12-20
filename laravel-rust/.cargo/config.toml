@@ -1,1 +1,5 @@
 include = [{ path = "config.local.toml", optional = true }]
+
+[build]
+# Bound simultaneous linkers in the 6 GiB offline check container.
+jobs = 3

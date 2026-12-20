@@ -85,7 +85,12 @@ The default
 trusted hosts are local. Restrict access to the operator; host validation does
 not authenticate users. Keep the registry and discovery files outside checkouts.
 The registry supplies `checkout`, `base_branch`, `name`, `github_repo`,
-`allowed_paths`, `check_image` and `checks`. Configure the discovery file's
+`allowed_paths`, `check_image` and `checks`. For browser-registered workspaces,
+set `workspace_policy` in the discovery file with only `base_branch`,
+`allowed_paths`, `check_image`, and `checks`. An absolute JSON policy file in
+`SDLC_FEATURE_WORKSPACE_POLICY` takes precedence. These workspaces cannot
+publish pull requests. Changing the host policy invalidates pending approvals.
+Configure the discovery file's
 `adapters.pi` with `driver: "pi"`, absolute `executable`, `agent_directory`,
 `guard` (scripts/pi_guard.ts), and `models` keyed by workflow role. Docker
 coding additionally requires `docker_guard` (scripts/pi_docker.ts),
