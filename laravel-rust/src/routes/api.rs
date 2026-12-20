@@ -1,4 +1,4 @@
-use super::openspec;
+use super::{openspec, runs};
 use laravel::prelude::*;
 use laravel::routing::Params;
 use serde_json::{Value, json};
@@ -21,6 +21,16 @@ pub fn routes(route: &mut Router) {
     route.get("/feature-projects/{project}/openspec", openspec::list);
     route.get("/feature-projects/{project}/openspec/{change}", openspec::read);
     route.post("/feature-spec/openspec-preview", openspec::preview);
+    route.get("/runs", runs::list);
+    route.get("/runs/history", runs::history);
+    route.get("/runs/{run_id}", runs::show);
+    route.get("/runs/{run_id}/chain", runs::chain);
+    route.get("/runs/{run_id}/events", runs::events);
+    route.get("/runs/{run_id}/runner-output", runs::runner_output);
+    route.get("/runs/{run_id}/artifacts", runs::artifacts);
+    route.get("/runs/{run_id}/approvals", runs::approvals);
+    route.get("/runs/{run_id}/feedback", runs::feedback);
+    route.get("/runs/{run_id}/outcome", runs::outcome);
     route.get("/feature-workspaces/config", workspace_config);
     route.get("/feature-workspaces/directories", directories);
 }
