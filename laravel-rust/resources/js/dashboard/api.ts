@@ -133,6 +133,7 @@ export interface HistoryApproval {
 export interface RunLineage {
   kind: "proceed" | "retry" | "resume";
   source_run: string;
+  source_unavailable?: boolean;
 }
 
 export interface RunDeleteResult {

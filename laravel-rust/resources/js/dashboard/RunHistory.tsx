@@ -362,8 +362,9 @@ export function RunHistory({ entries, loading, currentRunId, onSelect, onClose, 
                             {entry.lineage && (
                               <p className="history-lineage">
                                 {lineageLabels[entry.lineage.kind]}{" "}
-                                <button type="button" onClick={() => onSelect(entry.lineage!.source_run)}>
+                                <button type="button" disabled={entry.lineage.source_unavailable} onClick={() => onSelect(entry.lineage!.source_run)}>
                                   <code>{entry.lineage.source_run.slice(0, 8)}</code>
+                                  {entry.lineage.source_unavailable && " (history unavailable)"}
                                 </button>
                               </p>
                             )}

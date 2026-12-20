@@ -53,6 +53,7 @@ export function RunChain({ runId, updatedAt, onSelect }: {
           </div>
           <small>
             {entry.lineage ? `Continued from ${entry.lineage.source_run.slice(0, 8)}` : "Original run"}
+            {entry.lineage?.source_unavailable && " (parent history unavailable)"}
             {" · "}{entry.step_count} steps
             {entry.god_mode && ` · ${entry.super_god_mode ? "Super God Mode" : "God mode"}${entry.god_attempts ? ` · attempt ${Math.min(entry.god_attempts + 1, 3)} of 3` : ""}`}
           </small>

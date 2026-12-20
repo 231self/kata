@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import subprocess
 import tempfile
 import urllib.error
@@ -96,9 +97,11 @@ assert data['node']==os.path.basename(sys.argv[0])
 title = data['spec']['title']
 patch = 'diff --git a/src/message b/src/message\n--- a/src/message\n+++ b/src/message\n@@ -1 +1 @@\n-before\n+after\n'
 if title == 'repair' and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
+if data['node'] == 'repair': assert data['failure']['diagnostic']['findings'] == ['Message incomplete']
+passed = title!='block' and '+partial' not in (data['patch'] or '')
 print(json.dumps({'plan':'Update message','patch':patch,
     'candidate':'wrong' if title=='wrong' else data['candidate'],'reviewer':data['node'],
-    'passed':title!='block' and '+partial' not in (data['patch'] or '')}))
+    'passed':passed,'findings':[] if passed and title!='inconsistent' else ['Message incomplete']}))
 """,
         )
     publish = executable(
@@ -171,9 +174,8 @@ print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.
     }
     if "KATA_TEST_POSTGRES_URL" in os.environ:
         url = os.environ["KATA_TEST_POSTGRES_URL"]
-        assert url.startswith(("postgres://", "postgresql://")) and url.rsplit("/", 1)[
-            1
-        ].startswith("kata_test_")
+        if not re.fullmatch(r"postgres(?:ql)?://[^/?#\s]+/kata_test_[a-zA-Z0-9_]+", url):
+            raise ValueError("Select a disposable kata_test_* PostgreSQL database")
         env.update(DB_CONNECTION="postgres", DATABASE_URL=url)
     subprocess.run([BINARY, "migrate", "--force"], env=env, check=True)
     return env, repo, git, base
@@ -259,11 +261,18 @@ def exercise(root):
         )
         del blocked["openspec"]
         failed = "/api/runs/" + post("/api/features", blocked)["id"]
+        invalid = (
+            "/api/runs/"
+            + post(
+                "/api/features",
+                dict(blocked, spec=dict(blocked["spec"], title="inconsistent")),
+            )["id"]
+        )
         wrong = (
             "/api/runs/"
             + post(
                 "/api/features",
-                dict(blocked, spec=dict(blocked["spec"], title="wrong")),
+                dict(blocked, god_mode=True, spec=dict(blocked["spec"], title="wrong")),
             )["id"]
         )
         repaired = (
@@ -278,6 +287,10 @@ def exercise(root):
         failure = request(failed)
         assert failure["status"] == "failed" and not failure["approvals"], failure
         assert failure["error"] == "No change after repair"
+        assert failure["reviews"]["acceptance"]["findings"] == ["Message incomplete"]
+        assert request(invalid)["status"] == "failed" and not request(
+            invalid + "/approvals"
+        )
         feedback = {"metric": "clarity", "value": 1, "detail": "Clear failure"}
         item = post(failed + "/feedback", feedback, 201)
         assert request(failed + "/feedback") == [item] and not request(
@@ -287,6 +300,13 @@ def exercise(root):
         assert request(wrong)["status"] == "failed" and not request(
             wrong + "/approvals"
         )
+        chain = request(wrong + "/chain")["runs"]
+        assert len(chain) == 2 and chain[1]["god_attempts"] == 1, chain
+        retry = request("/api/runs/" + chain[1]["id"])
+        assert retry["status"] == "failed" and not retry["approvals"]
+        assert retry["candidate"] == request(wrong)["candidate"]
+        assert retry["steps"][0]["node_id"] == "checks"
+        assert retry["events"][-1]["kind"] == "god_mode.stopped"
         fixed = request(repaired)
         assert fixed["status"] == "waiting_approval" and len(fixed["repairs"]) == 1
         assert all(

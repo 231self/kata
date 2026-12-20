@@ -34,6 +34,13 @@ substitute for these checks.
    repository and session data. Keep it outside version control. Back up the
    registry, deployment secrets and service configuration separately.
 2. Read `report.json`. Resolve missing references before production import.
+   For an absent parent the exporter checks the old workflow name, completion,
+   creation order and backed-up work directory. It marks the link unavailable
+   and retains the original ID. The export still reports the gap and exits 1.
+   Only after the operator reviews and accepts each such gap, pass
+   `--acknowledge-gaps <sha256>` using that export's projection digest from
+   `report.json`. The importer checks the chains and exact list of gaps.
+   This option cannot waive missing artifacts, approvals or unknown parents.
    Do not recreate deleted work or infer an approval from a workflow status.
    A nonzero exit for broken references still leaves the snapshot for inspection.
 3. Verify restoration into a **new** directory with
@@ -45,6 +52,11 @@ substitute for these checks.
    `APP_ENV=testing` and `--rehearsal` permit inspecting unresolved references.
    The importer checks the projection digest and counts in a single transaction.
    Compare IDs, history, approvals, evidence, task progress and chains over HTTP.
+   For a separate disposable verification database, run
+   `python3 contracts/history.py "$KATA_RUST_BINARY" "$BACKUP"` before import.
+   This test automatically acknowledges reported gaps only on its test database.
+   It defaults to temporary SQLite. For PostgreSQL set `KATA_TEST_POSTGRES_URL`
+   to a fresh disposable `kata_test_*` database. Use a separate target for each run.
    Imported history carries no executable approval authority. Legacy continuation
    and older file diffs require separate verification before switching.
 
@@ -52,6 +64,9 @@ substitute for these checks.
 
 Use absolute paths for `KATA_RUST_BINARY`, `SDLC_FEATURE_PROJECTS`,
 `KATA_DISCOVERY_CONFIG` and approved `SDLC_FEATURE_WORKSPACE_ROOTS`. Default
+`KATA_SCRATCH_ROOT` to a dedicated private directory outside all checkouts,
+shared with the Docker VM. macOS temporary directories may appear empty there.
+The default
 trusted hosts are local. Restrict access to the operator; host validation does
 not authenticate users. Keep the registry and discovery files outside checkouts.
 The registry supplies `checkout`, `base_branch`, `name`, `github_repo`,

@@ -164,11 +164,14 @@ pub fn timed_check(
     };
     let mut bytes = stdout.join().map_err(|_| "stdout reader failed")?;
     let err = stderr.join().map_err(|_| "stderr reader failed")?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err);
+        let stdout = String::from_utf8_lossy(&bytes);
+        let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+        return Err(format!("Offline check failed ({status}): {}", detail.trim()));
+    }
     let remaining = max_output.saturating_sub(bytes.len());
     bytes.extend_from_slice(&err[..err.len().min(remaining)]);
-    if !status.success() {
-        return Err("Offline check failed".into());
-    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

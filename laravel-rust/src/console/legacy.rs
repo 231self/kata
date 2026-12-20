@@ -1,11 +1,56 @@
 use laravel::console::{Console, command};
 use laravel::db;
 use serde_json::{Value, json};
-use std::{fs, io::Error, path::Path};
+use std::{collections::BTreeMap, fs, io::Error, path::Path};
+
+fn validate_lineage(bytes: &[u8], issues: &[Value]) -> std::io::Result<()> {
+    let mut runs = BTreeMap::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+        let (table, row): (String, Value) = serde_json::from_slice(line)?;
+        if table == "runs" {
+            let id = row["id"].as_str().ok_or_else(|| Error::other("Invalid run id"))?;
+            runs.insert(id.to_owned(), (row["lineage"].clone(), row["chain"].clone()));
+        }
+    }
+    let mut gaps = vec![];
+    for (id, (lineage, chain)) in &runs {
+        let mut expected = if lineage.is_null() {
+            vec![]
+        } else {
+            let parent = lineage["source_run"]
+                .as_str()
+                .ok_or_else(|| Error::other("Invalid parent"))?;
+            match runs.get(parent) {
+                Some((_, ancestors)) if lineage.get("source_unavailable").is_none() => ancestors
+                    .as_array()
+                    .ok_or_else(|| Error::other("Invalid ancestry"))?
+                    .clone(),
+                None if lineage["source_unavailable"] == true => {
+                    gaps.push(json!({"run":id,"missing_parent":parent}));
+                    vec![json!(parent)]
+                }
+                _ => return Err(Error::other("Unverified parent reference")),
+            }
+        };
+        expected.push(json!(id));
+        if chain.as_array() != Some(&expected) {
+            return Err(Error::other("Inconsistent run chain"));
+        }
+    }
+    if gaps != issues {
+        return Err(Error::other("Unresolved or unreported legacy references"));
+    }
+    Ok(())
+}
 
 /// Import offline history into an empty, migrated Kata database.
 #[command("kata:import-history")]
-async fn import_history(directory: String, #[arg(long)] rehearsal: bool, console: &mut Console) -> laravel::Result<()> {
+async fn import_history(
+    directory: String,
+    #[arg(long)] rehearsal: bool,
+    #[arg(long)] acknowledge_gaps: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<()> {
     let root = Path::new(&directory);
     let report: Value = serde_json::from_slice(&fs::read(root.join("report.json"))?)?;
     let bytes = fs::read(root.join("projections.ndjson"))?;
@@ -15,8 +60,14 @@ async fn import_history(directory: String, #[arg(long)] rehearsal: bool, console
     let issues = report["issues"]
         .as_array()
         .ok_or_else(|| Error::other("Missing issue report"))?;
-    if !issues.is_empty() && (!rehearsal || std::env::var("APP_ENV").as_deref() != Ok("testing")) {
-        return Err(Error::other("Broken legacy references; production import blocked").into());
+    if rehearsal && std::env::var("APP_ENV").as_deref() != Ok("testing") {
+        return Err(Error::other("Rehearsal requires testing environment").into());
+    }
+    if !rehearsal {
+        validate_lineage(&bytes, issues)?;
+        if !issues.is_empty() && acknowledge_gaps.as_deref() != report["sha256"].as_str() {
+            return Err(Error::other("Broken legacy references; production import blocked").into());
+        }
     }
     let mut totals =
         json!({"runs":0,"events":0,"steps":0,"approvals":0,"artifacts":0,"feedback":0,"flows":0,"workspaces":0});

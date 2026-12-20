@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import sys
 from pathlib import Path
+from uuid import UUID
 
 
 def checksum(path):
@@ -62,6 +63,21 @@ def restore(root, dest):
         if db.execute("pragma integrity_check").fetchone()[0] != "ok":
             raise ValueError("Restored database failed integrity check")
     print("Restored and verified", len(expected), "files and links")
+
+
+def archived_parent(db, root, parent, child):
+    if str(UUID(parent)) != parent:
+        return False
+    workspace = root / "work" / parent
+    if not workspace.is_dir() or workspace.is_symlink():
+        return False
+    return db.execute(
+        """SELECT 1 FROM workflow_status AS p JOIN workflow_status AS c
+           ON c.workflow_uuid = ? AND c.name = p.name
+           WHERE p.workflow_uuid = ? AND p.name = 'sdlc-graph-run'
+             AND p.status = 'SUCCESS' AND p.created_at <= c.created_at""",
+        (child, parent),
+    ).fetchone() is not None
 
 
 def export(root):
@@ -121,6 +137,8 @@ def export(root):
                 r["lineage"] = {"kind": kind, "source_run": parent}
                 if parent not in runs:
                     issues.append({"run": run_id, "missing_parent": parent})
+                    if archived_parent(db, root, parent, run_id):
+                        r["lineage"]["source_unavailable"] = True
                 break
         r["steps"] = [e for e in r["events"] if e["kind"] == "node.started"]
         artifacts = {a["id"]: a for a in r["artifacts"]}

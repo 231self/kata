@@ -285,7 +285,7 @@ pub async fn start_feature(request: Request) -> Response {
             "run_in": run_in,
             "spec": spec,
             "execution": payload.get("execution"),
-            "god_mode": payload.get("god_mode").and_then(Value::as_bool).unwrap_or(false),
+            "god_mode": payload["super_god_mode"] == true || payload.get("god_mode").and_then(Value::as_bool).unwrap_or(graph["god_mode"] == true),
             "super_god_mode": payload.get("super_god_mode").and_then(Value::as_bool).unwrap_or(false),
             "god_attempts": 0,
             "node_models": payload.get("node_models").cloned().unwrap_or_else(|| json!({})),
@@ -472,6 +472,7 @@ pub async fn chain(Params(run_id): Params<String>) -> Response {
                 let mut entry = history_entry(item);
                 entry["repairs"] = item.get("repairs").cloned().unwrap_or(json!([]));
                 entry["super_god_mode"] = item["inputs"]["_sdlc_feature"]["super_god_mode"].clone();
+                entry["god_event"] = item["god_event"].clone();
                 runs.push(entry);
             }
             Json(json!({"root": root, "runs": runs})).into_response()
@@ -785,6 +786,8 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         "_output",
         "_patch_digest",
         "_last_failure",
+        "_recheck",
+        "god_event",
         "repairs",
         "discarded",
     ] {

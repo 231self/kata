@@ -27,9 +27,11 @@ pub struct Deliver {
 #[workflow]
 impl Deliver {
     async fn handle(self, run: &Run) -> laravel::Result<()> {
-        for node in ["intake", "baseline", "plan", "implement"] {
-            if run.step(node, advance(&self.id, node, 0)).await? != "pass" {
-                return Ok(());
+        if !run.step("recheck", is_recheck(&self.id)).await? {
+            for node in ["intake", "baseline", "plan", "implement"] {
+                if run.step(node, advance(&self.id, node, 0)).await? != "pass" {
+                    return Ok(());
+                }
             }
         }
         for visit in 0..=1000 {
@@ -61,6 +63,13 @@ impl Deliver {
         }
         Ok(())
     }
+}
+
+async fn is_recheck(id: &str) -> laravel::Result<bool> {
+    let record = document(id)
+        .await
+        .map_err(|_| std::io::Error::other("Run read failed"))?;
+    Ok(record.is_some_and(|r| r["_recheck"].is_string() && r["_recheck"] == r["candidate"]))
 }
 
 pub(crate) async fn replace(before: &Value, after: &Value) -> std::result::Result<(), Response> {
@@ -102,9 +111,6 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
     else {
         return Ok("stop".into());
     };
-    if !matches!(before["status"].as_str(), Some("queued" | "running")) {
-        return Ok("stop".into());
-    }
     if let Some(previous) = before["steps"]
         .as_array()
         .unwrap()
@@ -112,6 +118,9 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
         .find(|s| s["node_id"] == node && s["visit"] == visit)
     {
         return Ok(previous["route"].as_str().unwrap_or("stop").to_owned());
+    }
+    if !matches!(before["status"].as_str(), Some("queued" | "running")) {
+        return Ok("stop".into());
     }
     let mut started = before.clone();
     let step = new_id();
@@ -175,7 +184,13 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
                 .iter()
                 .any(|e| e["source"] == route_node && e["target"] == "repair")
         });
-        let repeated = record["_last_failure"] == json!([node, error]);
+        let diagnostic = record
+            .as_object_mut()
+            .unwrap()
+            .remove("_diagnostic")
+            .unwrap_or(Value::Null);
+        let failure = json!({"node":node,"error":error,"diagnostic":diagnostic});
+        let repeated = record["_last_failure"] == failure;
         route = if matches!(error, "Offline check failed" | "Review requested changes")
             && !repeated
             && can_repair
@@ -188,12 +203,12 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
         } else {
             "stop"
         };
-        record["_last_failure"] = json!([node, error]);
+        record["_last_failure"] = failure.clone();
         if route == "stop" {
             record["status"] = json!("failed");
         }
         record["error"] = json!(error);
-        json!({"error":error})
+        failure
     });
     let now = iso_now();
     let artifact = new_id();
@@ -214,10 +229,102 @@ async fn advance(id: &str, node: &'static str, visit: u32) -> laravel::Result<St
         events.push(json!({"id":events.len()+1,"node_id":null,"step_id":null,"kind":"run.finished","data":{"status":"failed"},"created_at":now}));
     }
     record["updated_at"] = json!(now);
+    if route == "stop" && record["inputs"]["_sdlc_feature"]["god_mode"] == true {
+        if let Some(child) = recheck_child(&mut record) {
+            save_recovery(&started, &record, &child).await?;
+            return Ok(route.into());
+        }
+    }
     replace(&started, &record)
         .await
         .map_err(|_| std::io::Error::other("Run write conflict"))?;
     Ok(route.to_owned())
+}
+
+fn recheck_child(parent: &mut Value) -> Option<Value> {
+    let input = &parent["inputs"]["_sdlc_feature"];
+    let attempts = input["god_attempts"].as_u64().unwrap_or(0);
+    let failure = &parent["_last_failure"];
+    let signature = digest(json!([parent["candidate"], failure]).to_string());
+    let stop = if attempts >= u64::from(super::MAX_GOD_ATTEMPTS) {
+        Some("Automatic continuation limit reached")
+    } else if input["god_last_failure"] == signature {
+        Some("Same failure on the same candidate")
+    } else if !matches!(failure["node"].as_str(), Some("acceptance" | "maintainability"))
+        || !matches!(
+            failure["error"].as_str(),
+            Some(
+                "Review failed or evidence missing"
+                    | "Missing review findings"
+                    | "Invalid Pi verdict"
+                    | "Invalid runner response"
+            )
+        )
+    {
+        Some("Manual intervention required")
+    } else {
+        None
+    };
+    if let Some(reason) = stop {
+        let events = parent["events"].as_array_mut()?;
+        events.push(json!({"id":events.len()+1,"kind":"god_mode.stopped","data":{"reason":reason},"created_at":iso_now(),"node_id":null,"step_id":null}));
+        return None;
+    }
+    let id = new_id();
+    let now = iso_now();
+    let mut chain = parent["chain"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| vec![parent["id"].clone()]);
+    chain.push(json!(id));
+    let action = json!({"action":"Recheck candidate","attempt":attempts+1,"reason":parent["error"],"run_id":id,"entry":"checks"});
+    let title = format!(
+        "{}/{}/feature/{id}",
+        input["project"].as_str()?,
+        input["spec"]["title"].as_str()?
+    );
+    let mut child = json!({"id":id,"status":"queued","mode":"feature","created_at":now,"updated_at":now,
+        "run_title":title,"graph":parent["graph"],"graph_id":parent["graph_id"],"graph_name":parent["graph_name"],
+        "graph_version":parent["graph_version"],"inputs":parent["inputs"],"_policy":parent["_policy"],
+        "lineage":{"kind":"proceed","source_run":parent["id"]},"chain":chain,"god_event":action,
+        "_recheck":parent["candidate"],"_patch":parent["_patch"],"candidate":parent["candidate"],"_files":parent["_files"],
+        "step_count":0,"steps":[],"approvals":[],"artifacts":[],"feedback":[],
+        "events":[{"id":1,"kind":"run.started","node_id":null,"step_id":null,"data":action,"created_at":now}]});
+    child["inputs"]["_sdlc_feature"]["god_attempts"] = json!(attempts + 1);
+    child["inputs"]["_sdlc_feature"]["god_last_failure"] = json!(signature);
+    let events = parent["events"].as_array_mut()?;
+    events.push(json!({"id":events.len()+1,"kind":"god_mode.recovery","data":action,"created_at":now,"node_id":null,"step_id":null}));
+    Some(child)
+}
+
+async fn save_recovery(before: &Value, parent: &Value, child: &Value) -> laravel::Result<()> {
+    let source = before["id"].as_str().unwrap();
+    let old = before.to_string();
+    let updated = parent.to_string();
+    let id = child["id"].as_str().unwrap();
+    let now = child["created_at"].as_str().unwrap();
+    let payload = child.to_string();
+    db::transaction(async |tx| {
+        let count = db::query!(
+            tx,
+            "UPDATE kata_runs SET updated_at={now},payload={updated} WHERE id={source} AND payload={old}"
+        )
+        .update()
+        .await?;
+        if count != 1 {
+            return Err(std::io::Error::other("Recovery conflict").into());
+        }
+        db::query!(
+            tx,
+            "INSERT INTO kata_runs (id,created_at,updated_at,payload) VALUES ({id},{now},{now},{payload})"
+        )
+        .insert()
+        .await?;
+        Deliver { id: id.to_owned() }.start().await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }
 
 pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
@@ -405,7 +512,13 @@ impl Drop for Scratch {
 impl Scratch {
     fn create(repo: &Path, base: &str) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        let dir = std::env::temp_dir().join(format!("kata-{}", new_id()));
+        let root = std::env::var_os("KATA_SCRATCH_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        if !root.is_absolute() || !root.is_dir() || root.starts_with(repo) {
+            return Err("Invalid scratch directory");
+        }
+        let dir = root.join(format!("kata-{}", new_id()));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
@@ -425,6 +538,62 @@ impl Scratch {
         )?;
         git(&work.0, &["checkout", "--detach", base], None)?;
         Ok(work)
+    }
+}
+
+#[cfg(test)]
+mod checkout_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the configured kata-self jj workspace and local Docker image"]
+    fn registered_jj_base_can_be_exported_and_checked() {
+        let registry = source("SDLC_FEATURE_PROJECTS").ok().unwrap();
+        let project = &registry["kata-self"];
+        let repo = Path::new(project["checkout"].as_str().unwrap());
+        assert_eq!(project["base_branch"], "jj:@-");
+        let base = base_revision(repo, "jj:@-").unwrap();
+        let policy = contract(repo, &base, project).unwrap();
+        let scratch = Scratch::create(repo, &base).unwrap();
+        assert_eq!(git(&scratch.0, &["rev-parse", "HEAD"], None).unwrap().trim(), base);
+        assert_eq!(contract(&scratch.0, &base, project).unwrap(), policy);
+        let export = scratch.0.join(".git/export");
+        fs::create_dir(&export).unwrap();
+        git(&scratch.0, &["checkout-index", "--all", "--prefix=.git/export/"], None).unwrap();
+        assert!(export.join(".kata/project.json").is_file());
+        crate::repository::timed_check(
+            project["check_image"].as_str().unwrap(), &export,
+            &["sh", "-exc", "test -f .kata/project.json && test ! -e .jj && test ! -e .git && ! touch /source/probe && touch ./probe"],
+            8192, 30,
+        ).unwrap();
+        let mut commands = CommandContainer::start(&scratch.0, project["check_image"].as_str().unwrap()).unwrap();
+        let name = commands.0.clone();
+        let status = Command::new("docker")
+            .args([
+                "exec",
+                &name,
+                "sh",
+                "-exc",
+                "test -f .kata/project.json && test ! -e .git && test ! -e .jj && echo test > probe",
+            ])
+            .status()
+            .unwrap();
+        commands.remove().unwrap();
+        assert!(status.success());
+        assert!(
+            !Command::new("docker")
+                .args(["inspect", &name])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        git(&scratch.0, &["--work-tree=.git/kata-command", "add", "-A"], None).unwrap();
+        assert_eq!(
+            git(&scratch.0, &["diff", "--cached", "--name-only"], None).unwrap(),
+            "probe\n"
+        );
+        assert_eq!(base_revision(repo, "jj:@-").unwrap(), base);
     }
 }
 
@@ -510,6 +679,7 @@ impl CommandContainer {
         }
         let result = Command::new("docker")
             .env_clear()
+            .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
             .args(["rm", "-f", &self.0])
             .output()
             .map_err(|_| "Docker unavailable")?;
@@ -620,11 +790,7 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
         }
         return Ok(json!({"patch":patch}));
     }
-    let verdict: Value = serde_json::from_slice(&output).map_err(|_| "Invalid Pi verdict")?;
-    if !verdict["findings"].is_array() || (verdict["passed"] == true && verdict["findings"] != json!([])) {
-        return Err("Inconsistent review evidence");
-    }
-    Ok(verdict)
+    serde_json::from_slice(&output).map_err(|_| "Invalid Pi verdict")
 }
 
 fn adapter(executable: &Value, request: Value) -> Result<Value> {
@@ -798,14 +964,16 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         let mut evidence = vec![];
         for check in checks {
             let args = array(&check["argv"])?.iter().map(text).collect::<Result<Vec<_>>>()?;
-            crate::repository::timed_check(
+            if let Err(detail) = crate::repository::timed_check(
                 text(&project["check_image"])?,
                 &exported,
                 &args,
                 8192,
                 check["timeout"].as_u64().unwrap_or(600),
-            )
-            .map_err(|_| "Offline check failed")?;
+            ) {
+                record["_diagnostic"] = json!({"check":check["name"],"detail":detail});
+                return Err("Offline check failed");
+            }
             evidence.push(json!({"name":text(&check["name"])?,"candidate":revision,"passed":true}));
         }
         if node == "checks" {
@@ -822,14 +990,24 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         } else {
             adapter(&runner[node], request)?
         };
-        if reply["candidate"] != revision || reply["reviewer"] != node || !reply["passed"].is_boolean() {
+        let findings = reply["findings"].as_array().ok_or("Missing review findings")?;
+        if reply["candidate"] != revision
+            || reply["reviewer"] != node
+            || !reply["passed"].is_boolean()
+            || findings.len() > 50
+            || findings
+                .iter()
+                .any(|f| !f.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096))
+            || (reply["passed"] == true) != findings.is_empty()
+        {
             return Err("Review failed or evidence missing");
         }
+        let review = json!({"candidate":revision,"reviewer":node,"passed":reply["passed"],"findings":findings});
+        record["reviews"][node] = review.clone();
         if reply["passed"] != true {
+            record["_diagnostic"] = json!({"findings":findings});
             return Err("Review requested changes");
         }
-        let review = json!({"candidate":revision,"reviewer":node,"passed":true});
-        record["reviews"][node] = review.clone();
         return Ok(review);
     }
     verify(record, &contract, &project)?;
@@ -884,7 +1062,11 @@ fn verify(record: &Value, contract: &Value, project: &Value) -> Result<()> {
     }
     for node in ["acceptance", "maintainability"] {
         let review = &record["reviews"][node];
-        if review["candidate"] != sha || review["passed"] != true || review["reviewer"] != node {
+        if review["candidate"] != sha
+            || review["passed"] != true
+            || review["reviewer"] != node
+            || review["findings"] != json!([])
+        {
             return Err("Missing review");
         }
     }
