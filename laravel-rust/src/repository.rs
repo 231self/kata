@@ -94,6 +94,8 @@ pub fn timed_check(
         "-e",
         "CARGO_HOME=/check-output/cargo",
         "-e",
+        "CARGO_BUILD_JOBS=1",
+        "-e",
         "npm_config_cache=/check-output/npm",
         "-e",
         "PIP_CACHE_DIR=/check-output/pip",
