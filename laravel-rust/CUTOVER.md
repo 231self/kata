@@ -45,7 +45,11 @@ Commit creates an empty working copy above the delivered revision.
 1. Drain outstanding approvals and active work. Freeze writes before the final
    export. For a legacy SQLite installation, use Python 3.11+ once:
    `python3 scripts/legacy_snapshot.py "$BACKUP" --database "$LEGACY_DB" --work "$WORK_ROOT"`.
-   Use a new directory outside the work root. The snapshot contains private
+   Keep the legacy API available for reads on loopback port 8000 (override
+   with `--legacy-port`). The exporter checks each run against SQLite and saves
+   its displayed outcome, task progress, file list and individual diffs. A
+   changed run or unavailable diff stops export. Use a new directory outside
+   the work root. The snapshot contains private
    repository and session data. Keep it outside version control. Back up the
    registry, deployment secrets and service configuration separately.
 2. Read `report.json`. Resolve missing references before production import.
@@ -72,8 +76,11 @@ Commit creates an empty working copy above the delivered revision.
    This test automatically acknowledges reported gaps only on its test database.
    It defaults to temporary SQLite. For PostgreSQL set `KATA_TEST_POSTGRES_URL`
    to a fresh disposable `kata_test_*` database. Use a separate target for each run.
-   Imported history carries no executable approval authority. Legacy continuation
-   and older file diffs require separate verification before switching.
+   Imported history carries no executable approval authority. Retry a failed
+   or stopped legacy run only against its original base and flow version.
+   Retry uses the current project policy, files-only execution and fresh
+   checks and reviews. A changed base requires a new run. Direct continuation
+   from an unverified legacy patch is disabled.
 
 ## Switch and rollback
 

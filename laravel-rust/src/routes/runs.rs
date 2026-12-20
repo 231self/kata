@@ -123,6 +123,58 @@ pub async fn start_feature(request: Request) -> Response {
     let Ok(payload) = request.parse::<Value>() else {
         return fail(422, "invalid JSON");
     };
+    launch_feature(payload, None).await
+}
+
+fn legacy_policy_matches(project: &Value, input: &Value) -> bool {
+    // Preserve the legacy serializer's field order and defaults.
+    #[derive(serde::Serialize)]
+    struct Check<'a> {
+        name: &'a Value,
+        argv: &'a Value,
+        timeout: u64,
+        candidate_only: bool,
+    }
+    #[derive(serde::Serialize)]
+    struct Project<'a> {
+        name: &'a Value,
+        checkout: &'a Value,
+        base_branch: &'a Value,
+        allowed_paths: &'a Value,
+        check_image: &'a Value,
+        checks: Vec<Check<'a>>,
+        github_repo: &'a Value,
+    }
+    if input["run_in"].as_str().is_some_and(|s| s != "managed")
+        || !input["workspace_dir"].is_null()
+        || !project["workspace_dir"].is_null()
+        || project["run_workspaces"].as_object().is_some_and(|v| !v.is_empty())
+    {
+        return false;
+    }
+    let policy = Project {
+        name: &project["name"],
+        checkout: &project["checkout"],
+        base_branch: &project["base_branch"],
+        allowed_paths: &project["allowed_paths"],
+        check_image: &project["check_image"],
+        github_repo: &project["github_repo"],
+        checks: project["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| Check {
+                name: &c["name"],
+                argv: &c["argv"],
+                timeout: c["timeout"].as_u64().unwrap_or(90),
+                candidate_only: c["candidate_only"].as_bool().unwrap_or(false),
+            })
+            .collect(),
+    };
+    serde_json::to_vec(&policy).is_ok_and(|bytes| input["project_fingerprint"] == delivery::digest(bytes))
+}
+
+async fn launch_feature(payload: Value, retry: Option<(&Value, &str, &str)>) -> Response {
     let Some(project_id) = payload.get("project").and_then(Value::as_str) else {
         return fail(422, "project is required");
     };
@@ -135,6 +187,9 @@ pub async fn start_feature(request: Request) -> Response {
     };
     if !valid_project_entry(project) {
         return fail(503, "invalid project");
+    }
+    if retry.is_some_and(|(parent, _, _)| !legacy_policy_matches(project, &parent["inputs"]["_sdlc_feature"])) {
+        return fail(409, "Legacy workspace policy changed. Start a new run.");
     }
     let checkout = PathBuf::from(project["checkout"].as_str().unwrap_or_default());
     if !checkout.is_absolute() || !checkout.is_dir() {
@@ -258,7 +313,7 @@ pub async fn start_feature(request: Request) -> Response {
     {
         return fail(422, "spec.acceptance must not be empty");
     }
-    let id = new_id();
+    let id = retry.map(|(_, id, _)| id.to_owned()).unwrap_or_else(new_id);
     let now = iso_now();
     let flow_version = payload.get("flow_version").and_then(Value::as_i64).unwrap_or(2);
     let run_in = payload.get("run_in").and_then(Value::as_str).unwrap_or("managed");
@@ -267,7 +322,7 @@ pub async fn start_feature(request: Request) -> Response {
         .and_then(|name| name.to_str())
         .unwrap_or(project_id);
     let run_title = format!("{checkout_name}/{title}/feature/{id}");
-    let document = json!({
+    let mut document = json!({
         "id": id,
         "graph_id": flow_id,
         "graph_name": graph["name"],
@@ -303,6 +358,16 @@ pub async fn start_feature(request: Request) -> Response {
         "lineage": null,
         "handoff": null
     });
+    if let Some((parent, _, fingerprint)) = retry {
+        let Some(mut chain) = parent["chain"].as_array().cloned() else {
+            return fail(409, "Invalid legacy chain");
+        };
+        chain.push(json!(id));
+        document["chain"] = json!(chain);
+        document["_request"] = json!(fingerprint);
+        document["lineage"] = json!({"kind":"retry","source_run":parent["id"]});
+        document["events"][0]["data"] = json!({"continuation":"retry","source_run":parent["id"]});
+    }
     if let Err(response) = enqueue(&document).await {
         return response;
     }
@@ -471,6 +536,14 @@ pub async fn chain(Params(run_id): Params<String>) -> Response {
                 entry["repairs"] = item.get("repairs").cloned().unwrap_or(json!([]));
                 entry["super_god_mode"] = item["inputs"]["_sdlc_feature"]["super_god_mode"].clone();
                 entry["god_event"] = item["god_event"].clone();
+                entry["supervisor"] = item["events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .find(|e| e["kind"] == "super_god_mode.decision")
+                    .map(|e| e["data"].clone())
+                    .unwrap_or(Value::Null);
                 runs.push(entry);
             }
             Json(json!({"root": root, "runs": runs})).into_response()
@@ -771,6 +844,21 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     {
         return fail(422, "Invalid recovery settings");
     }
+    if source["_legacy"] == true {
+        if kind != "retry" {
+            return fail(409, "Legacy candidates require a fresh retry and verification");
+        }
+        let input = &source["inputs"]["_sdlc_feature"];
+        let mut launch = json!({"project":input["project"],"runner":input["runner"],"expected_base_sha":input["base_sha"],
+            "flow_id":source["graph_id"],"flow_version":source["graph_version"],"execution":"files",
+            "god_mode":false,"node_models":payload.get("node_models").cloned().unwrap_or(json!({}))});
+        if input["openspec_source"].is_object() {
+            launch["openspec"] = input["openspec_source"].clone();
+        } else {
+            launch["spec"] = input["spec"].clone();
+        }
+        return launch_feature(launch, Some((&source, &id, &fingerprint))).await;
+    }
     if let Err(e) = delivery::revalidate(&source, kind == "proceed") {
         return fail(409, e);
     }
@@ -796,6 +884,8 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         "_output",
         "_patch_digest",
         "_last_failure",
+        "_blocker_count",
+        "_blocker_limit",
         "_recheck",
         "god_event",
         "repairs",

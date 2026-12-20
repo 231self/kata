@@ -84,10 +84,19 @@ mount=a[a.index('-v')+1]
 assert mount.endswith(':/source:ro')
 os.chdir(mount.split(':')[0])
 cmd=a[a.index('kata-check')+1:]
+if cmd==['sh','check'] and open('src/message').read().strip()=='interrupted':
+    sys.exit(137)
 os.execvp(cmd[0],cmd)
 """,
     )
-    roles = ["plan", "implement", "acceptance", "maintainability", "repair"]
+    roles = [
+        "plan",
+        "implement",
+        "acceptance",
+        "maintainability",
+        "repair",
+        "supervisor",
+    ]
     adapters = {}
     for role in roles:
         adapters[role] = executable(
@@ -98,7 +107,16 @@ data=json.load(sys.stdin)
 assert data['node']==os.path.basename(sys.argv[0])
 title = data['spec']['title']
 patch = 'diff --git a/src/message b/src/message\n--- a/src/message\n+++ b/src/message\n@@ -1 +1 @@\n-before\n+after\n'
-if title == 'repair' and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
+if title in ('repair','supervised','proposal','stale-plan','repeat') and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
+if data['node']=='supervisor':
+    decision=dict(action='recover',diagnosis='Incomplete',candidate=data['candidate'],steps=['Complete message'],verification='Check message')
+    if title=='proposal': decision=dict(action='propose_spec_change',diagnosis='Conflict',spec_change='Change message requirement')
+    if title=='stale-plan': decision['candidate']='0'*40
+    print(json.dumps(decision))
+    sys.exit()
+if title=='supervised' and data['node']=='repair': assert data['supervisor_plan']['candidate']==data['candidate']
+if title=='repeat' and data['node']=='repair': patch=patch.replace('+after','+partial2')
+if title=='interrupted': patch=patch.replace('+after','+interrupted')
 if data['node'] == 'repair': assert data['failure']['diagnostic']['findings'] == ['Message incomplete']
 passed = data['node']=='maintainability' or (title!='block' and '+partial' not in (data['patch'] or ''))
 print(json.dumps({'plan':'Update message','patch':patch,
@@ -347,6 +365,29 @@ def exercise(root):
         )
         del blocked["openspec"]
         failed = "/api/runs/" + post("/api/features", blocked)["id"]
+        interrupted = (
+            "/api/runs/"
+            + post(
+                "/api/features",
+                dict(
+                    blocked,
+                    god_mode=True,
+                    spec=dict(blocked["spec"], title="interrupted"),
+                ),
+            )["id"]
+        )
+        supervised = {
+            title: "/api/runs/"
+            + post(
+                "/api/features",
+                dict(
+                    blocked,
+                    super_god_mode=True,
+                    spec=dict(blocked["spec"], title=title),
+                ),
+            )["id"]
+            for title in ("supervised", "proposal", "stale-plan", "repeat")
+        }
         invalid = (
             "/api/runs/"
             + post(
@@ -371,6 +412,37 @@ def exercise(root):
     work()
     with server(env):
         exhausted = request(limited_run)
+        interrupted_chain = request(interrupted + "/chain")["runs"]
+        assert len(interrupted_chain) == 2
+        second = request("/api/runs/" + interrupted_chain[1]["id"])
+        assert second["candidate"] == request(interrupted)["candidate"]
+        assert [step["node_id"] for step in second["steps"]] == ["checks"]
+        assert (
+            second["error"] == "Check execution interrupted"
+            and second["events"][-1]["kind"] == "god_mode.stopped"
+        )
+        success = request(supervised["supervised"])
+        assert (
+            success["status"] == "waiting_approval"
+            and success["repairs"][0]["strategy"] == "supervised"
+        ), success.get("error")
+        assert request(supervised["supervised"] + "/chain")["runs"][0]["supervisor"][
+            "steps"
+        ] == ["Complete message"]
+        for title in ("proposal", "stale-plan", "repeat"):
+            stopped = request(supervised[title])
+            assert stopped["status"] == "failed" and not stopped["approvals"]
+            assert len(request(supervised[title] + "/chain")["runs"]) == 1
+            assert sum(s["node_id"] == "repair" for s in stopped["steps"]) == 1
+        assert (
+            request(supervised["proposal"] + "/chain")["runs"][0]["supervisor"][
+                "spec_change"
+            ]
+            == "Change message requirement"
+        )
+        assert (
+            request(supervised["stale-plan"])["error"] == "Invalid supervisor decision"
+        )
         assert (
             exhausted["status"] == "failed"
             and exhausted["error"] == "Step budget exhausted"

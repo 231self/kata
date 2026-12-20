@@ -178,11 +178,18 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
             .remove("_diagnostic")
             .unwrap_or(Value::Null);
         let failure = json!({"node":node,"error":error,"diagnostic":diagnostic});
-        let repeated = record["_last_failure"] == failure;
+        let repeats = if record["_last_failure"] == failure {
+            record["_blocker_count"].as_u64().unwrap_or(1) + 1
+        } else {
+            1
+        };
+        record["_blocker_count"] = json!(repeats);
+        let repeated = repeats >= record["_blocker_limit"].as_u64().unwrap_or(2);
+        let repairs = steps.iter().filter(|step| step["node_id"] == "repair").count() as u64;
         route = if matches!(error, "Offline check failed" | "Review requested changes")
             && !repeated
             && can_repair
-            && u64::from(visit) < limit
+            && repairs < limit
             && context(&record).is_ok_and(|(_, a)| {
                 let adapter = &a[record["inputs"]["_sdlc_feature"]["runner"].as_str().unwrap_or_default()];
                 adapter["repair"].is_string() || adapter["driver"] == "pi"
@@ -238,6 +245,8 @@ fn recheck_child(parent: &mut Value) -> Option<Value> {
         Some("Automatic continuation limit reached")
     } else if input["god_last_failure"] == signature {
         Some("Same failure on the same candidate")
+    } else if failure["node"] == "checks" && failure["error"] == "Check execution interrupted" {
+        None
     } else if !matches!(failure["node"].as_str(), Some("acceptance" | "maintainability"))
         || !matches!(
             failure["error"].as_str(),
@@ -276,6 +285,7 @@ fn recheck_child(parent: &mut Value) -> Option<Value> {
         "graph_version":parent["graph_version"],"inputs":parent["inputs"],"_policy":parent["_policy"],"_workspace":parent["_workspace"],
         "lineage":{"kind":"proceed","source_run":parent["id"]},"chain":chain,"god_event":action,
         "_recheck":parent["candidate"],"_patch":parent["_patch"],"candidate":parent["candidate"],"_files":parent["_files"],
+        "_blocker_limit":parent["_blocker_limit"],"_blocker_count":parent["_blocker_count"],"_plan":parent["_plan"],
         "step_count":0,"steps":[],"approvals":[],"artifacts":[],"feedback":[],
         "events":[{"id":1,"kind":"run.started","node_id":null,"step_id":null,"data":action,"created_at":now}]});
     child["inputs"]["_sdlc_feature"]["god_attempts"] = json!(attempts + 1);
@@ -800,6 +810,11 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
     let model = request["model"]["model"]
         .as_str()
         .or(config["models"][node].as_str())
+        .or_else(|| {
+            (node == "supervisor")
+                .then(|| config["models"]["plan"].as_str())
+                .flatten()
+        })
         .ok_or("Missing Pi model")?;
     let executable = Path::new(text(&config["executable"])?);
     let guard = Path::new(text(&config[if docker { "docker_guard" } else { "guard" }])?);
@@ -848,6 +863,9 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
             "Use docker_exec to inspect, implement and test the requested change in /workspace. Preserve the project contract, protected checks and OpenSpec."
         }
         "plan" => "Read the relevant files and produce an implementation plan as plain text. Do not modify files.",
+        "supervisor" => {
+            "Inspect the candidate and failure read-only. Return only JSON with action and diagnosis. For recover include the exact candidate, steps (1-5 strings within the approved specification), and verification. For propose_spec_change include only diagnosis, action and spec_change. Otherwise use stop. Never relax checks, modify requirements or authorize handoff."
+        }
         "implement" | "repair" => {
             "Implement the requested feature in the current files. Fix reported issues within scope. Do not edit the project contract, protected checks or OpenSpec. Do not run commands."
         }
@@ -996,6 +1014,60 @@ fn candidate(dir: &Path, base: &str, patch: &str, project: &Value, contract: &Va
     Ok((sha.trim().to_owned(), files))
 }
 
+fn supervise(record: &mut Value, runner: &Value, dir: &Path, request: &mut Value) -> Result<()> {
+    let mut prompt = request.clone();
+    prompt["node"] = json!("supervisor");
+    prompt["model"] = record["inputs"]["_sdlc_feature"]["node_models"]["plan"].clone();
+    let decision = if runner["driver"] == "pi" {
+        pi(runner, dir, &prompt)?
+    } else {
+        adapter(&runner["supervisor"], prompt)?
+    };
+    let valid_text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 2048);
+    let valid = decision.as_object().is_some_and(|obj| {
+        obj.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "action" | "diagnosis" | "candidate" | "steps" | "verification" | "spec_change"
+            )
+        })
+    }) && valid_text(&decision["diagnosis"])
+        && match decision["action"].as_str() {
+            Some("recover") => {
+                decision["candidate"] == record["candidate"]
+                    && decision["spec_change"].is_null()
+                    && valid_text(&decision["verification"])
+                    && decision["steps"]
+                        .as_array()
+                        .is_some_and(|steps| (1..=5).contains(&steps.len()) && steps.iter().all(valid_text))
+            }
+            Some("stop" | "propose_spec_change") => {
+                decision["candidate"].is_null()
+                    && decision["verification"].is_null()
+                    && (decision["steps"].is_null() || decision["steps"].as_array().is_some_and(Vec::is_empty))
+                    && if decision["action"] == "stop" {
+                        decision["spec_change"].is_null()
+                    } else {
+                        valid_text(&decision["spec_change"])
+                    }
+            }
+            _ => false,
+        };
+    if !valid {
+        return Err("Invalid supervisor decision");
+    }
+    let events = record["events"].as_array_mut().unwrap();
+    events.push(json!({"id":events.len()+1,"kind":"super_god_mode.decision","node_id":"repair","step_id":null,"created_at":iso_now(),"data":decision}));
+    match decision["action"].as_str() {
+        Some("recover") => {
+            request["supervisor_plan"] = decision;
+            Ok(())
+        }
+        Some("propose_spec_change") => Err("Specification change requires approval and a new run"),
+        _ => Err("Supervisor stopped automatic repair"),
+    }
+}
+
 fn execute(record: &mut Value, node: &str) -> Result<Value> {
     match node {
         "review" => return Ok(json!({"branches":["acceptance","maintainability"]})),
@@ -1026,6 +1098,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
     let base = text(&input["base_sha"])?;
     let contract = contract(repo, base, &project)?;
     if node == "intake" {
+        record["_blocker_limit"] = json!(contract["slicing"]["stop_after_repeated_blocker"].as_u64().unwrap_or(2));
         if !graph::valid(&record["graph"]) {
             return Err("Invalid delivery graph");
         }
@@ -1036,7 +1109,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         return Ok(json!({"candidate":record["candidate"],"files":record["_files"]}));
     }
     let runner = &adapters[text(&input["runner"])?];
-    let request = json!({"node":node,"base":base,"spec":input["spec"],"model":input["node_models"][node],
+    let mut request = json!({"node":node,"base":base,"spec":input["spec"],"model":input["node_models"][node],
         "plan":record["_plan"],"patch":record["_patch"],"candidate":record["candidate"],"execution":input["execution"],
         "previous_patch":record["_previous_patch"],"repair_instructions":input["repair_instructions"],"failure":record["_last_failure"],"contract":contract});
     let native = runner["driver"] == "pi";
@@ -1052,6 +1125,14 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
     let scratch = Scratch::create(repo, base)?;
     let dir = &scratch.0;
     if matches!(node, "implement" | "repair") {
+        if node == "repair" && input["super_god_mode"] == true {
+            let review = Scratch::create(repo, base)?;
+            let (sha, files) = candidate(&review.0, base, text(&record["_patch"])?, &project, &contract)?;
+            if sha != record["candidate"] || json!(files) != record["_files"] {
+                return Err("Candidate changed");
+            }
+            supervise(record, runner, &review.0, &mut request)?;
+        }
         let reply = if native {
             let writable = Scratch::create(repo, base)?;
             if let Some(previous) = record["_patch"].as_str().or(record["_previous_patch"].as_str()) {
@@ -1082,7 +1163,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
                     .or_insert(json!([]))
                     .as_array_mut()
                     .unwrap()
-                    .push(json!({"commit_sha":sha,"strategy":"direct","changed_paths":paths,"corrections":[]}));
+                    .push(json!({"commit_sha":sha,"strategy":if input["super_god_mode"]==true{"supervised"}else{"direct"},"changed_paths":paths,"corrections":[]}));
             }
             record["candidate"] = json!(sha);
             record["_files"] = json!(files);
@@ -1112,6 +1193,12 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
                 check["timeout"].as_u64().unwrap_or(600),
             ) {
                 record["_diagnostic"] = json!({"check":check["name"],"detail":detail});
+                if detail == "Check timeout" || detail.starts_with("Check interrupted (") {
+                    return Err("Check execution interrupted");
+                }
+                if !detail.starts_with("Offline check failed (") {
+                    return Err("Check infrastructure unavailable");
+                }
                 return Err("Offline check failed");
             }
             evidence.push(json!({"name":text(&check["name"])?,"candidate":revision,"passed":true}));

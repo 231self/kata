@@ -168,7 +168,12 @@ pub fn timed_check(
         let stderr = String::from_utf8_lossy(&err);
         let stdout = String::from_utf8_lossy(&bytes);
         let detail = if stderr.trim().is_empty() { stdout } else { stderr };
-        return Err(format!("Offline check failed ({status}): {}", detail.trim()));
+        let category = match status.code() {
+            Some(137) => "Check interrupted",
+            Some(125..=127) | None => "Check infrastructure unavailable",
+            _ => "Offline check failed",
+        };
+        return Err(format!("{category} ({status}): {}", detail.trim()));
     }
     let remaining = max_output.saturating_sub(bytes.len());
     bytes.extend_from_slice(&err[..err.len().min(remaining)]);
