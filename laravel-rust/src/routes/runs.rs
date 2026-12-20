@@ -1194,6 +1194,7 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         "_patch_digest",
         "_last_failure",
         "_active_step",
+        "_interrupted_runner",
         "_decisions",
         "_blocker_count",
         "blockers",
@@ -1296,7 +1297,74 @@ pub async fn proceed(Params(run_id): Params<String>, request: Request) -> Respon
 
 pub async fn retry_feature(Params(run_id): Params<String>, request: Request) -> Response {
     let payload = request.parse::<Value>().unwrap_or_else(|_| json!({}));
+    if let Some(step) = payload.get("interrupted_step") {
+        return retry_interrupted(&run_id, step).await;
+    }
     continuation(&run_id, &payload, "retry").await
+}
+
+async fn retry_interrupted(run_id: &str, step: &Value) -> Response {
+    let mut record = match document(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return fail(404, "Unknown run"),
+        Err(e) => return e,
+    };
+    let active = &record["_interrupted_runner"];
+    let node = active["node"].as_str().unwrap_or_default().to_owned();
+    let start = record["steps"].as_array().map_or(0, Vec::len);
+    if record["_legacy"] == true
+        || record["status"] != "failed"
+        || record["mode"] != "feature"
+        || !step.is_string()
+        || active["id"] != *step
+        || active != &record["_active_step"]
+        || active["index"] != start
+        || record["step_count"] != start
+        || !matches!(
+            node.as_str(),
+            "plan" | "implement" | "repair" | "reproduce" | "acceptance" | "maintainability"
+        )
+        || record["_uncertain_handoff"] == true
+    {
+        return fail(409, "Interrupted step changed or already retried");
+    }
+    if let Err(e) = delivery::revalidate(&record, record["candidate"].is_string()) {
+        return fail(409, e);
+    }
+    let old = record.to_string();
+    let now = iso_now();
+    record.as_object_mut().unwrap().remove("_active_step");
+    record.as_object_mut().unwrap().remove("_interrupted_runner");
+    record["updated_at"] = json!(now);
+    record["status"] = json!("queued");
+    record["error"] = Value::Null;
+    let events = record["events"].as_array_mut().unwrap();
+    events.push(json!({"id":events.len()+1,"kind":"runner.retry_requested","node_id":node,"step_id":step,"data":{},"created_at":now}));
+    let payload = record.to_string();
+    let result = db::transaction(async |tx| {
+        let count = db::query!(
+            tx,
+            "UPDATE kata_runs SET updated_at={now},payload={payload} WHERE id={run_id} AND payload={old}"
+        )
+        .update()
+        .await?;
+        if count != 1 {
+            return Err(std::io::Error::other("Retry conflict").into());
+        }
+        delivery::ResumeRunner {
+            id: run_id.to_owned(),
+            start,
+            node,
+        }
+        .start()
+        .await?;
+        Ok(())
+    })
+    .await;
+    if result.is_err() {
+        return fail(409, "Retry conflict");
+    }
+    (StatusCode::ACCEPTED, Json(json!({"id":run_id}))).into_response()
 }
 
 pub async fn discard_changes(Params(run_id): Params<String>) -> Response {

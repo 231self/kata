@@ -29,6 +29,20 @@ pub struct Deliver {
 }
 
 #[derive(Queueable)]
+pub struct ResumeRunner {
+    pub id: String,
+    pub start: usize,
+    pub node: String,
+}
+
+#[workflow]
+impl ResumeRunner {
+    async fn handle(self, run: &Run) -> laravel::Result<()> {
+        drive(run, &self.id, self.start, self.node).await
+    }
+}
+
+#[derive(Queueable)]
 pub struct ResumeReview {
     pub id: String,
     pub start: usize,
@@ -134,12 +148,14 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
     {
         return Err(std::io::Error::other("Active step does not match workflow replay").into());
     }
-    let reason = if replay
+    let interrupted = replay
         && matches!(
             node,
             "plan" | "implement" | "repair" | "reproduce" | "acceptance" | "maintainability"
-        ) {
-        Some("Runner interrupted. Inspect the prior attempt, then use Retry to start a fresh run.")
+        );
+    let reason = if interrupted {
+        started["_interrupted_runner"] = active.clone();
+        Some("Runner interrupted. Inspect the prior attempt before retrying the step.")
     } else if before["graph"]["nodes"][node]["max_visits"]
         .as_u64()
         .is_some_and(|max| u64::from(visit) >= max)
@@ -153,6 +169,9 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         started["error"] = json!(error);
         started["updated_at"] = json!(iso_now());
         let events = started["events"].as_array_mut().unwrap();
+        if interrupted {
+            events.push(json!({"id":events.len()+1,"node_id":node,"step_id":active["id"],"kind":"runner.interrupted","data":{},"created_at":iso_now()}));
+        }
         events.push(json!({"id":events.len()+1,"node_id":node,"step_id":before["_active_step"]["id"],"kind":"run.finished","data":{"status":"failed","error":error},"created_at":iso_now()}));
         replace(&before, &started)
             .await

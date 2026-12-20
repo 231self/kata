@@ -565,6 +565,14 @@ def exercise(root):
                         break
                     time.sleep(0.02)
                 assert (root / "started").exists()
+                if env["DB_CONNECTION"] == "sqlite":
+                    with sqlite3.connect(root / "test.sqlite") as db:
+                        checkpoint = json.loads(
+                            db.execute(
+                                "SELECT payload FROM kata_runs WHERE id=?",
+                                (active_path.split("/")[-1],),
+                            ).fetchone()[0]
+                        )
                 assert post(active_path + "/stop", {})["status"] == "stopping"
                 post(active_path + "/discard-changes", {}, 409)
             finally:
@@ -576,6 +584,56 @@ def exercise(root):
             "run.stop_requested",
             "run.finished",
         ]
+        if env["DB_CONNECTION"] == "sqlite":
+            # Replay a persisted runner checkpoint through a fresh queue entry.
+            resume_id = post(
+                "/api/features",
+                dict(blocked, spec=dict(blocked["spec"], title="stop-active")),
+            )["id"]
+            resume = "/api/runs/" + resume_id
+            queued = request(resume)
+            checkpoint.update(
+                id=resume_id,
+                chain=[resume_id],
+                created_at=queued["created_at"],
+                run_title=queued["run_title"],
+            )
+            with sqlite3.connect(root / "test.sqlite") as db:
+                db.execute(
+                    "UPDATE kata_runs SET payload=? WHERE id=?",
+                    (
+                        json.dumps(
+                            checkpoint,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        ),
+                        resume_id,
+                    ),
+                )
+            work()
+            paused = request(resume)
+            assert (
+                paused["status"] == "failed" and paused["steps"] == checkpoint["steps"]
+            )
+            assert paused["events"][-2]["kind"] == "runner.interrupted"
+            retry_step = resume + "/retry-feature"
+            post(retry_step, {"interrupted_step": "stale"}, 409)
+            retry_request = {"interrupted_step": checkpoint["_active_step"]["id"]}
+            assert post(retry_step, retry_request)["id"] == resume_id
+            post(retry_step, retry_request, 409)
+            work()
+            resumed = request(resume)
+            assert (
+                resumed["status"] == "waiting_approval"
+                and resumed["steps"][: len(paused["steps"])] == paused["steps"]
+            )
+            assert sum(s["node_id"] == "implement" for s in resumed["steps"]) == 1
+            assert all(
+                r["candidate"] == resumed["candidate"]
+                for r in resumed["reviews"].values()
+            )
+            post(resume + "/stop", {})
     with server(env):
         exhausted = request(limited_run)
         if env["DB_CONNECTION"] == "sqlite":

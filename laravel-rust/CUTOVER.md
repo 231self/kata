@@ -45,7 +45,11 @@ directory lock serializes handoffs. If a handoff loses its worker, opening
 the run records the interruption. Check the local tree, revision and any
 draft publication before starting a new run. Kata blocks automatic retries
 when the destination may already have changed. Interrupted runner actions
-also require inspection and an explicit retry. Internal workflow steps can
+also require inspection and an explicit retry. After checking the previous
+attempt, choose **Retry interrupted step** to repeat just that action in a
+fresh isolated checkout. This keeps the same run ID and completed steps.
+The server rejects a stale or repeated step ID. A retry can incur another
+provider charge. Internal workflow steps can
 resume from the last saved step. Approval deadlines are checked when reading
 a run or submitting a decision. History lists show expiry without writing.
 Workers sharing this directory run one offline check at a time. A stop

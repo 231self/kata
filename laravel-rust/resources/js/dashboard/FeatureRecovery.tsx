@@ -67,6 +67,7 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
     return () => controller.abort();
   }, [showBugfix, run.id, preflightAttempt]);
   const failures = events.filter(({ kind }) => kind === "node.failed").reverse();
+  const interruption = events.at(-2)?.kind === "runner.interrupted" ? events.at(-2) : undefined;
   const last = failures.find(({ data }) => ["runner_timeout", "runner_failed", "runner_auth"].includes(String(data.code))) ?? failures[0];
   const nodeId = last?.node_id;
   const timedOut = last?.data.code === "runner_timeout";
@@ -182,6 +183,16 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
       {run.error && run.error !== reason && <details className="feature-note"><summary>Technical details</summary><p>{run.error}</p></details>}
     </div>
     <div className="openspec-selection-actions">
+      {interruption?.step_id && <button className="button" type="button" disabled={busy} onClick={async () => {
+        if (!interruption.step_id || !window.confirm("Confirm you inspected the interrupted attempt. Retry this step in a new isolated checkout and keep completed steps?")) return;
+        setBusy(true);
+        try {
+          const next = await api.retryInterrupted(run.id, interruption.step_id);
+          onRetry(next.id);
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : "Could not retry the interrupted step.");
+        } finally { setBusy(false); }
+      }}>Retry interrupted step: {interruption.node_id}</button>}
       {nodeId && <button className="button" type="button" onClick={() => onInspect(nodeId)}>View failed step</button>}
       {onEdit && <button className="button" type="button" disabled={busy} onClick={onEdit}>Edit requirements</button>}
     </div>

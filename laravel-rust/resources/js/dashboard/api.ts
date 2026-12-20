@@ -361,6 +361,8 @@ export const api = {
       ...(superGodMode ? { super_god_mode: true } : {}),
       ...(godMode ? { god_mode: true } : {}),
       ...(Object.keys(nodeModels).length ? { node_models: nodeModels } : {}) }),
+  retryInterrupted: (run: string, interrupted_step: string) =>
+    post<{ id: string }>(`/runs/${run}/retry-feature`, { interrupted_step }),
   retryFeature: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string, node_models: Record<string, ModelChoice | null>) =>
     post<{ id: string }>(`/runs/${run}/retry-feature`, { runner, timeout_seconds, request_id, node_models }),
   proceedRun: (run: string, runner: Runner, timeout_seconds: number | null, request_id: string,

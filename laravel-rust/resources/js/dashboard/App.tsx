@@ -306,7 +306,7 @@ export function App() {
           </div>
         )}
         {failedFeature && <FeatureRecovery key={failedFeature.run.id} snapshot={failedFeature} runners={runners}
-          onRetry={selectRun} onInspect={(node) => {
+          onRetry={(id) => { selectRun(id); setRefresh((value) => value + 1); }} onInspect={(node) => {
             setSelected(node);
             setInspectionTarget({ node });
           }} onEdit={failedInput?.project && failedInput.spec && !failedInput.bugfix ? () => {
