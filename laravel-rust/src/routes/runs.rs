@@ -430,6 +430,167 @@ pub async fn outcome(Params(run_id): Params<String>) -> Response {
     }
 }
 
+pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, String)>, request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    let Some(approved) = payload.get("approved").and_then(Value::as_bool) else {
+        return fail(422, "approved must be a boolean");
+    };
+    let Some(actor) = payload.get("actor").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()) else {
+        return fail(422, "actor is required");
+    };
+    let reason = payload.get("reason").and_then(Value::as_str).unwrap_or_default();
+    let handoff = payload.get("handoff").and_then(Value::as_str);
+    let Some(mut record) = (match document(&run_id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    }) else {
+        return fail(404, "Unknown run");
+    };
+    let now = iso_now();
+    let allowed = ["patch", "apply", "commit", "pr"];
+    if approved {
+        if let Some(value) = handoff {
+            if !allowed.contains(&value) {
+                return fail(422, "Unsupported handoff");
+            }
+        }
+    }
+    let (node_id, step_id) = {
+        let Some(approvals) = record.get_mut("approvals").and_then(Value::as_array_mut) else {
+            return fail(409, "No approval exists for this run");
+        };
+        let Some(approval) = approvals.iter_mut().find(|item| item["id"].as_str() == Some(approval_id.as_str())) else {
+            return fail(404, "Unknown approval");
+        };
+        if approval["status"].as_str() != Some("pending") {
+            return fail(409, "This approval was already decided");
+        }
+        approval["status"] = json!(if approved { "approved" } else { "rejected" });
+        approval["actor"] = json!(actor);
+        approval["reason"] = json!(reason);
+        approval["handoff"] = handoff.map(|value| json!(value)).unwrap_or(Value::Null);
+        approval["decided_at"] = json!(now);
+        (approval["node_id"].clone(), approval["step_id"].clone())
+    };
+    record["updated_at"] = json!(now);
+    if approved {
+        record["status"] = json!("succeeded");
+        record["handoff"] = handoff.map(|value| json!(value)).unwrap_or(Value::Null);
+        let base = record["inputs"]["_sdlc_feature"]["base_sha"].clone();
+        record["outcome"] = json!({
+            "requirements": [],
+            "evidence": [],
+            "out_of_scope": [],
+            "base": base,
+            "candidate": null,
+            "files": [],
+            "file_count": 0,
+            "handoff": handoff,
+            "spec_progress": {"status": "not_recorded", "requirements": [], "checked_tasks": [], "reason": "No OpenSpec tasks recorded."},
+            "pull_request": null
+        });
+    } else {
+        record["status"] = json!("failed");
+        record["error"] = json!("Outcome declined by operator");
+    }
+    if let Some(events) = record.get_mut("events").and_then(Value::as_array_mut) {
+        let id = events.iter().filter_map(|e| e["id"].as_i64()).max().unwrap_or(0) + 1;
+        events.push(json!({
+            "id": id,
+            "kind": if approved { "approval.approved" } else { "approval.rejected" },
+            "node_id": node_id,
+            "step_id": step_id,
+            "data": {"approval_id": approval_id},
+            "created_at": now
+        }));
+    }
+    if let Err(response) = save_document(&record, false).await {
+        return response;
+    }
+    (StatusCode::ACCEPTED, Json(json!({"status": "recorded"}))).into_response()
+}
+
+pub async fn stop(Params(run_id): Params<String>) -> Response {
+    let Some(mut record) = (match document(&run_id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    }) else {
+        return fail(404, "Unknown run");
+    };
+    let status = record["status"].as_str().unwrap_or_default();
+    if !matches!(status, "queued" | "running" | "waiting_approval" | "needs_decision") {
+        return fail(409, "Only an active run can be stopped");
+    }
+    let now = iso_now();
+    record["status"] = json!("stopped");
+    record["updated_at"] = json!(now);
+    if let Some(approvals) = record.get_mut("approvals").and_then(Value::as_array_mut) {
+        for approval in approvals {
+            if approval["status"].as_str() == Some("pending") {
+                approval["status"] = json!("cancelled");
+                approval["reason"] = json!("Run stopped by the operator.");
+                approval["decided_at"] = json!(now);
+            }
+        }
+    }
+    if let Err(response) = save_document(&record, false).await {
+        return response;
+    }
+    (StatusCode::ACCEPTED, Json(json!({"status": "stopped"}))).into_response()
+}
+
+pub async fn delete(Params(run_id): Params<String>) -> Response {
+    let Some(mut record) = (match document(&run_id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    }) else {
+        return fail(404, "Unknown run");
+    };
+    let status = record["status"].as_str().unwrap_or_default();
+    if !matches!(status, "succeeded" | "failed" | "stopped" | "rejected" | "completed") {
+        return fail(409, "Only a finished run can be deleted from history");
+    }
+    record["status"] = json!("deleted");
+    record["updated_at"] = json!(iso_now());
+    if let Err(response) = save_document(&record, false).await {
+        return response;
+    }
+    Json(json!({"deleted": [run_id]})).into_response()
+}
+
+pub async fn add_feedback(Params(run_id): Params<String>, request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    let Some(metric) = payload.get("metric").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
+        return fail(422, "metric is required");
+    };
+    let Some(value) = payload.get("value").and_then(Value::as_f64) else {
+        return fail(422, "value is required");
+    };
+    let Some(mut record) = (match document(&run_id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    }) else {
+        return fail(404, "Unknown run");
+    };
+    let now = iso_now();
+    let feedback = record
+        .as_object_mut()
+        .unwrap()
+        .entry("feedback".to_string())
+        .or_insert_with(|| json!([]));
+    let item = json!({"id": new_id(), "metric": metric, "value": value, "detail": payload.get("detail").and_then(Value::as_str).unwrap_or_default()});
+    feedback.as_array_mut().unwrap().push(item.clone());
+    record["updated_at"] = json!(now);
+    if let Err(response) = save_document(&record, false).await {
+        return response;
+    }
+    (StatusCode::CREATED, Json(item)).into_response()
+}
+
 pub async fn runner_output(Params(run_id): Params<String>) -> Response {
     match document(&run_id).await {
         Ok(Some(_)) => (
