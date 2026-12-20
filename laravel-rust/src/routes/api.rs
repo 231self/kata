@@ -31,6 +31,7 @@ pub fn routes(route: &mut Router) {
     route.get("/runs/{run_id}/approvals", runs::approvals);
     route.get("/runs/{run_id}/feedback", runs::feedback);
     route.get("/runs/{run_id}/outcome", runs::outcome);
+    route.post("/features", runs::start_feature);
     route.get("/feature-workspaces/config", workspace_config);
     route.get("/feature-workspaces/directories", directories);
 }

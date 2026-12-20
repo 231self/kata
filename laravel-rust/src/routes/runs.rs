@@ -2,16 +2,17 @@ use laravel::db;
 use laravel::prelude::*;
 use laravel::routing::Params;
 use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::api::fail;
+use super::api::{fail, source, valid_project_entry};
 
 #[laravel::query]
 pub struct LimitQuery {
     limit: Option<i64>,
 }
 
-#[allow(dead_code)]
 fn iso_now() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -79,7 +80,145 @@ async fn document(run_id: &str) -> Result<Option<Value>, Response> {
     Ok(Some(document))
 }
 
-#[allow(dead_code)]
+fn new_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut bytes);
+    }
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    for (index, byte) in bytes.iter_mut().enumerate().skip(8) {
+        *byte ^= (nanos >> ((index - 8) * 8)) as u8;
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+pub async fn start_feature(request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    let Some(project_id) = payload.get("project").and_then(Value::as_str) else {
+        return fail(422, "project is required");
+    };
+    let registry = match source("SDLC_FEATURE_PROJECTS") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(project) = registry.get(project_id) else {
+        return fail(404, "Unknown or disabled feature project");
+    };
+    if !valid_project_entry(project) {
+        return fail(503, "invalid project");
+    }
+    let checkout = PathBuf::from(project["checkout"].as_str().unwrap_or_default());
+    if !checkout.is_absolute() || !checkout.is_dir() {
+        return fail(503, "invalid checkout");
+    }
+    let branch = project["base_branch"].as_str().unwrap_or_default();
+    let resolved = Command::new("git")
+        .args(["-C", checkout.to_str().unwrap_or(""), "rev-parse", "--verify", &format!("{branch}^{{commit}}")])
+        .output();
+    let Ok(resolved) = resolved else {
+        return fail(503, "base unavailable");
+    };
+    if !resolved.status.success() {
+        return fail(503, "base unavailable");
+    }
+    let base_sha = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+    if let Some(expected) = payload.get("expected_base_sha").and_then(Value::as_str) {
+        if expected != base_sha {
+            return fail(409, "The base commit changed. Refresh the run options and confirm the new base before starting.");
+        }
+    }
+    let contract = Command::new("git")
+        .args(["-C", checkout.to_str().unwrap_or(""), "show", &format!("{base_sha}:.kata/project.json")])
+        .output();
+    if !matches!(contract, Ok(ref output) if output.status.success()) {
+        return fail(409, "Project contract: Project contract .kata/project.json is missing from the base commit. Complete project onboarding and commit it before starting a feature run.");
+    }
+    let runner = payload.get("runner").and_then(Value::as_str).unwrap_or("pi");
+    let discovery = match source("KATA_DISCOVERY_CONFIG") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(runner_entry) = discovery["runners"].as_array().and_then(|items| {
+        items.iter().find(|item| item["id"].as_str() == Some(runner))
+    }) else {
+        return fail(404, "runner not found");
+    };
+    if runner_entry["available"] != true {
+        return fail(409, "runner unavailable");
+    }
+    let flow_id = payload.get("flow_id").and_then(Value::as_str).unwrap_or("feature-bootstrap");
+    if flow_id != "feature-bootstrap" && !flow_id.starts_with("feature-flow-") {
+        return fail(422, "Select a feature delivery flow");
+    }
+    let Some(spec) = payload.get("spec").filter(|value| value.is_object()) else {
+        if payload.get("openspec").is_none() {
+            return fail(422, "Supply a feature spec or OpenSpec selection");
+        }
+        return fail(422, "OpenSpec selection requires the discovery snapshot");
+    };
+    let Some(title) = spec.get("title").and_then(Value::as_str).filter(|value| !value.trim().is_empty()) else {
+        return fail(422, "spec.title is required");
+    };
+    let Some(acceptance) = spec.get("acceptance").and_then(Value::as_array) else {
+        return fail(422, "spec.acceptance is required");
+    };
+    if acceptance.is_empty() {
+        return fail(422, "spec.acceptance must not be empty");
+    }
+    let id = new_id();
+    let now = iso_now();
+    let flow_version = payload.get("flow_version").and_then(Value::as_i64).unwrap_or(2);
+    let run_in = payload.get("run_in").and_then(Value::as_str).unwrap_or("managed");
+    let checkout_name = checkout.file_name().and_then(|name| name.to_str()).unwrap_or(project_id);
+    let run_title = format!("{checkout_name}/{title}/feature/{id}");
+    let document = json!({
+        "id": id,
+        "graph_id": flow_id,
+        "graph_name": "Feature delivery",
+        "graph_version": flow_version,
+        "mode": "feature",
+        "status": "queued",
+        "step_count": 0,
+        "created_at": now,
+        "updated_at": now,
+        "run_title": run_title,
+        "error": null,
+        "inputs": {"_sdlc_feature": {
+            "project": project_id,
+            "runner": runner,
+            "base_sha": base_sha,
+            "run_in": run_in,
+            "spec": spec,
+            "execution": payload.get("execution"),
+            "god_mode": payload.get("god_mode").and_then(Value::as_bool).unwrap_or(false),
+            "super_god_mode": payload.get("super_god_mode").and_then(Value::as_bool).unwrap_or(false),
+            "god_attempts": 0,
+            "node_models": payload.get("node_models").cloned().unwrap_or_else(|| json!({})),
+            "openspec_source": payload.get("openspec"),
+        }},
+        "steps": [],
+        "events": [{"id": 1, "kind": "run.started", "node_id": null, "step_id": null, "data": {}, "created_at": now}],
+        "artifacts": [],
+        "approvals": [],
+        "feedback": [],
+        "lineage": null,
+        "handoff": null
+    });
+    if let Err(response) = save_document(&document, true).await {
+        return response;
+    }
+    (StatusCode::ACCEPTED, Json(json!({"id": id}))).into_response()
+}
+
 pub(crate) async fn save_document(document: &Value, create: bool) -> Result<(), Response> {
     let id = document["id"].as_str().ok_or_else(|| fail(422, "run id is required"))?;
     let payload =
