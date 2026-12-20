@@ -45,6 +45,7 @@ pub fn routes(route: &mut Router) {
     route.post("/features", runs::start_feature);
     route.get("/feature-workspaces/config", workspace_config);
     route.get("/feature-workspaces/directories", directories);
+    route.post("/feature-workspaces", runs::register_workspace);
 }
 pub(crate) fn fail(code: u16, message: &str) -> Response {
     (StatusCode::from_u16(code).unwrap(), Json(json!({"detail":message}))).into_response()

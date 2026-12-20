@@ -786,6 +786,71 @@ pub async fn save_flow(request: Request) -> Response {
     (StatusCode::CREATED, Json(graph)).into_response()
 }
 
+pub async fn register_workspace(request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    let Some(name) = payload.get("name").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()) else {
+        return fail(422, "name is required");
+    };
+    let Some(location) = payload.get("path").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()) else {
+        return fail(422, "path is required");
+    };
+    let raw_roots = std::env::var("SDLC_FEATURE_WORKSPACE_ROOTS").unwrap_or_default();
+    let roots: Vec<PathBuf> = raw_roots.split(':').filter(|item| !item.is_empty()).map(PathBuf::from).collect();
+    if roots.is_empty() {
+        return fail(409, "Workspace registration is disabled on the host");
+    }
+    let requested = PathBuf::from(location);
+    if !requested.is_absolute() || !requested.is_dir() || requested.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+        return fail(422, "Choose an existing directory inside an approved host workspace root");
+    }
+    let mut cursor = PathBuf::new();
+    for component in requested.components() {
+        cursor.push(component);
+        if std::fs::symlink_metadata(&cursor).map(|meta| meta.file_type().is_symlink()).unwrap_or(true) {
+            return fail(422, "Folder links are not allowed");
+        }
+    }
+    let canonical = std::fs::canonicalize(&requested).unwrap_or(requested);
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return fail(422, "Choose an existing directory inside an approved host workspace root");
+    }
+    let slug: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if slug.is_empty() {
+        return fail(422, "name must contain letters or digits");
+    }
+    let id = format!("workspace-{slug}");
+    let existing = match db::query!("SELECT id FROM kata_workspaces WHERE id = {id}")
+        .select()
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return fail(503, "database unavailable"),
+    };
+    if !existing.is_empty() {
+        return fail(422, "This workspace is already registered");
+    }
+    let checkout = canonical.to_string_lossy().to_string();
+    let now = iso_now();
+    if db::query!(
+        "INSERT INTO kata_workspaces (id, name, checkout, created_at) VALUES ({id}, {name}, {checkout}, {now})"
+    )
+    .insert()
+    .await
+    .is_err()
+    {
+        return fail(503, "database unavailable");
+    }
+    (StatusCode::CREATED, Json(json!({"id": id, "name": name, "draft_pr": false}))).into_response()
+}
+
 pub async fn runner_output(Params(run_id): Params<String>) -> Response {
     match document(&run_id).await {
         Ok(Some(_)) => (
