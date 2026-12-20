@@ -3,3 +3,8 @@ include = [{ path = "config.local.toml", optional = true }]
 [build]
 # Bound simultaneous linkers in the 6 GiB offline check container.
 jobs = 1
+
+[target.aarch64-unknown-linux-musl]
+# The offline Alpine image links static test executables on a RAM disk.
+linker = "rust-lld"
+rustflags = ["-C", "link-arg=--threads=1"]
