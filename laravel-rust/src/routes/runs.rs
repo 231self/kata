@@ -1193,6 +1193,7 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         "_output",
         "_patch_digest",
         "_last_failure",
+        "_diagnostic_step",
         "_active_step",
         "_interrupted_runner",
         "_decisions",

@@ -55,8 +55,21 @@ a run or submitting a decision. History lists show expiry without writing.
 Workers sharing this directory run one offline check at a time. A stop
 request during a feature action shows `stopping` until the worker finishes
 the isolated action and discards its result. Only then can changes be discarded.
-Check failures expose the check name and failure category. Keep raw output
-private when reproducing a failed check.
+Baseline and candidate failures record the configured check, revision, stage,
+exit code and timeout flag. The runner looks for known test and build errors in
+the last 32 KiB of each stream. It emits up to four fixed labels, including
+recognized TypeScript codes and locations matched to changed files. These are
+untrusted hints. Raw lines, test names and compiler messages stay out of the
+run and model prompts. Infrastructure failures do not authorize code edits.
+
+For an inconclusive candidate check, Super God Mode can request `replay_check`
+once during supervised repair. Kata reserves the attempt before contacting
+the supervisor, verifies the policy and candidate again, and runs only the failed
+configured check in a fresh offline container. Inspect `super_god_mode.check_replayed`
+for the result. A pass, infrastructure error or inconclusive replay stops repair.
+Even when the replay identifies a code issue, the changed candidate still needs
+all checks, both reviews and operator approval. An interrupted repair consumes
+the reservation. Reproduce remaining opaque failures privately.
 
 ## Backup and rehearsal
 

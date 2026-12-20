@@ -59,6 +59,33 @@ pub fn timed_check(
     max_output: usize,
     seconds: u64,
 ) -> Result<String, String> {
+    let (status, mut bytes, err) = run_check(image, checkout, command, max_output, seconds, false)?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err);
+        let stdout = String::from_utf8_lossy(&bytes);
+        let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+        let category = match status.code() {
+            Some(137) => "Check interrupted",
+            Some(125..=127) | None => "Check infrastructure unavailable",
+            _ => "Offline check failed",
+        };
+        return Err(format!("{category} ({status}): {}", detail.trim()));
+    }
+    let remaining = max_output.saturating_sub(bytes.len());
+    bytes.extend_from_slice(&err[..err.len().min(remaining)]);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) mod diagnostics;
+
+fn run_check(
+    image: &str,
+    checkout: &Path,
+    command: &[&str],
+    max_output: usize,
+    seconds: u64,
+    tail: bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     if command.is_empty() || image.is_empty() || image.starts_with('-') || !(1..=3600).contains(&seconds) {
         return Err("Invalid offline check".into());
     }
@@ -144,25 +171,29 @@ pub fn timed_check(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    // Drain both pipes to avoid deadlock, but retain only a bounded prefix in memory.
-    fn drain<R: Read + Send + 'static>(mut reader: R, limit: usize) -> thread::JoinHandle<Vec<u8>> {
+    // Failure summaries often follow thousands of successful build lines.
+    fn drain<R: Read + Send + 'static>(mut reader: R, limit: usize, tail: bool) -> thread::JoinHandle<Vec<u8>> {
         thread::spawn(move || {
-            let mut kept = Vec::with_capacity(limit.min(8192));
+            let mut kept = std::collections::VecDeque::with_capacity(limit.min(8192));
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if tail {
+                            kept.drain(..(kept.len() + n).saturating_sub(limit).min(kept.len()));
+                        }
                         let remaining = limit.saturating_sub(kept.len());
-                        kept.extend_from_slice(&buf[..n.min(remaining)]);
+                        let start = if tail { n.saturating_sub(limit) } else { 0 };
+                        kept.extend(&buf[start..start + n.min(remaining)]);
                     }
                 }
             }
-            kept
+            kept.into()
         })
     }
-    let stdout = drain(child.stdout.take().expect("piped stdout"), max_output);
-    let stderr = drain(child.stderr.take().expect("piped stderr"), max_output);
+    let stdout = drain(child.stdout.take().expect("piped stdout"), max_output, tail);
+    let stderr = drain(child.stderr.take().expect("piped stderr"), max_output, tail);
     let start = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -180,22 +211,9 @@ pub fn timed_check(
         }
         thread::sleep(std::time::Duration::from_millis(25));
     };
-    let mut bytes = stdout.join().map_err(|_| "stdout reader failed")?;
+    let bytes = stdout.join().map_err(|_| "stdout reader failed")?;
     let err = stderr.join().map_err(|_| "stderr reader failed")?;
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&err);
-        let stdout = String::from_utf8_lossy(&bytes);
-        let detail = if stderr.trim().is_empty() { stdout } else { stderr };
-        let category = match status.code() {
-            Some(137) => "Check interrupted",
-            Some(125..=127) | None => "Check infrastructure unavailable",
-            _ => "Offline check failed",
-        };
-        return Err(format!("{category} ({status}): {}", detail.trim()));
-    }
-    let remaining = max_output.saturating_sub(bytes.len());
-    bytes.extend_from_slice(&err[..err.len().min(remaining)]);
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok((status, bytes, err))
 }
 
 fn find_docker(path: &OsStr) -> Option<std::path::PathBuf> {
