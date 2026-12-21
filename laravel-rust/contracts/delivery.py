@@ -109,6 +109,11 @@ if message.startswith('diag-'):
 if cmd==['sh','check'] and open('src/message').read().strip()=='interrupted':
     print('TOKEN=private-test-credential',file=sys.stderr)
     sys.exit(137)
+if cmd==['sh','check'] and open('src/message').read().strip()=='colored-test':
+    print('\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m secret-vitest-name',file=sys.stderr)
+    print('\x1b[31m     \x1b[31m\u00d7 secret-vitest-name\x1b[39m',file=sys.stderr)
+    print('\x1b[31m\x1b[1mAssertionError\x1b[22m: secret-assertion\x1b[39m',file=sys.stderr)
+    sys.exit(1)
 os.execvp(cmd[0],cmd)
 """,
     )
@@ -149,6 +154,7 @@ if title=='retry-review' and data['node'] in ('acceptance','maintainability') an
     print('{"candidate":')
     sys.exit()
 if title in ('repair','supervised','proposal','stale-plan','repeat','needs-human','retry-supervisor-json') and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
+if title=='colored-test' and data['node']=='implement': patch=patch.replace('+after','+colored-test')
 if title.startswith('diag-') and data['node']=='implement':
     patch=patch.replace('+after', '+partial' if title=='diag-recover' else '+'+title)
 first_repair = title=='diag-recover' and data['failure'] and data['failure']['node']=='review_route'
@@ -163,6 +169,13 @@ if data['node']=='supervisor':
         else:
             assert data['human_inputs'][-1]['answer']=='Yes, complete it'
             decision['steps']=['Complete message using the operator answer']
+    elif title=='colored-test':
+        d=data['failure']['diagnostic']
+        assert d['candidate']==data['candidate'] and d['stage']=='checks' and d['check']=='candidate'
+        assert d['category']=='code' and d['exit_code']==1 and not d['timed_out']
+        assert [s['kind'] for s in d['signals']]==['test_failed','assertion_failed']
+        assert not data['replay_available']
+        decision['steps']=['Replace the broken colored test fixture message']
     elif first_repair:
         assert len(data['failure']['diagnostic']['findings'])==2 and not data['replay_available']
         if not data.get('decision_error'):
@@ -198,6 +211,9 @@ if data['node']=='repair' and first_repair:
 elif title=='needs-human' and data['node']=='repair':
     assert data['supervisor_plan']['steps']==['Complete message using the operator answer']
     assert data['human_inputs'][-1]['answer']=='Yes, complete it'
+elif title=='colored-test' and data['node']=='repair':
+    assert data['supervisor_plan']['steps']==['Replace the broken colored test fixture message']
+    assert data['failure']['diagnostic']['signals'][0]['kind']=='test_failed'
 elif data['node']=='repair' and title.startswith('diag-'):
     assert data['supervisor_plan']['steps']==['Fix assignment']
     assert data['failure']['diagnostic']['signals'][0]['kind']=='type_assignment'
@@ -584,6 +600,7 @@ def exercise(root):
                 "retry-review",
                 "retry-supervisor-json",
                 "needs-human",
+                "colored-test",
                 "diag-recover",
                 "safety-stop",
                 "diag-opaque",
@@ -825,6 +842,26 @@ def exercise(root):
                 for c in [*run["checks"], *run["reviews"].values()]
             )
             assert [a["status"] for a in run["approvals"]] == ["pending"]
+        colored = request(supervised["colored-test"])
+        assert colored["status"] == "waiting_approval", colored["error"]
+        assert all(
+            secret not in json.dumps(colored)
+            for secret in ("secret-vitest-name", "secret-assertion")
+        )
+        failed_check = next(
+            step
+            for step in colored["steps"]
+            if step["node_id"] == "checks" and step["status"] == "failed"
+        )
+        assert [
+            signal["kind"] for signal in failed_check["output"]["diagnostic"]["signals"]
+        ] == ["test_failed", "assertion_failed"]
+        assert not any(
+            event["kind"] == "super_god_mode.check_replayed"
+            for event in colored["events"]
+        )
+        assert [a["status"] for a in colored["approvals"]] == ["pending"]
+        assert len(request(supervised["colored-test"] + "/chain")["runs"]) == 1
         for title, path in supervised.items():
             if not title.startswith("diag-"):
                 continue

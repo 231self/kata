@@ -89,6 +89,16 @@ closed. The repair worker adds missing behavioral tests and tests disputed
 assumptions. Each changed candidate returns to verification in the same run,
 within the graph and repeated-failure limits. Approval stays manual.
 
+The offline delivery lifecycle suite (`contracts/delivery.py`, also run by
+`scripts/check-offline.sh` and the protected candidate check) covers the Super
+God Mode recovery contract. It exercises same-run repair through approval;
+empty, truncated or malformed planner, implementer, repairer, reviewer and
+supervisor replies; ANSI-colored Vitest failures without leaking raw output;
+one bounded human-input pause and resume in the same run; candidate-bound
+diagnostic replay; stale or injected supervisor commands; safety,
+infrastructure and persistent-failure stops; repeated blockers; step and repair
+budgets; and fresh checks, reviews and approval before any handoff.
+
 ## Backup and rehearsal
 
 1. Drain outstanding approvals and active work. Freeze writes before the final
