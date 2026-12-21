@@ -1,31 +1,221 @@
-# Kata
+# Kata 型 - Agentic SDLC Loop
 
-Kata runs software delivery workflows with Laravel for Rust and an Inertia React dashboard. The HTTP server and queue worker use the same binary and database.
+[![CI](https://github.com/231self/kata/actions/workflows/ci.yml/badge.svg)](https://github.com/231self/kata/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## Run locally
+Kata is a browser app for taking a feature from a human-written OpenSpec requirement to a verified candidate in an existing Git or jj repository. The application is built with Laravel for Rust 0.4.0 and an Inertia React dashboard. Pi is the default runner, with OpenCode, Codex, or Claude Code selectable through the host adapter configuration. Database-backed workflows persist runs, evidence, reviews, approvals, and queue work across restarts.
 
-Use Rust 1.100.1 and Node 24. From `laravel-rust`, install locked dependencies and build:
+[Deliver a feature](#deliver-a-feature) · [Run locally](#run-locally) · [Super God Mode](#super-god-mode) · [Run the deterministic demo](#run-the-deterministic-demo) · [Architecture](#architecture) · [Verify](#verify)
+
+## Deliver a feature
+
+A person authors the OpenSpec change and reviews the outcome. Kata pins the repository base, runs the baseline checks, generates a design and task list, implements in an isolated scratch checkout, runs the project's offline Docker checks, and obtains two independent reviews. Actionable check failures and review findings return to a bounded repair loop. The final verified candidate always waits for human approval before any handoff.
+
+```mermaid
+flowchart LR
+    Spec[Human OpenSpec authoring] --> Base[Snapshot base and run baseline checks]
+    Base --> Plan[Design and tasks]
+    Plan --> Code[Implement in isolated scratch]
+    Code --> Checks[Configured offline checks]
+    Checks -->|Pass| Review[Parallel independent reviews]
+    Checks -->|Fail| Repair[Repair candidate]
+    Review -->|Findings| Repair
+    Repair --> Checks
+    Review -->|Conflict| Decision[Human review decision]
+    Decision --> Checks
+    Review -->|Pass| Package[Package verified candidate]
+    Package --> Draft[Prepare handoff]
+    Draft --> Outcome{Human outcome review}
+    Outcome -->|Accept| Accepted[Record acceptance and handoff]
+    Outcome -->|Decline or expire| Closed[Closed run]
+```
+
+### Start the host app
+
+Work from the repository root. Install Git, Docker, Rust 1.100.1, Node 24, and a supported runner with access to a configured model. jj is optional for local `jj:@-` handoffs.
+
+Build the application from `laravel-rust`:
 
 ```sh
+cd laravel-rust
 npm ci --ignore-scripts
 npm run build
-cargo build --locked
+cargo build --locked --offline
 export KATA_RUST_BINARY="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/kata-laravel-rust"
 ```
 
-Configure the [database, operator login, project registry, Pi and scratch directory](laravel-rust/CUTOVER.md#switch-and-rollback).
-Set a persistent Laravel `APP_KEY`, `DB_CONNECTION=sqlite` and `DATABASE_URL=sqlite:/absolute/path/to/kata.sqlite` for a private SQLite file. Set `SERVER_HOST=127.0.0.1`, `SERVER_PORT=8080` and `APP_URL=http://127.0.0.1:8080`.
+Configure the database, operator login, project registry, discovery file, Pi runner, and scratch directory as described in the [deployment guide](laravel-rust/CUTOVER.md#switch-and-rollback). A typical local setup uses SQLite:
+
+```sh
+export APP_KEY="base64:..."
+export DB_CONNECTION=sqlite
+export DATABASE_URL="sqlite:/absolute/path/kata.sqlite"
+export SERVER_HOST=127.0.0.1
+export SERVER_PORT=8080
+export APP_URL=http://127.0.0.1:8080
+export KATA_DISCOVERY_CONFIG="/absolute/path/discovery.json"
+export SDLC_FEATURE_PROJECTS="/absolute/path/projects.json"
+export SDLC_FEATURE_WORKSPACE_ROOTS="/absolute/path/to/workspaces"
+export KATA_SCRATCH_ROOT="/absolute/path/to/private/scratch"
+```
+
+For a loopback-only local server without Basic authentication, omit `KATA_OPERATOR_AUTH_SHA256` and set `KATA_LOCAL_NO_AUTH=true`. Otherwise configure the operator hash as documented in the deployment guide and sign in as `kata`.
+
+Run migrations and start the HTTP server and database queue worker together:
 
 ```sh
 "$KATA_RUST_BINARY" migrate --force
 sh scripts/serve-kata.sh
 ```
 
-Open [Kata](http://127.0.0.1:8080/) and sign in. Check `/api/health` for database readiness.
-See [feature delivery](docs/features.md) and [backup and recovery](laravel-rust/CUTOVER.md).
+Open [Kata](http://127.0.0.1:8080/) and check `/api/health` for database readiness. The worker and server use the same binary and database.
+
+### Use the browser
+
+1. Select **Feature delivery** in **Workflow**, then select a registered project or add an existing checkout under an approved workspace root. Browser-registered workspaces cannot publish pull requests.
+2. Review the project contract. Commit `.kata/project.json` to the configured base before launching. The host registry defines baseline checks and the offline check image; the contract defines architecture guidance, file limits, stop rules, protected checks, and an optional check-image build recipe.
+3. Choose an OpenSpec change and one requirement. Repository changes can contain up to 250 requirements. Pasted Markdown previews support up to 12 requirements. Review the selected text, pinned base revision, flow version, and optional per-step models.
+4. Start the run. Pi defaults to file access only. Enable Docker command execution only when the project provides a prepared command image. Follow the graph and activity log. Use **Outcome** for evidence and changed files, **Chain** for related continuation runs, and **Run history** to filter and inspect past work.
+5. If a runner is interrupted, inspect its prior work before explicitly retrying the saved step. A review disagreement requires a human choice and fresh verification. A specification change requires a new run.
+6. At **Feature outcome review**, inspect the exact revision, configured checks, both independent reviews, and the verified patch. Accept or decline the outcome separately. Accepting asks how to hand off the candidate: **Download verified patch**, **Apply patch to source workspace**, **Apply patch and commit to base branch**, or **Open draft pull request** for projects with `github_repo` configured. Merge and deployment follow the repository's release process.
+
+For local `jj:@-` apply or commit, start with a clean, undescribed working copy without bookmarks. After handoff, verify the changed files and mapped OpenSpec tasks.
+
+## Super God Mode
+
+Super God Mode adds a bounded supervisor to the repair loop. It remains read-only while inspecting the candidate and failure evidence; a separate repair worker applies changes inside the isolated candidate. Required checks, independent acceptance and maintainability reviews, and the human approval gate always rerun on every changed candidate.
+
+- **Actionable recovery:** the supervisor can route failed checks or review findings to a focused repair plan, including missing behavioral tests and verification of disputed reviewer assumptions.
+- **Check diagnostics:** failures are classified into safe allowlisted signals without storing raw logs, test names, compiler messages, or credentials in run state. Recognized TypeScript errors and colored test-runner failures remain actionable.
+- **Malformed replies:** empty, truncated, or invalid planner, implementer, repair, review, and supervisor replies get one bounded correction with a static reason. They never grant extra tools, commands, network access, or permissions.
+- **Diagnostic replay:** one candidate-bound `replay_check` is allowed for an inconclusive candidate check. A replay never authorizes delivery; all checks, reviews, and approval still run on the candidate.
+- **Human input:** when safe progress needs an operator choice or context, or when a configured check reports infrastructure unavailable, the run pauses as `needs_human_input` with a specific question. Submitting an actor and answer through the dashboard or `POST /api/runs/{id}/input` resumes the same run without discarding its candidate, checks, or reviews.
+- **Explicit stops:** exhausted budgets, repeated identical blockers, safety or scope conflicts, specification changes, and persistent failures stop with recorded reasons. A final handoff is never automatic.
+
+Super God Mode is enabled per run alongside God Mode. Project-specific limits and stop rules remain in `.kata/project.json`.
+
+## Project contracts and check images
+
+Each project contract lives in `.kata/project.json` at the pinned base revision. It defines the stack root, architecture paths, definition of done, slicing and repair limits, and protected candidate checks. Protected file digests prevent a candidate from changing configured checks or test inputs.
+
+A project may also declare a reproducible check-image recipe. Kata verifies the recipe and its input hashes against the pinned base, and during intake builds the image once from a fresh base checkout when the local Docker image is missing:
+
+```json
+{
+  "check_image": {
+    "name": "kata-check:example-project",
+    "dockerfile": ".kata/check-image.Dockerfile",
+    "integrity": [
+      {
+        "path": ".kata/check-image.Dockerfile",
+        "sha256": "..."
+      },
+      {
+        "path": "package-lock.json",
+        "sha256": "..."
+      }
+    ]
+  }
+}
+```
+
+The build is host preparation and uses locked inputs. Check execution itself is always isolated: the container runs offline with a read-only root filesystem, no network, no extra capabilities, and an unprivileged user. Projects without a `check_image` recipe still require their configured image to be prepared externally.
+
+See [feature delivery](docs/features.md), [deployment and recovery](laravel-rust/CUTOVER.md), and the [Laravel Rust foundation notes](laravel-rust/README.foundation.md) for registry, discovery, runner, jj handoff, and recovery details.
+
+## Run the deterministic demo
+
+The deterministic demo exercises the built-in `sdlc-demo` graph with a fixture workflow. Include its graph and `modes: ["demo"]`, `planners: ["deterministic"]` in `discovery.json`, then start it from the dashboard or API:
+
+```sh
+curl -X POST http://127.0.0.1:8080/api/runs \
+  -H 'Content-Type: application/json' \
+  -d '{"graph_id":"sdlc-demo","mode":"demo","planner":"deterministic"}'
+```
+
+If operator authentication is enabled, add `-u kata` and enter the configured password. Open the run in the dashboard and follow each correction in the graph or execution trace. Approve the first candidate to let simulated queue telemetry create a follow-up requirement. The updated candidate goes through its own approval before the run finishes. Each approval links to its candidate evidence.
+
+![Kata dashboard showing the live graph and execution evidence](docs/dashboard.png)
+
+The demo verifies a Python batch-capacity estimator fixture. Its first candidate contains deliberate implementation and policy gaps. The quality gate checks actual estimator behavior with a bounded arithmetic interpreter, and independent architecture and security reviewers send the workflow through repair paths until both approve. A simulated queue-depth observation raises the supported batch ceiling and creates a second candidate. Each demo release records the approved commit and file hashes in a local manifest.
+
+![Release approval and candidate artifact lineage in the dashboard](docs/approval.png)
+
+## Architecture
+
+### Runtime and dashboard
+
+```mermaid
+flowchart LR
+    UI[Inertia React and React Flow] --> HTTP[Laravel Rust HTTP server]
+    HTTP --> Engine[Database-backed workflow engine]
+    DSL[Discovery flows and saved feature flows] --> Engine
+    Engine --> DB[(SQLite or PostgreSQL)]
+    Engine --> Queue[Database queue worker]
+    Queue --> Scratch[Isolated Git/jj scratch checkout]
+    Queue --> Adapters[Pi, OpenCode, Codex, Claude Code adapters]
+    Queue --> Checks[Offline Docker checks]
+    DB --> Events[SSE activity and run history]
+    Events --> UI
+```
+
+### Design principles
+
+| Principle | Implementation |
+| --- | --- |
+| The graph controls the route | Stored workflow graphs use ordered conditions, forks and joins, approval nodes, bounded visits, repair budgets, and explicit terminal outcomes. |
+| Handlers have replaceable execution mechanisms | Actions run against isolated checkouts and emit typed outputs and durable artifacts. Runner adapters remain separate from workflow routing. |
+| Evidence drives release | Configured baseline and candidate checks plus separate acceptance and maintainability reviews inspect the exact candidate. The approval record binds the lineage visible at the gate. |
+| Side effects can be replayed | Workflow runs, step outcomes, queue jobs, artifacts, approvals, and events persist in the configured database. Check execution and local handoffs use explicit locks and resumable checkpoints. |
+| Observations inform the next requirement | Demo telemetry and feedback APIs create follow-up requirements within the graph, while every run retains its complete history. |
+
+The built-in **Feature delivery** flow pins the base, runs baseline checks, plans, implements, verifies checks, runs both independent reviews, routes findings to bounded repair or a human decision when reviewers conflict, packages the candidate, and stops at **Feature outcome review** for approval. The **Bugfix** flow requires a failing regression test first and preserves it through repair. Saved custom flows retain their own limits and revision history.
+
+Workflow state and queue work are stored in the configured database (`WORKFLOW_STORE=database`, `QUEUE_CONNECTION=database`). The server and queue worker are separate processes over the same database. The isolated check lock ensures workers sharing `KATA_SCRATCH_ROOT` run one offline check at a time.
+
+### Storage
+
+The host app uses SQLite by default for workflow state, queue jobs, run history, artifacts, approvals, and feedback. Keep the database and private scratch directory outside project checkouts. For PostgreSQL, configure `DB_CONNECTION=postgres` and a disposable or dedicated `DATABASE_URL`; verification uses a separate disposable `kata_test_*` database. See the [deployment guide](laravel-rust/CUTOVER.md) for migration, backup, history import, and rollback procedures.
 
 ## Verify
 
-From `laravel-rust`, provision locked dependencies, run `cargo fetch --locked` and set `CARGO_TARGET_DIR` to an absolute build directory. Run `sh scripts/check-offline.sh` for disposable SQLite tests including history migration. For browser tests, install Chromium with `npx playwright install chromium`, point `KATA_RUST_BINARY` at the resulting debug binary and run `node_modules/.bin/playwright test --forbid-only`.
+From `laravel-rust`, install locked frontend dependencies and build the binary, then run the offline suite:
 
-Python 3.12+ supports test fixtures and legacy export. Graph tests use PyYAML. PostgreSQL checks require a [separate disposable database](laravel-rust/CUTOVER.md#verify-the-candidate).
+```sh
+cd laravel-rust
+npm ci --ignore-scripts
+npm run types:check
+npm run build
+cargo fetch --locked
+sh scripts/check-offline.sh
+python3 contracts/discovery_config_contract.py "$KATA_RUST_BINARY"
+python3 contracts/openspec_discovery_contract.py "$KATA_RUST_BINARY"
+node_modules/.bin/playwright test --forbid-only
+python3 contracts/decision.py "$KATA_RUST_BINARY" ../workflows/feature.yaml
+python3 contracts/bugfix.py "$KATA_RUST_BINARY" ../workflows/bugfix.yaml
+python3 contracts/demo.py "$KATA_RUST_BINARY" ../workflows/demo.yaml
+```
+
+`scripts/check-offline.sh` builds the frontend and Rust binary, runs Rust tests, the delivery lifecycle suite, and history tests against disposable SQLite databases. The lifecycle suite covers Super God Mode malformed replies, safe diagnostics, diagnostic replay, human-input pause/resume, check-image preparation, budget exhaustion, independent reviews, and approval gates.
+
+PostgreSQL verification uses a separate disposable database:
+
+```sh
+KATA_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1/kata_test_rehearsal \
+  sh scripts/check-postgres.sh
+```
+
+For local `jj` handoff integration testing, provide a Docker-capable scratch directory and run `python3 contracts/jj_delivery.py "$KATA_RUST_BINARY"` from `laravel-rust` with the local `kata-check:laravel-dashboard` image and `jj` available.
+
+The CI workflow runs the same offline, discovery, OpenSpec, browser, decision, Bugfix, demo, and PostgreSQL checks on every push and pull request.
+
+## References
+
+- [Laravel for Rust documentation](https://laravel.com/rust/docs)
+- [StrongDM Attractor specification](https://github.com/strongdm/attractor/blob/main/attractor-spec.md) and [StrongDM Software Factory](https://factory.strongdm.ai/) for executable graphs and scenario-driven verification
+- [Microsoft Amplifier Attractor](https://microsoft.github.io/amplifier-bundle-attractor/attractor-explained.html) for graph execution and bounded convergence
+- [Bottega](https://github.com/vdaubry/bottega) for independent reviews and explicit human checkpoints
+- [Atomic](https://github.com/nxpatterns/atomic--coding-agent-runtime) for auditable orchestration and harness separation
+- [React Flow](https://reactflow.dev/) for the interactive workflow canvas
+
+Released under the [MIT License](LICENSE).

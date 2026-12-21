@@ -216,7 +216,7 @@ fn run_check(
     Ok((status, bytes, err))
 }
 
-fn find_docker(path: &OsStr) -> Option<std::path::PathBuf> {
+pub(crate) fn find_docker(path: &OsStr) -> Option<std::path::PathBuf> {
     std::env::split_paths(path)
         .map(|dir| dir.join("docker"))
         .find(|candidate| is_executable(candidate))

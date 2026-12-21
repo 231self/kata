@@ -81,20 +81,33 @@ fresh checks or reviews.
 When safe progress genuinely needs an operator preference or missing context,
 the supervisor returns `needs_human` with one question. The run pauses as
 `needs_human_input`, keeps its candidate and evidence, and resumes the same run
-after `POST /api/runs/{id}/input` supplies an actor and answer. Human input is
-recorded in `human_inputs` and limited to five requests. A `stop` still needs a
+after `POST /api/runs/{id}/input` supplies an actor and answer. A Super God Mode
+run also pauses this way when a configured baseline or candidate check reports
+infrastructure unavailable, then reruns that check on the same candidate after
+the operator restores the check environment. Human input is recorded in
+`human_inputs` and limited to five requests. A `stop` still needs a
 `blocker` (`safety`, `scope`, `human_decision`, `infrastructure` or
 `no_safe_path`) and a diagnosis. Repeated invalid supervisor replies fail
 closed. The repair worker adds missing behavioral tests and tests disputed
 assumptions. Each changed candidate returns to verification in the same run,
 within the graph and repeated-failure limits. Approval stays manual.
 
+A project contract may include an optional `check_image` recipe with `name`,
+`dockerfile` under `.kata/`, and `integrity` SHA-256 entries for the Dockerfile
+and locked build inputs. Kata validates those digests against the pinned base.
+During intake, if the configured Docker image is missing, Kata builds it once
+from a verified base checkout before baseline checks. The build is host
+preparation; check execution remains offline, networkless, read-only and
+unprivileged. Projects without a recipe still require a pre-provisioned image.
+
 The offline delivery lifecycle suite (`contracts/delivery.py`, also run by
 `scripts/check-offline.sh` and the protected candidate check) covers the Super
 God Mode recovery contract. It exercises same-run repair through approval;
 empty, truncated or malformed planner, implementer, repairer, reviewer and
 supervisor replies; ANSI-colored Vitest failures without leaking raw output;
-one bounded human-input pause and resume in the same run; candidate-bound
+one bounded human-input pause and resume in the same run, including check
+infrastructure recovery; one-time check image building from a verified recipe;
+candidate-bound
 diagnostic replay; stale or injected supervisor commands; safety,
 infrastructure and persistent-failure stops; repeated blockers; step and repair
 budgets; and fresh checks, reviews and approval before any handoff.

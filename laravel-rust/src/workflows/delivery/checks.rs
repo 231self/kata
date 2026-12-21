@@ -3,7 +3,64 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
+
+pub(super) fn prepare(contract: &Value, repo: &Path, base: &str) -> Result<()> {
+    let Some(recipe) = contract.get("check_image").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let tag = text(&recipe["name"])?;
+    let dockerfile = text(&recipe["dockerfile"])?;
+    let docker = crate::repository::find_docker(std::env::var_os("PATH").as_deref().unwrap_or_default())
+        .ok_or("Docker unavailable")?;
+    let inspect = |docker: &Path| {
+        Command::new(docker)
+            .args(["image", "inspect", tag])
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if inspect(&docker) {
+        return Ok(());
+    }
+    let root = std::env::var_os("KATA_SCRATCH_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    if !root.is_absolute() || !root.is_dir() {
+        return Err("Invalid scratch directory");
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(".kata-check-image-build"))
+        .map_err(|_| "Check image build unavailable")?;
+    lock.lock().map_err(|_| "Check image build unavailable")?;
+    if inspect(&docker) {
+        return Ok(());
+    }
+    let scratch = Scratch::create(repo, base)?;
+    if !scratch.0.join(dockerfile).is_file() {
+        return Err("Check image recipe unavailable");
+    }
+    let status = Command::new(&docker)
+        .current_dir(&scratch.0)
+        .args(["build", "--tag", tag, "--file", dockerfile, "."])
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| "Check image build unavailable")?;
+    if !status.success() || !inspect(&docker) {
+        return Err("Check image build failed");
+    }
+    Ok(())
+}
 
 pub(super) fn eligible(record: &Value) -> bool {
     let failure = &record["_last_failure"];

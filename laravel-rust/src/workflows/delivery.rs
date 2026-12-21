@@ -221,13 +221,32 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
     .await
     .map_err(std::io::Error::other)?;
     let (mut record, result) = result;
-    if matches!(&result, Err("Needs human input")) {
+    let provided = record.get("human_inputs").and_then(Value::as_array).map_or(0, Vec::len);
+    let human_pause = matches!(&result, Err("Needs human input"));
+    let infra_pause = matches!(&result, Err("Check infrastructure unavailable"))
+        && record["inputs"]["_sdlc_feature"]["super_god_mode"] == true
+        && matches!(node, "baseline" | "checks")
+        && provided < 5;
+    if human_pause || infra_pause {
         let now = iso_now();
-        let pending = record
-            .as_object_mut()
-            .unwrap()
-            .remove("_pending_input")
-            .unwrap_or_else(|| json!({}));
+        let pending = if human_pause {
+            record
+                .as_object_mut()
+                .unwrap()
+                .remove("_pending_input")
+                .unwrap_or_else(|| json!({}))
+        } else {
+            let check = record["_diagnostic"]["check"]
+                .as_str()
+                .unwrap_or("configured check")
+                .to_owned();
+            record.as_object_mut().unwrap().remove("_diagnostic");
+            json!({
+                "question":format!("Check infrastructure for {check} is unavailable. Restore the check environment, then reply to retry verification on the same candidate."),
+                "diagnosis":"The offline check environment failed before the check could run. No code repair was attempted.",
+                "candidate":record["candidate"]
+            })
+        };
         let request = json!({"id":new_id(),"question":pending["question"],"diagnosis":pending["diagnosis"],
             "candidate":pending["candidate"],"node":node,"index":index,"step_id":step,"created_at":now});
         record["input_request"] = request.clone();
@@ -721,6 +740,42 @@ pub(crate) fn validate_contract(repo: &Path, base: &str, project: &Value, contra
         }
     }
     text(&project["check_image"])?;
+    if let Some(image) = contract.get("check_image").filter(|value| !value.is_null()) {
+        let recipe = image.as_object().ok_or("Invalid check image recipe")?;
+        if !recipe
+            .keys()
+            .all(|key| matches!(key.as_str(), "name" | "dockerfile" | "integrity"))
+        {
+            return Err("Invalid check image recipe");
+        }
+        let name = text(&image["name"])?;
+        let dockerfile = text(&image["dockerfile"])?;
+        if name != text(&project["check_image"])?
+            || !safe(dockerfile)
+            || !dockerfile.starts_with(".kata/")
+            || !git(repo, &["--literal-pathspecs", "ls-tree", base, "--", dockerfile], None)?.starts_with("100")
+        {
+            return Err("Invalid check image recipe");
+        }
+        let inputs = array(&image["integrity"])?;
+        if inputs.len() > 20 {
+            return Err("Invalid check image recipe");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for input in inputs {
+            let path = text(&input["path"])?;
+            if !safe(path)
+                || !seen.insert(path.to_owned())
+                || !git(repo, &["--literal-pathspecs", "ls-tree", base, "--", path], None)?.starts_with("100")
+                || digest(git(repo, &["show", &format!("{base}:{path}")], None)?) != input["sha256"]
+            {
+                return Err("Protected check image input changed");
+            }
+        }
+        if !seen.contains(dockerfile) {
+            return Err("Check image recipe must protect its Dockerfile");
+        }
+    }
     let architecture = contract["architecture"]
         .as_object()
         .filter(|a| !a.is_empty())
@@ -1293,6 +1348,9 @@ fn candidate(dir: &Path, base: &str, patch: &str, project: &Value, contract: &Va
             || array(&contract["checks"]["candidate_only"])?
                 .iter()
                 .any(|c| c["integrity"].as_array().unwrap().iter().any(|p| p["path"] == path))
+            || contract["check_image"]["integrity"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|p| p["path"] == path))
         {
             return Err("Protected or disallowed change");
         }
@@ -1532,6 +1590,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         if !graph::valid(&record["graph"]) {
             return Err("Invalid delivery graph");
         }
+        checks::prepare(&contract, repo, &base)?;
         return Ok(json!({"base":base}));
     }
     if matches!(node, "package" | "draft") {
