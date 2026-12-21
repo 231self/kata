@@ -739,6 +739,36 @@ pub(crate) fn validate_contract(repo: &Path, base: &str, project: &Value, contra
             }
         }
     }
+    if let Some(bugfix) = contract.get("bugfix").filter(|value| !value.is_null()) {
+        let configured = bugfix.as_object().ok_or("Invalid Bugfix check")?;
+        if !configured
+            .keys()
+            .all(|key| matches!(key.as_str(), "name" | "argv" | "timeout" | "integrity"))
+            || text(&bugfix["name"])?.trim().is_empty()
+            || bugfix
+                .get("timeout")
+                .is_some_and(|value| !value.as_u64().is_some_and(|n| (1..=600).contains(&n)))
+            || !array(&bugfix["argv"])?
+                .iter()
+                .all(|arg| text(arg).is_ok_and(|value| !value.contains('\0')))
+            || !array(&bugfix["argv"])?
+                .iter()
+                .any(|arg| text(arg).is_ok_and(|value| value.contains("{test}")))
+        {
+            return Err("Invalid Bugfix check");
+        }
+        if let Some(inputs) = bugfix.get("integrity").filter(|value| !value.is_null()) {
+            for input in array(inputs)? {
+                let path = text(&input["path"])?;
+                if !safe(path)
+                    || !git(repo, &["--literal-pathspecs", "ls-tree", base, "--", path], None)?.starts_with("100")
+                    || digest(git(repo, &["show", &format!("{base}:{path}")], None)?) != input["sha256"]
+                {
+                    return Err("Protected Bugfix input changed");
+                }
+            }
+        }
+    }
     text(&project["check_image"])?;
     if let Some(image) = contract.get("check_image").filter(|value| !value.is_null()) {
         let recipe = image.as_object().ok_or("Invalid check image recipe")?;
@@ -1164,10 +1194,10 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
     }
     let instruction = match node {
         "suggest" => {
-            "Inspect the failed candidate read-only. Suggest one offline regression test for the reported behavior. Return only JSON with candidate (exact supplied revision), title, expected_behavior, rationale and test_path (new allowed test_*.py file). If no concrete regression is supported by evidence return {}."
+            "Inspect the failed candidate read-only. Suggest one offline regression test for the reported behavior. Return only JSON with candidate (exact supplied revision), title, expected_behavior, rationale and test_path (a new allowed test file). If no concrete regression is supported by evidence return {}."
         }
         "reproduce" => {
-            "Add only bugfix.test_path as a new regular Python file with one offline pytest test named test_bugfix_regression. Exercise actual project behavior and assert the expected result. Do not fix the code yet, skip tests or use xfail."
+            "Add only bugfix.test_path as one new test file with a focused regression test for the reported behavior. Exercise actual project behavior and assert the expected result. Do not fix the code yet, skip tests or use xfail."
         }
         "implement" | "repair" if docker => {
             "Use docker_exec to inspect, implement and test the requested change in /workspace. Preserve the project contract, protected checks and OpenSpec."
@@ -1349,6 +1379,9 @@ fn candidate(dir: &Path, base: &str, patch: &str, project: &Value, contract: &Va
                 .iter()
                 .any(|c| c["integrity"].as_array().unwrap().iter().any(|p| p["path"] == path))
             || contract["check_image"]["integrity"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|p| p["path"] == path))
+            || contract["bugfix"]["integrity"]
                 .as_array()
                 .is_some_and(|items| items.iter().any(|p| p["path"] == path))
         {
@@ -1723,7 +1756,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
             }
             bugfix::sealed(record, dir)?;
             if node == "checks" {
-                bugfix::check(record, dir, &project, &sha)?;
+                bugfix::check(record, dir, &project, &contract, &sha)?;
             }
         }
         if matches!(node, "implement" | "repair") {

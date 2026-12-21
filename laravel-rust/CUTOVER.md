@@ -99,6 +99,10 @@ During intake, if the configured Docker image is missing, Kata builds it once
 from a verified base checkout before baseline checks. The build is host
 preparation; check execution remains offline, networkless, read-only and
 unprivileged. Projects without a recipe still require a pre-provisioned image.
+Bugfix requires a project contract `bugfix` command with `name`, `argv`
+containing a `{test}` placeholder, optional `timeout`, and optional protected
+`integrity` inputs. The command must exit unsuccessfully on the parent candidate
+and zero after the fix; Kata does not assume Python or pytest.
 
 The offline delivery lifecycle suite (`contracts/delivery.py`, also run by
 `scripts/check-offline.sh` and the protected candidate check) covers the Super

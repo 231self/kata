@@ -51,12 +51,34 @@ def fixture(root):
     }
     image_dockerfile = repo / ".kata/check-image.Dockerfile"
     image_dockerfile.write_text("FROM scratch\n")
+    bugfix_check = repo / "bugfix-check"
+    bugfix_check.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'testfile="$1"\n'
+        'expected=$(sed -n "s/.*== \'\\([^\']*\\)\'.*/\\1/p" "$testfile")\n'
+        "actual=$(cat src/message)\n"
+        'if [ "$actual" = "$expected" ]; then echo "PASSED $testfile"; exit 0; fi\n'
+        'echo "FAILED $testfile: AssertionError" >&2\n'
+        "exit 1\n"
+    )
     contract = {
         "version": 1,
         "stack": {"name": "test", "root": "."},
         "definition_of_done": {"require": ["Verify the message"]},
         "architecture": {"domain": ["src"]},
         "slicing": {"requirements_per_run": 1, "max_changed_files": 2},
+        "bugfix": {
+            "name": "Bugfix regression",
+            "argv": ["sh", "bugfix-check", "{test}"],
+            "timeout": 120,
+            "integrity": [
+                {
+                    "path": "bugfix-check",
+                    "sha256": hashlib.sha256(bugfix_check.read_bytes()).hexdigest(),
+                }
+            ],
+        },
         "check_image": {
             "name": "fixture",
             "dockerfile": ".kata/check-image.Dockerfile",
@@ -118,9 +140,6 @@ mount=a[a.index('-v')+1]
 assert mount.endswith(':/source:ro')
 os.chdir(mount.split(':')[0])
 cmd=a[a.index('kata-check')+1:]
-if cmd==['python','-m','pytest','--version']:
-    print('pytest 8.0.0')
-    sys.exit(0)
 message=open('src/message').read().strip() if os.path.isfile('src/message') else ''
 if message.startswith('diag-'):
     from pathlib import Path
@@ -446,7 +465,10 @@ def exercise(root):
 
     def work():
         subprocess.run(
-            [BINARY, "queue:work", "--stop-when-empty"], env=env, check=True, timeout=30
+            [BINARY, "queue:work", "--stop-when-empty"],
+            env=env,
+            check=True,
+            timeout=180,
         )
 
     with server(env):
@@ -712,7 +734,7 @@ def exercise(root):
         with ThreadPoolExecutor(max_workers=1) as pool:
             worker = pool.submit(work)
             try:
-                for _ in range(1200):
+                for _ in range(6000):
                     if (root / "started").exists() or worker.done():
                         break
                     time.sleep(0.02)

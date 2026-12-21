@@ -47,13 +47,13 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   useEffect(() => {
     if (!showBugfix) return;
     const controller = new AbortController();
-    setPreflight({ status: "checking", message: "Checking the check image and pytest availability…" });
+    setPreflight({ status: "checking", message: "Checking Bugfix prerequisites…" });
     api.bugfixPreflight(run.id, controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return;
         setPreflight({
           status: "ready",
-          message: `Check image ready (${result.image_name}) with pytest available.`,
+          message: `Check image ready (${result.image_name}).`,
           image: result.image,
         });
       })

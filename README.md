@@ -121,6 +121,8 @@ A project may also declare a reproducible check-image recipe. Kata verifies the 
 
 The build is host preparation and uses locked inputs. Check execution itself is always isolated: the container runs offline with a read-only root filesystem, no network, no extra capabilities, and an unprivileged user. Projects without a `check_image` recipe still require their configured image to be prepared externally.
 
+Bugfix runs a project-defined regression command from the contract. Define `bugfix.argv` with a `{test}` placeholder and optional protected `integrity` hashes; the same command must fail on the parent candidate and pass after the fix. No language-specific test runner is assumed.
+
 See [feature delivery](docs/features.md), [deployment and recovery](laravel-rust/CUTOVER.md), and the [Laravel Rust foundation notes](laravel-rust/README.foundation.md) for registry, discovery, runner, jj handoff, and recovery details.
 
 ## Run the deterministic demo

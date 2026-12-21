@@ -1,4 +1,4 @@
-"""Require an actual failing pytest assertion before a Bugfix can proceed."""
+"""Require a configured regression check to fail before a Bugfix can proceed."""
 
 import json
 import subprocess
