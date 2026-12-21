@@ -9,6 +9,7 @@ import {
   type Handoff, type InputRequest, type RuntimeEvent, type Snapshot,
   type WorkflowGraph,
 } from "./api";
+import { checkFailureLabel } from "./checkFailures";
 import { statusLabels, type NodeState } from "./graph-state";
 import { LiveOutput } from "./LiveOutput";
 import { RunChain } from "./RunChain";
@@ -54,7 +55,10 @@ function describeEvent(event: RuntimeEvent, graph: WorkflowGraph) {
       if (event.data.passed === false) return { title: label, detail: detail ?? "Changes requested", icon: RotateCcw, tone: "warn" };
       return { title: label, detail: detail ?? "Completed", icon: Check, tone: "success" };
     case "node.retry": return { title: `${label} will retry`, detail, icon: RotateCcw, tone: "warn" };
-    case "node.failed": return { title: `${label} failed`, detail, icon: X, tone: "failed" };
+    case "node.failed": {
+      const failure = checkFailureLabel(event.data.diagnostic);
+      return { title: `${label} failed`, detail: [detail, failure].filter(Boolean).join(" · ") || undefined, icon: X, tone: "failed" };
+    }
     case "god_mode.recovery": return { title: "God mode continued", detail: [textValue(event.data.action), textValue(event.data.run_id)?.slice(0, 8)].filter(Boolean).join(" · "), icon: RotateCcw, tone: "success" };
     case "god_mode.stopped": return { title: "God mode stopped", detail, icon: X, tone: "warn" };
     case "super_god_mode.input_requested": return { title: "Human input needed", detail: textValue(event.data.question) ?? detail, icon: LockKeyhole, tone: "warn" };

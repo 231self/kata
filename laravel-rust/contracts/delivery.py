@@ -222,6 +222,7 @@ if data['node']=='supervisor':
         assert d['candidate']==data['candidate'] and d['stage']=='checks' and d['check']=='candidate'
         assert d['category']=='code' and d['exit_code']==1 and not d['timed_out']
         assert [s['kind'] for s in d['signals']]==['test_failed','assertion_failed']
+        assert d['failures']==[{'test':'secret-vitest-name'}]
         assert not data['replay_available']
         decision['steps']=['Replace the broken colored test fixture message']
     elif first_repair:
@@ -929,10 +930,7 @@ def exercise(root):
             assert [a["status"] for a in run["approvals"]] == ["pending"]
         colored = request(supervised["colored-test"])
         assert colored["status"] == "waiting_approval", colored["error"]
-        assert all(
-            secret not in json.dumps(colored)
-            for secret in ("secret-vitest-name", "secret-assertion")
-        )
+        assert "secret-assertion" not in json.dumps(colored)
         failed_check = next(
             step
             for step in colored["steps"]
@@ -941,6 +939,9 @@ def exercise(root):
         assert [
             signal["kind"] for signal in failed_check["output"]["diagnostic"]["signals"]
         ] == ["test_failed", "assertion_failed"]
+        assert failed_check["output"]["diagnostic"]["failures"] == [
+            {"test": "secret-vitest-name"}
+        ]
         assert not any(
             event["kind"] == "super_god_mode.check_replayed"
             for event in colored["events"]

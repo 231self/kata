@@ -764,6 +764,9 @@ select {
 .feature-recovery { gap: 12px; padding: 16px; border-radius: 10px; }
 .feature-recovery h2 { font-size: 16px; line-height: 1.3; }
 .feature-recovery .feature-note strong { color: #314b40; }
+.check-failures { display: grid; gap: 4px; }
+.check-failures ul { display: grid; gap: 3px; margin: 0; padding-left: 18px; }
+.check-failures code { margin-left: 6px; color: #5e7569; font-size: 10px; overflow-wrap: anywhere; }
 .bugfix-preflight { align-items: flex-start; border-radius: 10px; padding: 10px 12px; }
 .bugfix-preflight > svg { margin-top: 1px; }
 .bugfix-retry-button { align-self: center; }
