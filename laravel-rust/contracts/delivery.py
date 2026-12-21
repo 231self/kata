@@ -367,6 +367,8 @@ def exercise(root):
     production = dict(env, APP_ENV="production", APP_DEBUG="false")
     with server(production):
         request("/api/runs", 503)
+    with server(dict(production, KATA_LOCAL_NO_AUTH="true")):
+        assert isinstance(request("/api/runs"), list)
     with server(
         dict(
             production,

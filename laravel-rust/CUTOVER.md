@@ -149,6 +149,8 @@ python3 -c 'import base64,getpass,hashlib; print(hashlib.sha256(base64.b64encode
 
 Sign in as `kata`. The reviewer name is an audit label within this single
 operator account. Rotate the password by updating the digest and restarting.
+For a loopback-only local server, leave `KATA_OPERATOR_AUTH_SHA256` unset and
+set `KATA_LOCAL_NO_AUTH=true`; any configured digest still takes precedence.
 Keep the registry and discovery files outside checkouts.
 The registry supplies `checkout`, `base_branch`, `name`, `github_repo`,
 `allowed_paths`, `check_image` and `checks`. For browser-registered workspaces,
