@@ -86,7 +86,8 @@ For local `jj:@-` apply or commit, start with a clean, undescribed working copy 
 Super God Mode adds a bounded supervisor to the repair loop. It remains read-only while inspecting the candidate and failure evidence; a separate repair worker applies changes inside the isolated candidate. Required checks, independent acceptance and maintainability reviews, and the human approval gate always rerun on every changed candidate.
 
 - **Actionable recovery:** the supervisor can route failed checks or review findings to a focused repair plan, including missing behavioral tests and verification of disputed reviewer assumptions.
-- **Check diagnostics:** failures are classified into safe allowlisted signals with up to five bounded failing-test names and safe relative test paths, without storing raw logs, assertion values, compiler messages, or credentials in run state. Recognized TypeScript errors and colored test-runner failures remain actionable.
+- **Check diagnostics:** failures are classified into safe allowlisted signals with up to five bounded failing-test names and safe relative test paths. When a trusted reproduction recipe is configured, Super God Mode reruns the reported test file against the exact candidate in the offline sandbox and records allowlisted error classes, source locations, and redacted assertion shapes. Raw logs, unbounded assertion messages, stack content, environment values, compiler messages, and credentials never enter run state. Recognized TypeScript errors and colored test-runner failures remain actionable.
+- **Targeted reproduction:** a failing check with a configured `reproduce` recipe gets up to two focused reruns per run. A rerun that identifies a new concrete failure can continue the same run within the repair budget; persistent or inconclusive reruns keep the stop rule. Full checks, both independent reviews, and human approval always run unmodified on every candidate.
 - **Malformed replies:** empty, truncated, or invalid planner, implementer, repair, review, and supervisor replies get one bounded correction with a static reason. They never grant extra tools, commands, network access, or permissions.
 - **Diagnostic replay:** one candidate-bound `replay_check` is allowed for an inconclusive candidate check. A replay never authorizes delivery; all checks, reviews, and approval still run on the candidate.
 - **Human input:** when safe progress needs an operator choice or context, or when a configured check reports infrastructure unavailable, the run pauses as `needs_human_input` with a specific question. Submitting an actor and answer through the dashboard or `POST /api/runs/{id}/input` resumes the same run without discarding its candidate, checks, or reviews.
@@ -122,6 +123,20 @@ A project may also declare a reproducible check-image recipe. Kata verifies the 
 The build is host preparation and uses locked inputs. Check execution itself is always isolated: the container runs offline with a read-only root filesystem, no network, no extra capabilities, and an unprivileged user. Projects without a `check_image` recipe still require their configured image to be prepared externally.
 
 Bugfix runs a project-defined regression command from the contract. Define `bugfix.argv` with a `{test}` placeholder and optional protected `integrity` hashes; the same command must fail on the parent candidate and pass after the fix. No language-specific test runner is assumed.
+
+A candidate check may also define an optional targeted reproduction recipe. Kata selects a reported failing test file from the candidate, validates that it is under one of the configured roots, and runs the trusted recipe in the same offline sandbox with the `{test}` placeholder replaced by that path. The recipe should emit structured JSON test-runner output (for example Vitest `--reporter=json`); arbitrary output is discarded as inconclusive.
+
+```json
+{
+  "name": "frontend checks",
+  "argv": ["sh", "-ec", "cd frontend && bun run test && bun run build"],
+  "reproduce": {
+    "argv": ["sh", "-ec", "cd frontend && bunx vitest run --reporter=json \"$@\"", "kata-reproduce", "{test}"],
+    "timeout": 120,
+    "roots": ["frontend/tests"]
+  }
+}
+```
 
 See [feature delivery](docs/features.md), [deployment and recovery](laravel-rust/CUTOVER.md), and the [Laravel Rust foundation notes](laravel-rust/README.foundation.md) for registry, discovery, runner, jj handoff, and recovery details.
 

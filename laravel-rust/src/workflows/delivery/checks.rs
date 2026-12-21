@@ -73,11 +73,129 @@ pub(super) fn eligible(record: &Value) -> bool {
 
 pub(super) fn same_blocker(previous: &Value, current: &Value) -> bool {
     // A different candidate or a different line number must not reset the stop budget.
-    if previous["node"] == "checks" && current["node"] == "checks" {
-        previous["error"] == current["error"] && previous["diagnostic"]["check"] == current["diagnostic"]["check"]
-    } else {
-        previous == current
+    if previous["node"] != "checks" || current["node"] != "checks" {
+        return previous == current;
     }
+    if previous["error"] != current["error"] || previous["diagnostic"]["check"] != current["diagnostic"]["check"] {
+        return false;
+    }
+    let current_reproduction = current["diagnostic"]["reproduction"].is_object();
+    let previous_reproduction = reproduction_signature(&previous["diagnostic"]);
+    let current_signature = reproduction_signature(&current["diagnostic"]);
+    if current_reproduction {
+        // An inconclusive or passing focused rerun does not establish a new actionable failure.
+        if current_signature.is_none() {
+            return true;
+        }
+        if let (Some(prior), Some(now)) = (previous_reproduction, current_signature.as_ref()) {
+            return &prior == now;
+        }
+    }
+    match (
+        failure_signature(&previous["diagnostic"]),
+        failure_signature(&current["diagnostic"]),
+    ) {
+        (Some(prior), Some(now)) => prior == now,
+        _ => true,
+    }
+}
+
+fn failure_signature(diagnostic: &Value) -> Option<Vec<String>> {
+    failure_keys(diagnostic["failures"].as_array()?)
+}
+
+fn reproduction_signature(diagnostic: &Value) -> Option<Vec<String>> {
+    failure_keys(diagnostic["reproduction"]["failures"].as_array()?)
+}
+
+fn failure_keys(failures: &[Value]) -> Option<Vec<String>> {
+    let mut keys = failures
+        .iter()
+        .filter_map(|failure| {
+            let test = failure["test"].as_str()?;
+            let file = failure["file"].as_str().unwrap_or("");
+            let class = failure["error_class"].as_str().unwrap_or("");
+            let location = failure["location"]["path"].as_str().unwrap_or("");
+            let assertion = match failure.get("assertion") {
+                Some(value) if !value.is_null() => value.to_string(),
+                _ => String::new(),
+            };
+            Some(format!("{file}\x1f{test}\x1f{class}\x1f{location}\x1f{assertion}"))
+        })
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys.dedup();
+    (!keys.is_empty()).then_some(keys)
+}
+
+const TARGETED_REPRODUCTION_BUDGET: u64 = 2;
+
+pub(super) fn targeted(
+    record: &mut Value,
+    project: &Value,
+    check: &Value,
+    exported: &Path,
+    detail: &Value,
+    revision: &str,
+) -> Result<Option<Value>> {
+    let Some(recipe) = check.get("reproduce").filter(|value| value.is_object()) else {
+        return Ok(None);
+    };
+    let used = record["_targeted_reproductions"].as_u64().unwrap_or(0);
+    if used >= TARGETED_REPRODUCTION_BUDGET {
+        return Ok(None);
+    }
+    let roots = array(&recipe["roots"])?.iter().map(text).collect::<Result<Vec<_>>>()?;
+    let Some(failures) = detail["failures"].as_array() else {
+        return Ok(None);
+    };
+    let Some(target) = failures
+        .iter()
+        .filter_map(|failure| failure["file"].as_str())
+        .find(|path| valid_target(path, &roots, exported))
+    else {
+        return Ok(None);
+    };
+    record["_targeted_reproductions"] = json!(used + 1);
+    let args = array(&recipe["argv"])?
+        .iter()
+        .map(text)
+        .map(|arg| arg.map(|value| value.replace("{test}", &target)))
+        .collect::<Result<Vec<_>>>()?;
+    let argv = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let timeout = recipe["timeout"].as_u64().unwrap_or(120);
+    let mut reproduction =
+        crate::repository::diagnostics::reproduce(text(&project["check_image"])?, exported, &argv, timeout, &target);
+    reproduction["check"] = check["name"].clone();
+    reproduction["candidate"] = json!(revision);
+    reproduction["target"] = json!(target);
+    reproduction["budget_used"] = json!(used + 1);
+    reproduction["budget"] = json!(TARGETED_REPRODUCTION_BUDGET);
+    Ok(Some(reproduction))
+}
+
+fn valid_target(path: &str, roots: &[&str], exported: &Path) -> bool {
+    if path.is_empty()
+        || path.len() > 180
+        || path.starts_with('/')
+        || !path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"./_-".contains(&byte))
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    let allowed = roots.iter().any(|root| {
+        let root = root.trim_end_matches('/');
+        path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+    });
+    allowed
+        && exported
+            .join(path)
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
 pub(super) fn configured(project: &Value, contract: &Value, stage: &str) -> Result<Vec<Value>> {
@@ -159,5 +277,46 @@ mod tests {
         record["candidate"] = json!("a");
         record["_last_failure"]["node"] = json!("baseline");
         assert!(!eligible(&record));
+    }
+
+    #[test]
+    fn structured_failure_changes_reset_blockers_but_inconclusive_does_not() {
+        let failure = |failures: Value| {
+            json!({
+                "node": "checks",
+                "error": "Offline check failed",
+                "diagnostic": {
+                    "check": "candidate",
+                    "failures": failures,
+                }
+            })
+        };
+        let reproduced = |failures: Value| {
+            let mut value = failure(failures.clone());
+            value["diagnostic"]["reproduction"] = json!({"status": "failed", "failures": failures});
+            value
+        };
+        let assertion = |expected: &str, received: &str| {
+            json!([{
+                "test": "native recording > uses recording.wav",
+                "file": "tests/structure.test.tsx",
+                "error_class": "AssertionError",
+                "assertion": {
+                    "kind": "value_mismatch",
+                    "expected": {"type": "string", "value": expected},
+                    "received": {"type": "string", "value": received}
+                }
+            }])
+        };
+        let first = reproduced(assertion("recording.wav", "blob"));
+        assert!(same_blocker(&first, &first.clone()));
+        assert!(!same_blocker(
+            &first,
+            &reproduced(assertion("recording.wav", "recording.wav"))
+        ));
+        let mut inconclusive = failure(json!([]));
+        inconclusive["diagnostic"]["reproduction"] = json!({"status": "inconclusive", "failures": []});
+        assert!(same_blocker(&first, &inconclusive));
+        assert!(same_blocker(&first, &reproduced(assertion("recording.wav", "blob"))));
     }
 }

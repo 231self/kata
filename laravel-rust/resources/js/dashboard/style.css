@@ -767,6 +767,7 @@ select {
 .check-failures { display: grid; gap: 4px; }
 .check-failures ul { display: grid; gap: 3px; margin: 0; padding-left: 18px; }
 .check-failures code { margin-left: 6px; color: #5e7569; font-size: 10px; overflow-wrap: anywhere; }
+.check-failures small { display: block; margin-top: 2px; color: #5e7569; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
 .bugfix-preflight { align-items: flex-start; border-radius: 10px; padding: 10px 12px; }
 .bugfix-preflight > svg { margin-top: 1px; }
 .bugfix-retry-button { align-self: center; }
