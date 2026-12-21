@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type FeatureOutcome } from "./api";
+import { ReadableText } from "./ReadableText";
 
 const requirementLabels = { verified: "Verified", blocked: "Blocked", not_verified: "Not verified" };
 const fileLabels: Record<string, string> = { A: "Added", M: "Modified", D: "Deleted", R: "Renamed", C: "Copied", T: "Type changed" };
@@ -46,10 +47,11 @@ export function RunOutcome({ runId, updatedAt, onArtifact }: {
       {!requirements.length && <p className="feature-note">No requirements were saved for this run.</p>}
       <ul className="outcome-requirements">
         {requirements.map(({ id, name, status, findings }) => <li key={id}>
-          <div className="outcome-requirement-title">
-            <code>{id}</code> <strong>{name}</strong>
+          <div className="outcome-requirement-meta">
+            <code>{id}</code>
             <span className={`outcome-status outcome-${status}`}>{requirementLabels[status]}</span>
           </div>
+          <ReadableText text={name} className="outcome-requirement-copy" />
           {findings.length > 0 && <details>
             <summary>{findings.length} review {findings.length === 1 ? "finding" : "findings"}</summary>
             <ul>{findings.map(({ reviewer, path, line, message }, index) => <li key={index}>

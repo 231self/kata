@@ -23,6 +23,14 @@ function nodeLabel(graph: WorkflowGraph, id: string | null | undefined) {
   return id ? graph.nodes[id]?.label || id : "Workflow";
 }
 
+function artifactLabel(artifact: Artifact | undefined, fallback: string) {
+  if (!artifact) return fallback.slice(0, 8);
+  if (artifact.node_id === "outcome_review") return "Feature outcome review";
+  if (artifact.kind === "feature-review-route") return "Review routing evidence";
+  const label = artifact.name.replaceAll("_", " ").trim();
+  return label ? label[0].toUpperCase() + label.slice(1) : artifact.id.slice(0, 8);
+}
+
 function fieldText(event: RuntimeEvent) {
   const detail = event.data.detail ?? event.data.error ?? event.data.finding ?? event.data.message ?? event.data.summary;
   if (typeof detail === "string") return detail;
@@ -79,9 +87,11 @@ function TraceFeed({ graph, events }: { graph: WorkflowGraph; events: RuntimeEve
       {[...events].reverse().map((event) => {
         const { title, detail, icon: Icon, tone } = describeEvent(event, graph);
         return (
-          <li key={event.id}>
+          <li key={event.id} className={tone ? `trace-${tone}` : undefined}>
             <div className={`trace-icon tone-${tone ?? "default"}`}><Icon size={13} /></div>
-            <div className="trace-text"><strong>{title}</strong>{detail && <small>{detail}</small>}</div>
+            <div className={`trace-text${detail && detail.length > 90 ? " has-long-detail" : ""}`}>
+              <strong>{title}</strong>{detail && <small>{detail}</small>}
+            </div>
             <time dateTime={event.created_at} title={new Date(event.created_at).toLocaleString()}>{timeLabel(event.created_at)}</time>
           </li>
         );
@@ -202,7 +212,7 @@ function ApprovalForm({ approval, runId, artifacts, prAvailable, patchOnly, onDe
       <div className="approval-evidence">
         {approval.artifact_ids.map((id) => (
           <button key={id} type="button" onClick={() => onArtifact(id)}>
-            <GitCommitHorizontal size={13} /> {artifacts.find((artifact) => artifact.id === id)?.name ?? id.slice(0, 8)}
+            <GitCommitHorizontal size={13} /> {artifactLabel(artifacts.find((artifact) => artifact.id === id), id)}
             <ArrowUpRight size={12} />
           </button>
         ))}
@@ -275,7 +285,7 @@ function ArtifactDetails({ artifact, artifacts, discarded, onArtifact }: {
           {artifact.parent_ids.map((id) => (
             <li key={id}>
               <button type="button" onClick={() => onArtifact(id)}>
-                <GitCommitHorizontal size={14} />{artifacts.find((parent) => parent.id === id)?.name ?? id}
+                <GitCommitHorizontal size={14} />{artifactLabel(artifacts.find((parent) => parent.id === id), id)}
               </button>
             </li>
           ))}
@@ -413,7 +423,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
           {selected && <p className="feature-note artifacts-scope">Showing artifacts from all steps in this run.</p>}
           {active && <div className="active-artifact" ref={artifactDetails} tabIndex={-1}>
             <div className="artifact-heading">
-              <h3>{active.name}</h3>
+              <h3>{artifactLabel(active, active.id)}</h3>
               <button type="button" aria-label="Close artifact details" onClick={() => setActiveArtifact(null)}><X size={15} /></button>
             </div>
             <ArtifactDetails artifact={active} artifacts={artifacts} discarded={discarded} onArtifact={openArtifact} />
@@ -421,9 +431,9 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
           {listedArtifacts.length ? <ul className="artifact-list">
             {listedArtifacts.map((artifact) => (
               <li key={artifact.id}>
-                <button type="button" aria-label={artifact.name} aria-pressed={activeArtifact === artifact.id}
+                <button type="button" aria-label={artifactLabel(artifact, artifact.id)} aria-pressed={activeArtifact === artifact.id}
                   onClick={() => setActiveArtifact(artifact.id)}>
-                  <Box size={15} /><span><strong>{artifact.name}</strong><small>{artifact.kind.replaceAll("_", " ")}</small></span>
+                  <Box size={15} /><span><strong>{artifactLabel(artifact, artifact.id)}</strong><small>{artifact.kind.replaceAll("_", " ")}</small></span>
                   <ArrowRight size={14} />
                 </button>
               </li>

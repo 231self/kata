@@ -69,7 +69,7 @@ export function LiveOutput({ runId, graph, selectedStep }: {
       <label>Task <select aria-label="Task" value={step} onChange={(event) => setStep(event.target.value)}>
         <option value="">All tasks</option>
         {[...steps].map(([id, node]) => <option key={id} value={id}>
-          {graph.nodes[node]?.label ?? node} · {id}
+          {graph.nodes[node]?.label ?? node.replaceAll("_", " ")} · {id.slice(0, 8)}
         </option>)}
       </select></label>
       <label><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} /> Follow</label>
@@ -79,7 +79,7 @@ export function LiveOutput({ runId, graph, selectedStep }: {
     {visible.length ? <ol ref={list} className="live-output-events" aria-label="Recent runner activity">
       {visible.map((event) => <li key={event.cursor}>
         <time dateTime={event.created_at}>{new Date(event.created_at).toLocaleTimeString()}</time>
-        <strong>{graph.nodes[event.node_id]?.label ?? event.node_id}</strong>
+        <strong>{graph.nodes[event.node_id]?.label ?? event.node_id.replaceAll("_", " ")}</strong>
         <span>{eventLabels[event.kind] ?? "Runner activity"}{event.tool ? ` · ${event.tool}` : ""}</span>
         <small>{runnerLabels[event.runner] ?? event.runner} · attempt {event.attempt} · call {event.session}</small>
       </li>)}

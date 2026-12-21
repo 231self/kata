@@ -5,7 +5,7 @@ import {
   api, handoffLabels, runnerLabels, runLabels,
   type RunHistoryEntry, type RunStatus,
 } from "./api";
-import { runDisplayTitle } from "./runTitle";
+import { runDisplayTitle, runHeading } from "./runTitle";
 
 const deletableStatuses = new Set<RunStatus>(["succeeded", "failed", "rejected", "stopped"]);
 
@@ -302,7 +302,7 @@ export function RunHistory({ entries, loading, currentRunId, onSelect, onClose, 
                             aria-label={`Open run ${entry.id.slice(0, 8)}`}>
                             <span className="history-topline">
                               <span className={`run-status status-${entry.status}`}><i />{runLabels[entry.status]}</span>
-                              <strong>{runDisplayTitle(entry)}</strong>
+                              <strong title={runDisplayTitle(entry)}>{runHeading(entry)}</strong>
                               <code>{entry.id.slice(0, 8)}</code>
                               {entry.id === currentRunId && <em className="history-current">Viewing</em>}
                             </span>

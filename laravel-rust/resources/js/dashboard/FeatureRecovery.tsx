@@ -220,7 +220,10 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
       </div>
       <button className="button primary" type="button" onClick={() => onRetry(godChild.run_id as string)}>Open continuation</button>
     </div>}
-    {typeof godStopped === "string" && <p className="feature-note">God mode stopped: {godStopped}</p>}
+    {typeof godStopped === "string" && <div className="recovery-notice" role="status">
+      <AlertTriangle size={16} />
+      <span><strong>God mode stopped:</strong> {godStopped}</span>
+    </div>}
     {canStartBugfix && <>
       <button type="button" className="bugfix-launcher" onClick={() => {
         setError(null);
