@@ -45,7 +45,21 @@ fn docker_check_is_bounded_and_redirects_tool_state_to_scratch() {
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let docker = bin.join("docker");
-    fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$*\" | grep -q 'HOME=/check-output/home' || exit 20\nprintf '%010000d' 0\nprintf '%010000d' 0 >&2\n").unwrap();
+    fs::write(
+        &docker,
+        r#"#!/bin/sh
+set -eu
+require_arg() { printf '%s\n' "$@" | grep -Fxq -- "$expected"; }
+for expected in 'HOME=/check-output/home' '65534:65534' \
+    '/check-output:rw,exec,nosuid,size=4g,mode=0700,uid=65534,gid=65534' \
+    '/workspace:rw,exec,nosuid,size=2g,mode=0700,uid=65534,gid=65534'; do
+    require_arg "$@"
+done
+printf '%010000d' 0
+printf '%010000d' 0 >&2
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
     let checkout = root.join("checkout");
     fs::create_dir_all(&checkout).unwrap();
