@@ -10,12 +10,33 @@ pub(crate) fn check(image: &str, checkout: &Path, argv: &[&str], seconds: u64, f
     }
 }
 
+fn plain(line: &str) -> String {
+    let mut output = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            output.push(' ');
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
+
 fn summary(code: Option<i32>, timeout: bool, streams: [&[u8]; 2], files: &Value) -> Value {
     let mut signals = Vec::new();
     let mut infrastructure = matches!(code, None | Some(125..=127 | 137 | 143));
     for stream in streams {
         for bytes in stream.split(|b| *b == b'\n') {
             let Ok(line) = std::str::from_utf8(bytes) else { continue };
+            let line = plain(line);
+            let line = line.trim();
             if line.contains("No space left on device")
                 || line.contains("Cannot connect to the Docker daemon")
                 || line.contains("JavaScript heap out of memory")
@@ -24,7 +45,7 @@ fn summary(code: Option<i32>, timeout: bool, streams: [&[u8]; 2], files: &Value)
                 infrastructure = true;
             }
             if signals.len() < 4
-                && let Some(signal) = classify(line.trim(), files)
+                && let Some(signal) = classify(line, files)
                 && !signals.contains(&signal)
             {
                 signals.push(signal);
@@ -79,7 +100,12 @@ fn classify(line: &str, files: &Value) -> Option<Value> {
     }
     let kind = if line.starts_with("AssertionError") || line.starts_with("E   AssertionError") {
         "assertion_failed"
-    } else if line.starts_with("FAIL ") || line.starts_with("FAILED ") || line.starts_with("test result: FAILED") {
+    } else if line.starts_with("FAIL ")
+        || line.starts_with("FAILED ")
+        || line.starts_with("test result: FAILED")
+        || line.starts_with("× ")
+        || line.starts_with("✗ ")
+    {
         "test_failed"
     } else if line.starts_with("SyntaxError:") {
         "syntax_error"
@@ -119,5 +145,11 @@ mod tests {
             summary(Some(1), false, [log, b"No space left on device"], &files)["category"],
             "infrastructure"
         );
+        let colored = b"\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m secret-test-name\n\x1b[31m \x1b[31m\xe2\x9c\x97 secret-test-name\x1b[39m\n\x1b[31m\x1b[1mAssertionError\x1b[22m: secret-value";
+        let vitest = summary(Some(1), false, [colored, b""], &files);
+        assert_eq!(vitest["category"], "code");
+        assert_eq!(vitest["signals"][0]["kind"], "test_failed");
+        assert!(vitest["signals"].as_array().unwrap().len() <= 4);
+        assert!(!vitest.to_string().contains("secret"));
     }
 }
