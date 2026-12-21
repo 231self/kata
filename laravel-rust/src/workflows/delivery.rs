@@ -787,6 +787,40 @@ impl Scratch {
 }
 
 #[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn role_defaults_and_overrides_include_effort() {
+        let config = json!({"models":{
+            "plan":{"model":"astra","effort":"medium"},
+            "implement":{"model":"sol","effort":"high"},
+            "repair":"astra"
+        }});
+        assert_eq!(
+            pi_model(&config, &json!({"model":null}), "implement").unwrap(),
+            ("sol", Some("high"))
+        );
+        assert_eq!(
+            pi_model(&config, &json!({"model":null}), "repair").unwrap(),
+            ("astra", None)
+        );
+        assert_eq!(
+            pi_model(&config, &json!({"model":null}), "supervisor").unwrap(),
+            ("astra", Some("medium"))
+        );
+        assert_eq!(
+            pi_model(&config, &json!({"model":null}), "reproduce").unwrap(),
+            ("sol", Some("high"))
+        );
+        assert_eq!(
+            pi_model(&config, &json!({"model":{"model":"other","effort":"low"}}), "implement").unwrap(),
+            ("other", Some("low"))
+        );
+    }
+}
+
+#[cfg(test)]
 mod checkout_tests {
     use super::*;
 
@@ -996,24 +1030,41 @@ impl Drop for CommandContainer {
     }
 }
 
+fn configured_model<'a>(config: &'a Value, role: &str) -> (Option<&'a str>, Option<&'a str>) {
+    let configured = &config["models"][role];
+    (
+        configured["model"].as_str().or_else(|| configured.as_str()),
+        configured["effort"].as_str(),
+    )
+}
+
+fn pi_model<'a>(config: &'a Value, request: &'a Value, node: &str) -> Result<(&'a str, Option<&'a str>)> {
+    let mut fallback = configured_model(config, node);
+    if fallback.0.is_none() {
+        let role = if node == "reproduce" {
+            "implement"
+        } else if matches!(node, "supervisor" | "suggest") {
+            "plan"
+        } else {
+            ""
+        };
+        if !role.is_empty() {
+            fallback = configured_model(config, role);
+        }
+    }
+    let model = request["model"]["model"]
+        .as_str()
+        .or(fallback.0)
+        .ok_or("Missing Pi model")?;
+    let effort = request["model"]["effort"].as_str().or(fallback.1);
+    Ok((model, effort))
+}
+
 fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
     let node = text(&request["node"])?;
     let edit = matches!(node, "implement" | "repair" | "reproduce");
     let docker = edit && request["execution"] == "docker";
-    let model = request["model"]["model"]
-        .as_str()
-        .or(config["models"][node].as_str())
-        .or_else(|| {
-            (node == "reproduce")
-                .then(|| config["models"]["implement"].as_str())
-                .flatten()
-        })
-        .or_else(|| {
-            matches!(node, "supervisor" | "suggest")
-                .then(|| config["models"]["plan"].as_str())
-                .flatten()
-        })
-        .ok_or("Missing Pi model")?;
+    let (model, effort) = pi_model(config, request, node)?;
     let executable = Path::new(text(&config["executable"])?);
     let guard = Path::new(text(&config[if docker { "docker_guard" } else { "guard" }])?);
     if !guard.is_absolute() || !guard.is_file() || !executable.is_absolute() {
@@ -1053,7 +1104,7 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
             "--model",
             model,
         ]);
-    if let Some(effort) = request["model"]["effort"].as_str() {
+    if let Some(effort) = effort {
         cmd.args(["--thinking", effort]);
     }
     let instruction = match node {
