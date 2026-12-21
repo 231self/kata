@@ -95,7 +95,7 @@
           },
           {
             "path": "laravel-rust/contracts/delivery.py",
-            "sha256": "46e920cbd8d93a02d0bd425724ae72aa561e13dff26481b26bf4f64cf5e06e36"
+            "sha256": "b9d6661548dbac0187f4dcb9da3d79a9120150c32a25d7356d2f1f42240c4ac3"
           },
           {
             "path": "laravel-rust/contracts/browser_server.py",

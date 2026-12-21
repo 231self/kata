@@ -118,6 +118,9 @@ mount=a[a.index('-v')+1]
 assert mount.endswith(':/source:ro')
 os.chdir(mount.split(':')[0])
 cmd=a[a.index('kata-check')+1:]
+if cmd==['python','-m','pytest','--version']:
+    print('pytest 8.0.0')
+    sys.exit(0)
 message=open('src/message').read().strip() if os.path.isfile('src/message') else ''
 if message.startswith('diag-'):
     from pathlib import Path
