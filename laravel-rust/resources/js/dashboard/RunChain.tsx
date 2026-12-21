@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, runLabels, type RunChainEntry } from "./api";
-import { runDisplayTitle } from "./runTitle";
+import { runDisplayTitle, runHeading } from "./runTitle";
 
 const strategyLabels: Record<string, string> = {
   direct: "Direct repair",
@@ -47,8 +47,8 @@ export function RunChain({ runId, updatedAt, onSelect }: {
         <div className="run-chain-copy">
           <div className="run-chain-title">
             <span className={`run-status status-${entry.status}`}><i />{runLabels[entry.status]}</span>
-            <strong>{runDisplayTitle(entry)}</strong>
-            <code>{entry.id.slice(0, 8)}</code>
+            <strong title={runDisplayTitle(entry)}>{runHeading(entry)}</strong>
+            <code title={entry.id}>{entry.id.slice(0, 8)}</code>
             {entry.id === runId && <em className="history-current">Viewing</em>}
           </div>
           <small>

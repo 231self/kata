@@ -73,9 +73,8 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
   const contractReady = currentContract?.status?.valid === true;
   const contractBlocker = !selectedId ? null :
     currentContract?.error ? `Project contract unavailable: ${currentContract.error}` :
-      !currentContract ? "Loading project contract…" :
-        !currentContract.status ? "Loading project contract…" :
-          !contractReady ? (currentContract.status.status === "missing" ? "Complete project onboarding before starting a feature." :
+      !currentContract || !currentContract.status ? null :
+        !contractReady ? (currentContract.status.status === "missing" ? "Complete project onboarding before starting a feature." :
             currentContract.status.status === "uncommitted" ? "Commit .kata/project.json to the project base before starting a feature." :
               "Fix the project contract errors before starting a feature.") : null;
   const runOptions = current?.options;
@@ -218,7 +217,7 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
         onChange={(event) => setSuperGodMode(event.target.checked)} />
         <span><strong>Super God Mode</strong> — includes God mode and adds a separate supervisor when repairs get stuck. It can change the repair plan within your approved scope.</span></label>
       <FeatureRoleModels flow={flow} runner={runner} available={runnable} nodeModels={nodeModels} onChange={onNodeModels} />
-      {importing ? <OpenSpecImport project={selected?.id} busy={!!busy}
+      {importing ? <OpenSpecImport project={selected?.id} busy={!!busy} contractReady={contractReady}
         launchBlocker={!selected ? (roots.length ? "Use Add workspace to select the Git checkout to change. Your requirement selection will be kept." :
           "No delivery workspace is configured. Open Add workspace to see how to enable the folder browser.") :
           !runnable ? "Select an available runner to start delivery." : workspaceBlocker ?? contractBlocker}

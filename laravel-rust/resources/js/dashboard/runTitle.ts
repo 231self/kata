@@ -6,6 +6,7 @@ type TitleSource = {
   title?: string | null;
   run_title?: string;
   graph_id?: string | null;
+  graph_name?: string | null;
   openspec_change?: string | null;
   lineage?: { kind: string } | null;
   god_attempts?: number;
@@ -17,6 +18,25 @@ type TitleSource = {
 function slug(value: string | null | undefined, fallback: string) {
   const result = (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   return result.slice(0, 80).replace(/-+$/g, "") || fallback;
+}
+
+export function runHeading(source: TitleSource): string {
+  const feature = source.inputs?._sdlc_feature;
+  const title = feature?.spec?.title?.trim() || source.title?.trim();
+  if (title) return title;
+  const raw = source.run_title?.trim();
+  if (raw) {
+    const parts = raw.split("/");
+    const storedTitle = parts.slice(1, -2).join("/").trim();
+    if (storedTitle) return storedTitle;
+    if (parts.length === 1) return raw;
+  }
+  return source.graph_name || source.graph_id || "Workflow run";
+}
+
+export function runProjectName(source: TitleSource): string {
+  const feature = source.inputs?._sdlc_feature;
+  return feature?.project ?? source.project?.id ?? "local";
 }
 
 export function runDisplayTitle(source: TitleSource): string {

@@ -9,7 +9,7 @@ import { FeatureRecovery } from "./FeatureRecovery";
 import { FlowEditor } from "./FlowEditor";
 import { summarizeGraph } from "./graph-state";
 import { RunHistory } from "./RunHistory";
-import { runDisplayTitle } from "./runTitle";
+import { runDisplayTitle, runHeading, runProjectName } from "./runTitle";
 import { RunInspector } from "./RunInspector";
 import { NodeModelConfig, usesRunner } from "./NodeModelConfig";
 import { WorkflowCanvas } from "./WorkflowCanvas";
@@ -242,12 +242,14 @@ export function App() {
         <section className="overview" aria-label="Run controls">
           <div className="overview-copy">
             <div className="workflow-meta"><GitBranch size={14} />{graph ? `${graph.id} / v${graph.version}` : "Workflows"}
+              {current && <span>· {runProjectName(current.run)}</span>}
+              {current && <span className="run-meta-id" title={current.run.id}>· {current.run.id.slice(0, 8)}</span>}
               {runModel && <span title={runModel}>· MagenticBrain planner</span>}
               {runRunner && <span>· {runnerLabels[runRunner]} runner</span>}
               {flowPreview && <span>· Unsaved preview</span>}
             </div>
             <div className="overview-title">
-              <h1>{current ? runDisplayTitle(current.run) : graph?.name ?? "Workflow dashboard"}</h1>
+              <h1 title={current ? runDisplayTitle(current.run) : undefined}>{current ? runHeading(current.run) : graph?.name ?? "Workflow dashboard"}</h1>
               <span className={`run-status status-${status ?? "ready"}`} data-testid="run-status" aria-live="polite">
                 <i />{status ? runLabels[status] : runId ? "Loading run" : "Ready"}
               </span>

@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { Play } from "lucide-react";
 import { api, type OpenSpecChange, type OpenSpecSelection } from "./api";
 import { maxDocumentBytes, readOpenSpecDraft, writeOpenSpecDraft, type OpenSpecDraft } from "./openSpecDraft";
+import { ReadableText, readableTitle } from "./ReadableText";
 
 
 interface ImportActions {
   busy: boolean;
+  contractReady: boolean;
   launchBlocker: string | null;
   onLaunch: (selection: OpenSpecSelection) => void;
 }
@@ -26,7 +28,7 @@ export function OpenSpecImport({ project, ...actions }: ImportActions & { projec
   </div>;
 }
 
-function MarkdownImport({ busy, launchBlocker, onLaunch }: ImportActions) {
+function MarkdownImport({ busy, contractReady, launchBlocker, onLaunch }: ImportActions) {
   const [draft, setDraft] = useState(readOpenSpecDraft);
   const [restore] = useState(() => draft.digest ? draft : null);
   const [data, setData] = useState<OpenSpecChange | null>(null);
@@ -129,7 +131,7 @@ function MarkdownImport({ busy, launchBlocker, onLaunch }: ImportActions) {
       </fieldset>
     </form>
     {error && <p className="feature-note" role="alert">{error}</p>}
-    {data && <RequirementPicker key={data.digest} data={data} busy={busy} launchBlocker={launchBlocker}
+    {data && <RequirementPicker key={data.digest} data={data} busy={busy} contractReady={contractReady} launchBlocker={launchBlocker}
       initialPicked={draft.picked} onSelectionChange={(picked) => save({ ...draft, picked })}
       onPick={(requirements) => onLaunch({ change: "imported-spec", digest: data.digest, requirements, markdown })} />}
   </>;
@@ -172,7 +174,7 @@ function WorkspaceImport({ project, ...actions }: ImportActions & { project: str
   </>;
 }
 
-function WorkspaceRequirements({ project, change, busy, launchBlocker, onLaunch }: ImportActions & {
+function WorkspaceRequirements({ project, change, onLaunch, ...actions }: ImportActions & {
   project: string;
   change: string;
 }) {
@@ -191,24 +193,25 @@ function WorkspaceRequirements({ project, change, busy, launchBlocker, onLaunch 
 
   if (error) return <p className="feature-note" role="alert">{error}</p>;
   if (!data) return <p className="feature-note" role="status">Loading requirements…</p>;
-  return <RequirementPicker data={data} busy={busy} launchBlocker={launchBlocker}
+  return <RequirementPicker data={data} {...actions}
     onPick={(requirements) => onLaunch({ change, digest: data.digest, requirements })} />;
 }
 
-function RequirementPicker({ data, busy, launchBlocker, initialPicked = [], onSelectionChange, onPick }: Pick<ImportActions, "busy" | "launchBlocker"> & {
+function RequirementPicker({ data, busy, contractReady, launchBlocker, initialPicked = [], onSelectionChange, onPick }: Omit<ImportActions, "onLaunch"> & {
   data: OpenSpecChange;
   initialPicked?: number[];
   onSelectionChange?: (ids: number[]) => void;
   onPick: (ids: number[]) => void;
 }) {
   const [picked, setPicked] = useState(() => initialPicked.length === 1 && data.requirements.some((item) => item.id === initialPicked[0]) ? initialPicked : []);
+  const canLaunch = picked.length === 1 && !busy && contractReady && !launchBlocker;
   function select(ids: number[]) {
     setPicked(ids);
     onSelectionChange?.(ids);
   }
   return <form onSubmit={(event) => {
     event.preventDefault();
-    if (picked.length === 1 && !busy && !launchBlocker) onPick(picked);
+    if (canLaunch) onPick(picked);
   }}>
     <fieldset disabled={busy} className="openspec-requirements">
       <legend>Requirements to deliver</legend>
@@ -224,14 +227,15 @@ function RequirementPicker({ data, busy, launchBlocker, initialPicked = [], onSe
           return <li key={id}>
             <label><input type="checkbox" checked={checked} disabled={!checked && picked.length === 1}
               onChange={() => select(checked ? [] : [id])} />
-              {name} <span>{operation} · {path}</span>
+              <span className="requirement-title">{readableTitle(name)}</span>
+              <small>{operation} · {path}</small>
             </label>
-            <details><summary>View requirement</summary><pre>{markdown}</pre></details>
+            <details><summary>View requirement</summary><ReadableText text={markdown} className="requirement-preview" /></details>
           </li>;
         })}
       </ul>
       <div className="feature-intake-actions">
-        <button className="button primary" type="submit" disabled={!picked.length || !!launchBlocker || busy}
+        <button className="button primary" type="submit" disabled={!canLaunch}
           aria-describedby={launchBlocker ? "openspec-launch-blocker" : undefined}>
           <Play size={15} fill="currentColor" />{busy ? "Starting…" : "Start feature"}
         </button>
