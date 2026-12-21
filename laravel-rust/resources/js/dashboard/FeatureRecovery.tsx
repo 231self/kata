@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Bug, Check, ChevronRight, RefreshCw, Sparkles, X } from "lucide-react";
 import { api, runnerLabels, type ModelChoice, type Runner, type RunnerOption, type Snapshot } from "./api";
+import { checkFailures } from "./checkFailures";
 import { NodeModelConfig, usesRunner } from "./NodeModelConfig";
 
 type BugfixPreflightState =
@@ -73,6 +74,7 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const timedOut = last?.data.code === "runner_timeout";
   const authenticationFailed = last?.data.code === "runner_auth";
   const reason = typeof last?.data.error === "string" ? last.data.error : run.error;
+  const failedTests = checkFailures(last?.data.diagnostic);
   const step = nodeId ? run.graph.nodes[nodeId]?.label ?? nodeId : null;
   const canRetry = !!previous?.spec && !previous.resume && !previous.bugfix && "review_route" in run.graph.nodes;
   const autoChild = events.find(({ kind }) => kind === "bugfix.auto_launched")?.data.run_id;
@@ -177,6 +179,14 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
     <div>
       <h2>{step ? `${step} didn’t finish` : "Feature run failed"}</h2>
       {reason && <p className="feature-note"><strong>Reason:</strong> {reason}</p>}
+      {failedTests.length > 0 && <div className="feature-note check-failures">
+        <strong>{failedTests.length === 1 ? "Failing test" : "Failing tests"}:</strong>
+        <ul>
+          {failedTests.map((failure, index) => <li key={`${failure.test}-${index}`}>
+            {failure.test}{failure.file && <code>{failure.file}</code>}
+          </li>)}
+        </ul>
+      </div>}
       <p className="feature-note">{timedOut ? `${runnerLabels[originalRunner]} reached its time limit. Allow more time, try another runner, or narrow the requirements.` :
         authenticationFailed ? "Fix the runner’s sign-in on the host, or select a different runner before continuing." :
         "You can inspect the failed step, retry with another runner, or edit the saved requirements."}</p>

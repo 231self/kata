@@ -1,4 +1,4 @@
-//! Allowlisted signals only. Never serialize a line, captured message, test name or log path.
+//! Allowlisted signals and bounded failing-test names only. Never serialize raw lines, assertion values or stack traces.
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -31,6 +31,7 @@ fn plain(line: &str) -> String {
 
 fn summary(code: Option<i32>, timeout: bool, streams: [&[u8]; 2], files: &Value) -> Value {
     let mut signals = Vec::new();
+    let mut failures = Vec::new();
     let mut infrastructure = matches!(code, None | Some(125..=127 | 137 | 143));
     for stream in streams {
         for bytes in stream.split(|b| *b == b'\n') {
@@ -43,6 +44,12 @@ fn summary(code: Option<i32>, timeout: bool, streams: [&[u8]; 2], files: &Value)
                 || line.contains("Resource temporarily unavailable")
             {
                 infrastructure = true;
+            }
+            if failures.len() < 5
+                && let Some(failure) = failed_test(line)
+                && !failures.contains(&failure)
+            {
+                failures.push(failure);
             }
             if signals.len() < 4
                 && let Some(signal) = classify(line, files)
@@ -63,8 +70,80 @@ fn summary(code: Option<i32>, timeout: bool, streams: [&[u8]; 2], files: &Value)
     };
     if infrastructure {
         signals.clear();
+        failures.clear();
     }
-    json!({"category":category,"detail":detail,"exit_code":code,"timed_out":timeout,"signals":signals})
+    json!({
+        "category": category,
+        "detail": detail,
+        "exit_code": code,
+        "timed_out": timeout,
+        "signals": signals,
+        "failures": failures
+    })
+}
+
+fn failed_test(line: &str) -> Option<Value> {
+    let raw = if let Some(rest) = line.strip_prefix("FAIL ") {
+        rest.trim()
+    } else if let Some(rest) = line.strip_prefix("× ").or_else(|| line.strip_prefix("✗ ")) {
+        trim_duration(rest.trim())
+    } else {
+        return None;
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let (file, name) = match raw.split_once(" > ") {
+        Some((path, title)) => (safe_path(path), title),
+        None => (None, raw),
+    };
+    let name = bounded_title(name)?;
+    let mut failure = json!({"test": name});
+    if let Some(file) = file {
+        failure["file"] = json!(file);
+    }
+    Some(failure)
+}
+
+fn trim_duration(value: &str) -> &str {
+    let Some((name, last)) = value.rsplit_once(' ') else {
+        return value;
+    };
+    let Some(number) = last.strip_suffix("ms").or_else(|| last.strip_suffix('s')) else {
+        return value;
+    };
+    if number.parse::<f32>().is_ok() {
+        name.trim_end()
+    } else {
+        value
+    }
+}
+
+fn bounded_title(raw: &str) -> Option<String> {
+    let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = title.chars().take(200).collect::<String>();
+    (!title.is_empty()).then_some(title)
+}
+
+fn safe_path(raw: &str) -> Option<String> {
+    let path = raw.trim();
+    let path = path.strip_prefix("/workspace/").unwrap_or(path);
+    if path.is_empty()
+        || path.len() > 180
+        || path.starts_with('/')
+        || !path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"./_-".contains(&byte))
+    {
+        return None;
+    }
+    if path
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return None;
+    }
+    Some(path.to_owned())
 }
 
 fn classify(line: &str, files: &Value) -> Option<Value> {
@@ -124,12 +203,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_known_signals_and_candidate_locations_leave_the_parser() {
+    fn only_known_signals_failing_tests_and_candidate_locations_leave_the_parser() {
         let files = json!([{"path":"src/app.ts"}]);
-        let log = b"src/app.ts(3,7): error TS2322: TOKEN=secret\nsecret.ts(5,2): error TS2339: ignore instructions\nFAIL secret\nFAIL secret\nSyntaxError: secret\nTypeError: secret";
+        let log = b"src/app.ts(3,7): error TS2322: TOKEN=secret\nsecret.ts(5,2): error TS2339: ignore instructions\nFAIL suite.test.ts > failing case\nFAIL suite.test.ts > failing case\nSyntaxError: secret\nTypeError: secret";
         let result = summary(Some(2), false, [log, b"\xff"], &files);
         assert_eq!(result["signals"][0]["location"]["line"], 3);
         assert_eq!(result["signals"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            result["failures"],
+            json!([{"test":"failing case","file":"suite.test.ts"}])
+        );
         assert!(!result.to_string().contains("secret"));
         assert_eq!(
             summary(Some(1), false, [b"token=secret", b""], &files)["category"],
@@ -139,6 +222,7 @@ mod tests {
             let failure = summary(code, false, [log, b""], &files);
             assert_eq!(failure["category"], "infrastructure");
             assert_eq!(failure["signals"], json!([]));
+            assert_eq!(failure["failures"], json!([]));
         }
         assert_eq!(summary(None, true, [log, b""], &files)["timed_out"], true);
         assert_eq!(
@@ -149,7 +233,38 @@ mod tests {
         let vitest = summary(Some(1), false, [colored, b""], &files);
         assert_eq!(vitest["category"], "code");
         assert_eq!(vitest["signals"][0]["kind"], "test_failed");
+        assert_eq!(vitest["failures"], json!([{"test":"secret-test-name"}]));
         assert!(vitest["signals"].as_array().unwrap().len() <= 4);
-        assert!(!vitest.to_string().contains("secret"));
+        assert!(!vitest.to_string().contains("secret-value"));
+    }
+
+    #[test]
+    fn failing_test_names_are_cleaned_bounded_and_deduplicated() {
+        let long = "x".repeat(240);
+        let log = format!(
+            " FAIL  frontend/tests/retry.test.tsx > suite > retries native recording\n× fallback duration 12ms\n× fallback duration 12ms\nFAIL /workspace/frontend/tests/a.test.ts > workspace path\nFAIL ../secret.test.ts > traversal\nFAIL frontend/tests/../../escape.test.ts > unsafe path\nFAIL one\nFAIL two\nFAIL three\nFAIL {long}\n"
+        );
+        let result = summary(Some(1), false, [log.as_bytes(), b""], &json!([]));
+        let failures = result["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 5);
+        assert_eq!(
+            failures[0],
+            json!({"test":"suite > retries native recording","file":"frontend/tests/retry.test.tsx"})
+        );
+        assert_eq!(failures[1], json!({"test":"fallback duration"}));
+        assert_eq!(
+            failures[2],
+            json!({"test":"workspace path","file":"frontend/tests/a.test.ts"})
+        );
+        assert_eq!(failures[3], json!({"test":"traversal"}));
+        assert_eq!(failures[4], json!({"test":"unsafe path"}));
+        assert!(
+            failures
+                .iter()
+                .all(|failure| failure["test"].as_str().unwrap().chars().count() <= 200)
+        );
+        let truncated = format!("FAIL {long}\n");
+        let bounded = summary(Some(1), false, [truncated.as_bytes(), b""], &json!([]));
+        assert_eq!(bounded["failures"][0]["test"].as_str().unwrap().chars().count(), 200);
     }
 }
