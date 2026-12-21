@@ -12,7 +12,7 @@ export const statusLabels: Record<NodeStatus, string> = {
   running: "Running",
   complete: "Complete",
   finding: "Changes requested",
-  waiting: "Awaiting approval",
+  waiting: "Awaiting input",
   failed: "Failed",
   stopped: "Stopped",
 };
@@ -72,7 +72,7 @@ export function summarizeGraph(graph: WorkflowGraph, events: RuntimeEvent[]) {
     if (event.kind === "node.failed" || event.kind === "approval.expired" || event.kind === "approval.rejected") {
       state.status = "failed";
     }
-    if (event.kind === "approval.requested") state.status = "waiting";
+    if (event.kind === "approval.requested" || event.kind === "super_god_mode.input_requested") state.status = "waiting";
     if (event.kind === "approval.approved") state.status = "complete";
     if (event.kind === "approval.cancelled") state.status = "stopped";
   }

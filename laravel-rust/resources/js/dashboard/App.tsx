@@ -218,7 +218,7 @@ export function App() {
   const status = current?.run.status;
   const failedFeature = current?.run.mode === "feature" && status === "failed" ? current : undefined;
   const failedInput = failedFeature?.run.inputs?._sdlc_feature;
-  const canStop = !!status && ["queued", "running", "needs_decision", "waiting_approval"].includes(status);
+  const canStop = !!status && ["queued", "running", "needs_decision", "needs_human_input", "waiting_approval"].includes(status);
   const discarded = current?.events.some(({ kind }) => kind === "run.changes_discarded");
   const activeSteps = graph && state ? Object.entries(state.states)
     .flatMap(([id, nodeState]) => nodeState.status === "running" && graph.nodes[id].kind === "action" ? [graph.nodes[id].label] : []) : [];

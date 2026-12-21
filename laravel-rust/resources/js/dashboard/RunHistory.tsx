@@ -11,7 +11,7 @@ const deletableStatuses = new Set<RunStatus>(["succeeded", "failed", "rejected",
 
 const statusFilters: Array<{ id: string; label: string; statuses: RunStatus[] }> = [
   { id: "all", label: "All statuses", statuses: [] },
-  { id: "active", label: "Active or awaiting", statuses: ["queued", "running", "needs_decision", "waiting_approval", "stopping"] },
+  { id: "active", label: "Active or awaiting", statuses: ["queued", "running", "needs_decision", "needs_human_input", "waiting_approval", "stopping"] },
   { id: "succeeded", label: "Converged", statuses: ["succeeded"] },
   { id: "failed", label: "Failed or declined", statuses: ["failed", "rejected"] },
   { id: "stopped", label: "Stopped", statuses: ["stopped"] },

@@ -31,7 +31,10 @@ def fixture(root):
     (repo / ".kata").mkdir()
     (repo / "src").mkdir()
     (repo / "src/message").write_text("before\n")
-    (repo / "check").write_text("test -s src/message\n")
+    (repo / "check").write_text(
+        "test -s src/message || exit 1\n"
+        "if test -f src/test_message; then sh src/test_message; fi\n"
+    )
     change = repo / "docs/openspec/changes/message"
     spec = change / "specs/display/spec.md"
     spec.parent.mkdir(parents=True)
@@ -51,7 +54,7 @@ def fixture(root):
         "stack": {"name": "test", "root": "."},
         "definition_of_done": {"require": ["Verify the message"]},
         "architecture": {"domain": ["src"]},
-        "slicing": {"requirements_per_run": 1, "max_changed_files": 1},
+        "slicing": {"requirements_per_run": 1, "max_changed_files": 2},
         "checks": {
             "candidate_only": [
                 {"name": "candidate", "argv": ["sh", "check"], "integrity": [protected]}
@@ -136,14 +139,39 @@ if title=='stop-active' and data['node']=='implement':
         time.sleep(.02)
     else: sys.exit(1)
 patch = 'diff --git a/src/message b/src/message\n--- a/src/message\n+++ b/src/message\n@@ -1 +1 @@\n-before\n+after\n'
-if title in ('repair','supervised','proposal','stale-plan','repeat') and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
+if title=='retry-implement' and data['node']=='implement' and not data.get('retry_reason'):
+    print(json.dumps({'patch':''}))
+    sys.exit()
+if title=='retry-plan' and data['node']=='plan' and not data.get('retry_reason'):
+    print(json.dumps({'plan':''}))
+    sys.exit()
+if title=='retry-review' and data['node'] in ('acceptance','maintainability') and not data.get('retry_reason'):
+    print('{"candidate":')
+    sys.exit()
+if title in ('repair','supervised','proposal','stale-plan','repeat','needs-human','retry-supervisor-json') and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
 if title.startswith('diag-') and data['node']=='implement':
     patch=patch.replace('+after', '+partial' if title=='diag-recover' else '+'+title)
 first_repair = title=='diag-recover' and data['failure'] and data['failure']['node']=='review_route'
 if data['node']=='supervisor':
+    if title=='retry-supervisor-json' and not data.get('decision_error'):
+        print('{"action":"recover"')
+        sys.exit()
     decision=dict(action='recover',diagnosis='Incomplete',candidate=data['candidate'],steps=['Complete message'],verification='Check message')
-    if first_repair:
+    if title=='needs-human':
+        if not data.get('human_inputs'):
+            decision=dict(action='needs_human',diagnosis='Choice needed',question='Should the message be finalized?')
+        else:
+            assert data['human_inputs'][-1]['answer']=='Yes, complete it'
+            decision['steps']=['Complete message using the operator answer']
+    elif first_repair:
         assert len(data['failure']['diagnostic']['findings'])==2 and not data['replay_available']
+        if not data.get('decision_error'):
+            decision=dict(action='stop',diagnosis='Missing behavioral test; reviewer claims message is empty',candidate='ignored')
+        else:
+            decision['steps']=['Test the actual message before assuming it is empty']
+    elif title=='safety-stop':
+        assert not data.get('decision_error')
+        decision=dict(action='stop',diagnosis='Would require credentials',blocker='safety')
     elif title.startswith('diag-'):
         d=data['failure']['diagnostic']
         assert d['candidate']==data['candidate'] and d['stage']=='checks' and d['check']=='candidate'
@@ -165,16 +193,22 @@ if title=='supervised' and data['node']=='repair': assert data['supervisor_plan'
 if title=='repeat' and data['node']=='repair': patch=patch.replace('+after','+partial2')
 if title=='interrupted': patch=patch.replace('+after','+interrupted')
 if data['node']=='repair' and first_repair:
-    assert data['supervisor_plan']['steps']==['Complete message']
+    assert data['supervisor_plan']['steps']==['Test the actual message before assuming it is empty']
     patch=patch.replace('+after','+diag-recover')
+elif title=='needs-human' and data['node']=='repair':
+    assert data['supervisor_plan']['steps']==['Complete message using the operator answer']
+    assert data['human_inputs'][-1]['answer']=='Yes, complete it'
 elif data['node']=='repair' and title.startswith('diag-'):
     assert data['supervisor_plan']['steps']==['Fix assignment']
     assert data['failure']['diagnostic']['signals'][0]['kind']=='type_assignment'
     if title=='diag-persistent': patch=patch.replace('+after','+diag-persistent2')
 elif data['node'] == 'repair': assert data['failure']['diagnostic']['findings'] == ['Message incomplete']
 passed = data['node']=='maintainability' or (title!='block' and '+partial' not in (data['patch'] or ''))
-if title=='diag-recover' and '+partial' in (data['patch'] or ''): passed=False
+if title=='diag-recover' and data['node']=='repair':
+    patch+='diff --git a/src/test_message b/src/test_message\nnew file mode 100644\n--- /dev/null\n+++ b/src/test_message\n@@ -0,0 +1 @@\n+test "$(cat src/message)" = after\n'
+if title in ('diag-recover','safety-stop') and 'b/src/test_message' not in (data['patch'] or ''): passed=False
 finding='Missing coverage' if data['node']=='maintainability' and title=='diag-recover' else 'Message incomplete'
+if title=='diag-recover' and data['node']=='acceptance': finding='Message is empty; add a behavioral test'
 print(json.dumps({'plan':'Update message','patch':patch,
     'candidate':'wrong' if title=='wrong' else data['candidate'],'reviewer':data['node'],
     'passed':passed,'findings':[] if passed and title!='inconsistent' else [finding]}))
@@ -543,7 +577,13 @@ def exercise(root):
                 "proposal",
                 "stale-plan",
                 "repeat",
+                "retry-plan",
+                "retry-implement",
+                "retry-review",
+                "retry-supervisor-json",
+                "needs-human",
                 "diag-recover",
+                "safety-stop",
                 "diag-opaque",
                 "diag-infra",
                 "diag-persistent",
@@ -641,6 +681,51 @@ def exercise(root):
             "run.stop_requested",
             "run.finished",
         ]
+        human = supervised["needs-human"]
+        paused = request(human)
+        assert paused["status"] == "needs_human_input" and not paused.get("repairs")
+        pending_input = paused["input_request"]
+        assert pending_input["question"] == "Should the message be finalized?"
+        assert pending_input["candidate"] == paused["candidate"]
+        assert not paused["approvals"]
+        post(
+            human + "/input",
+            {"request_id": "stale", "actor": "Operator", "answer": "No"},
+            409,
+        )
+        post(
+            human + "/input",
+            {"request_id": pending_input["id"], "actor": "", "answer": "Yes"},
+            422,
+        )
+        assert post(
+            human + "/input",
+            {
+                "request_id": pending_input["id"],
+                "actor": "Operator",
+                "answer": "Yes, complete it",
+            },
+        ) == {"status": "recorded"}
+        work()
+        resumed_human = request(human)
+        assert resumed_human["status"] == "waiting_approval", resumed_human["error"]
+        assert len(request(human + "/chain")["runs"]) == 1
+        assert resumed_human["input_request"] is None
+        assert resumed_human["human_inputs"][-1]["answer"] == "Yes, complete it"
+        assert resumed_human["repairs"][0]["strategy"] == "supervised"
+        decisions = [
+            e["data"]["action"]
+            for e in resumed_human["events"]
+            if e["kind"] == "super_god_mode.decision"
+        ]
+        assert decisions == ["needs_human", "recover"]
+        assert all(
+            c["candidate"] == resumed_human["candidate"] and c["passed"]
+            for c in [*resumed_human["checks"], *resumed_human["reviews"].values()]
+        )
+        assert len(resumed_human["approvals"]) == 1
+        assert resumed_human["approvals"][0]["status"] == "pending"
+        assert not resumed_human["outcome"]["handoff"]
         if env["DB_CONNECTION"] == "sqlite":
             # Replay a persisted runner checkpoint through a fresh queue entry.
             resume_id = post(
@@ -724,6 +809,20 @@ def exercise(root):
             and second["events"][-1]["kind"] == "god_mode.stopped"
         )
         success = request(supervised["supervised"])
+        for title in (
+            "retry-plan",
+            "retry-implement",
+            "retry-review",
+            "retry-supervisor-json",
+        ):
+            run = request(supervised[title])
+            assert run["status"] == "waiting_approval", (title, run["error"])
+            assert len(request(supervised[title] + "/chain")["runs"]) == 1
+            assert all(
+                c["candidate"] == run["candidate"] and c["passed"]
+                for c in [*run["checks"], *run["reviews"].values()]
+            )
+            assert [a["status"] for a in run["approvals"]] == ["pending"]
         for title, path in supervised.items():
             if not title.startswith("diag-"):
                 continue
@@ -752,6 +851,12 @@ def exercise(root):
             ] + ["sh check"] * int(expected)
             if title == "diag-recover":
                 assert run["status"] == "waiting_approval", run["error"]
+                assert len(request(path + "/chain")["runs"]) == 1
+                assert not run["outcome"]["handoff"]
+                assert "src/test_message" in run["repairs"][1]["changed_paths"]
+                nodes = [step["node_id"] for step in run["steps"]]
+                assert nodes.count("checks") == 3
+                assert nodes.count("acceptance") == nodes.count("maintainability") == 2
                 assert len(run["repairs"]) == 2
                 assert replay[0]["data"]["candidate"] == run["repairs"][0]["commit_sha"]
                 assert run["repairs"][1]["commit_sha"] == run["candidate"]
@@ -779,6 +884,9 @@ def exercise(root):
                         run["error"]
                         == "Diagnostic replay did not establish a code failure"
                     )
+        safety = request(supervised["safety-stop"])
+        assert safety["error"] == "Supervisor stopped automatic repair"
+        assert not safety.get("repairs")
         assert (
             success["status"] == "waiting_approval"
             and success["repairs"][0]["strategy"] == "supervised"

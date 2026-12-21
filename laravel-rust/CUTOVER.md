@@ -71,6 +71,24 @@ Even when the replay identifies a code issue, the changed candidate still needs
 all checks, both reviews and operator approval. An interrupted repair consumes
 the reservation. Reproduce remaining opaque failures privately.
 
+For review findings and diagnosed code failures, the supervisor must plan a
+focused repair when possible. A malformed, empty or truncated model reply gets
+one bounded correction with a static reason, never extra permissions or raw
+output echo. This applies to plan, implement, repair, review and supervisor
+roles. Reviews stay independent and read-only, and worker retries never skip
+fresh checks or reviews.
+
+When safe progress genuinely needs an operator preference or missing context,
+the supervisor returns `needs_human` with one question. The run pauses as
+`needs_human_input`, keeps its candidate and evidence, and resumes the same run
+after `POST /api/runs/{id}/input` supplies an actor and answer. Human input is
+recorded in `human_inputs` and limited to five requests. A `stop` still needs a
+`blocker` (`safety`, `scope`, `human_decision`, `infrastructure` or
+`no_safe_path`) and a diagnosis. Repeated invalid supervisor replies fail
+closed. The repair worker adds missing behavioral tests and tests disputed
+assumptions. Each changed candidate returns to verification in the same run,
+within the graph and repeated-failure limits. Approval stays manual.
+
 ## Backup and rehearsal
 
 1. Drain outstanding approvals and active work. Freeze writes before the final

@@ -473,6 +473,8 @@ async fn launch_feature(payload: Value, retry: Option<(&Value, &str, &str)>) -> 
         "events": [{"id": 1, "kind": "run.started", "node_id": null, "step_id": null, "data": {}, "created_at": now}],
         "artifacts": [],
         "approvals": [],
+        "human_inputs": [],
+        "input_request": null,
         "feedback": [],
         "lineage": null,
         "handoff": null
@@ -923,6 +925,106 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
     (StatusCode::ACCEPTED, Json(json!({"status": "recorded"}))).into_response()
 }
 
+pub async fn provide_input(Params(run_id): Params<String>, request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    let Some(actor) = payload
+        .get("actor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 100)
+    else {
+        return fail(422, "actor is required");
+    };
+    let Some(answer) = payload
+        .get("answer")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 4000)
+    else {
+        return fail(422, "answer is required");
+    };
+    let Some(request_id) = payload
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return fail(422, "request_id is required");
+    };
+    let Some(mut record) = (match document(&run_id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    }) else {
+        return fail(404, "Unknown run");
+    };
+    let pending = record.get("input_request").filter(|v| v.is_object()).cloned();
+    if record["_legacy"] == true
+        || record["status"] != "needs_human_input"
+        || pending.is_none()
+        || pending
+            .as_ref()
+            .is_some_and(|p| p["id"] != request_id || p["candidate"] != record["candidate"])
+    {
+        return fail(409, "This input request is no longer pending");
+    }
+    let pending = pending.unwrap();
+    let before = record.clone();
+    let now = iso_now();
+    let item = json!({"id":new_id(),"request_id":request_id,"question":pending["question"],"diagnosis":pending["diagnosis"],
+        "candidate":pending["candidate"],"node":pending["node"],"step_id":pending["step_id"],
+        "actor":actor,"answer":answer,"created_at":now});
+    record
+        .as_object_mut()
+        .unwrap()
+        .entry("human_inputs".to_string())
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap()
+        .push(item.clone());
+    record["input_request"] = Value::Null;
+    record["status"] = json!("queued");
+    record["error"] = Value::Null;
+    record["updated_at"] = json!(now);
+    let events = record["events"].as_array_mut().unwrap();
+    events.push(
+        json!({"id":events.len()+1,"kind":"super_god_mode.input_provided","node_id":item["node"],
+        "step_id":item["step_id"],"data":{"request_id":request_id,"actor":actor},"created_at":now}),
+    );
+    let start = item["index"].as_u64().unwrap_or_else(|| {
+        pending["index"]
+            .as_u64()
+            .unwrap_or(record["steps"].as_array().map_or(0, Vec::len) as u64)
+    }) as usize;
+    let node = item["node"].as_str().unwrap_or("repair").to_owned();
+    let old = before.to_string();
+    let payload = record.to_string();
+    let result = db::transaction(async |tx| {
+        let count = db::query!(
+            tx,
+            "UPDATE kata_runs SET updated_at={now},payload={payload} WHERE id={run_id} AND payload={old}"
+        )
+        .update()
+        .await?;
+        if count != 1 {
+            return Err(std::io::Error::other("Input conflict").into());
+        }
+        delivery::ResumeRunner {
+            id: run_id.clone(),
+            start,
+            node,
+        }
+        .start()
+        .await?;
+        Ok(())
+    })
+    .await;
+    if result.is_err() {
+        return fail(409, "Input conflict");
+    }
+    (StatusCode::ACCEPTED, Json(json!({"status":"recorded"}))).into_response()
+}
+
 fn record_ending(record: &mut Value, ending: &[&str]) {
     let mut source = "outcome_review";
     for &node in ending {
@@ -961,7 +1063,10 @@ pub async fn stop(Params(run_id): Params<String>) -> Response {
     };
     let before = record.clone();
     let status = record["status"].as_str().unwrap_or_default();
-    if !matches!(status, "queued" | "running" | "waiting_approval" | "needs_decision") {
+    if !matches!(
+        status,
+        "queued" | "running" | "waiting_approval" | "needs_decision" | "needs_human_input"
+    ) {
         return fail(409, "Only an active run can be stopped");
     }
     let now = iso_now();
@@ -977,6 +1082,7 @@ pub async fn stop(Params(run_id): Params<String>) -> Response {
     }
     record["status"] = json!("stopped");
     record["updated_at"] = json!(now);
+    record["input_request"] = Value::Null;
     if let Some(approvals) = record.get_mut("approvals").and_then(Value::as_array_mut) {
         for approval in approvals {
             if approval["status"].as_str() == Some("pending") {
