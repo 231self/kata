@@ -1,7 +1,7 @@
 export type Mode = "demo" | "codex";
 export type Planner = "deterministic" | "magenticbrain";
 export type Handoff = "patch" | "apply" | "commit" | "pr";
-export type RunStatus = "queued" | "running" | "needs_decision" | "waiting_approval" | "stopping" | "stopped" | "succeeded" | "failed" | "rejected";
+export type RunStatus = "queued" | "running" | "needs_decision" | "needs_human_input" | "waiting_approval" | "stopping" | "stopped" | "succeeded" | "failed" | "rejected";
 export type NodeKind = "action" | "fork" | "join" | "approval" | "terminal";
 
 export interface FeatureProject { id: string; name: string; draft_pr: boolean }
@@ -109,8 +109,29 @@ export interface RunSummary {
   run_title?: string;
 }
 
+export interface InputRequest {
+  id: string;
+  question: string;
+  diagnosis: string;
+  candidate: string;
+  created_at: string;
+}
+
+export interface HumanInput {
+  id: string;
+  request_id: string;
+  question: string;
+  diagnosis: string;
+  candidate: string;
+  actor: string;
+  answer: string;
+  created_at: string;
+}
+
 export interface Run extends RunSummary {
   graph: WorkflowGraph;
+  input_request?: InputRequest | null;
+  human_inputs?: HumanInput[];
   inputs?: {
     _sdlc_planner?: { model: string };
     _sdlc_feature?: FeatureInput;
@@ -382,6 +403,8 @@ export const api = {
   decide: (run: string, approval: string, approved: boolean, actor: string, reason: string, handoff?: Handoff) =>
     post(`/runs/${run}/approvals/${encodeURIComponent(approval)}`,
       { approved, actor, reason, ...(handoff ? { handoff } : {}) }),
+  provideInput: (run: string, requestId: string, actor: string, answer: string) =>
+    post(`/runs/${run}/input`, { request_id: requestId, actor, answer }),
   snapshot: async (id: string, signal: AbortSignal): Promise<Snapshot> => {
     const path = "/runs/" + id;
     const [run, events, artifacts, approvals] = await Promise.all([
@@ -413,6 +436,7 @@ export const runLabels: Record<RunStatus, string> = {
   stopping: "Stopping…",
   stopped: "Stopped",
   needs_decision: "Needs decision",
+  needs_human_input: "Needs human input",
   succeeded: "Converged",
   failed: "Failed",
   rejected: "Declined",

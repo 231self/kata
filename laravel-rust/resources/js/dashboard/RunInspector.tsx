@@ -6,7 +6,7 @@ import {
 
 import {
   api, eventRoute, handoffLabels, textValue, type Approval, type Artifact, type BlockerLedger, type FeatureProject,
-  type Handoff, type RuntimeEvent, type Snapshot,
+  type Handoff, type InputRequest, type RuntimeEvent, type Snapshot,
   type WorkflowGraph,
 } from "./api";
 import { statusLabels, type NodeState } from "./graph-state";
@@ -49,6 +49,8 @@ function describeEvent(event: RuntimeEvent, graph: WorkflowGraph) {
     case "node.failed": return { title: `${label} failed`, detail, icon: X, tone: "failed" };
     case "god_mode.recovery": return { title: "God mode continued", detail: [textValue(event.data.action), textValue(event.data.run_id)?.slice(0, 8)].filter(Boolean).join(" · "), icon: RotateCcw, tone: "success" };
     case "god_mode.stopped": return { title: "God mode stopped", detail, icon: X, tone: "warn" };
+    case "super_god_mode.input_requested": return { title: "Human input needed", detail: textValue(event.data.question) ?? detail, icon: LockKeyhole, tone: "warn" };
+    case "super_god_mode.input_provided": return { title: "Human input provided", detail: textValue(event.data.actor), icon: Check, tone: "success" };
     case "edge.selected": {
       const { from, to } = eventRoute(event);
       return { title: textValue(event.data.label) ?? `${nodeLabel(graph, from)} → ${nodeLabel(graph, to)}`,
@@ -121,6 +123,43 @@ async function downloadVerifiedPatch(runId: string) {
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(href), 1000);
   }
+}
+
+function InputRequestForm({ request, runId, onSubmitted }: { request: InputRequest; runId: string; onSubmitted: () => void }) {
+  const [actor, setActor] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !actor.trim() || !answer.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.provideInput(runId, request.id, actor.trim(), answer.trim());
+      onSubmitted();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not send input.");
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="approval-card approval-card--attention" onSubmit={submit} data-testid="input-request-panel" data-request-id={request.id}>
+      <div className="approval-title"><LockKeyhole size={16} /><h3>Human input needed</h3></div>
+      <p>{request.diagnosis}</p>
+      <p><strong>{request.question}</strong></p>
+      <label>Your name<input name="reviewer" value={actor} onChange={(event) => setActor(event.target.value)}
+        placeholder="Your name" maxLength={100} required /></label>
+      <label>Answer<textarea name="answer" value={answer} onChange={(event) => setAnswer(event.target.value)}
+        placeholder="Give the decision, constraint or context the supervisor needs" maxLength={4000} rows={4} required /></label>
+      {error && <p className="submit-error" role="alert">{error}</p>}
+      <div className="approval-actions">
+        <button className="button primary" type="submit" disabled={busy}>{busy ? "Sending…" : "Send input"}</button>
+      </div>
+    </form>
+  );
 }
 
 function ApprovalForm({ approval, runId, artifacts, prAvailable, patchOnly, onDecided, onDownloadError, onArtifact }: ApprovalFormProps) {
@@ -350,6 +389,10 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
         {patchDownloadError && snapshot && !discarded && <p className="submit-error" role="alert">
           Approval was recorded, but the download could not start. <a href={verifiedPatchUrl(snapshot.run.id)} download>Try downloading the patch again</a>.
         </p>}
+        {!!snapshot?.run.input_request && snapshot.run.status === "needs_human_input" && (tab === "Trace" || tab === "Approvals") && (
+          <InputRequestForm key={snapshot.run.input_request.id} request={snapshot.run.input_request}
+            runId={snapshot.run.id} onSubmitted={onRefresh} />
+        )}
         {!!snapshot && (tab === "Trace" || tab === "Approvals") && pending.map((approval) => (
           <ApprovalForm key={approval.id} approval={approval} runId={snapshot.run.id} artifacts={artifacts}
             prAvailable={prAvailable} patchOnly={!!snapshot.run.inputs?._sdlc_feature?.bugfix}

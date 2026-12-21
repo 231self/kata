@@ -1,4 +1,4 @@
-"""Require an actual failing pytest assertion before a Bugfix can proceed."""
+"""Require a configured regression check to fail before a Bugfix can proceed."""
 
 import json
 import subprocess
@@ -14,7 +14,7 @@ def exercise(root, graph):
     env, repo, git, _ = fixture(root)
     contract = repo / ".kata/project.json"
     policy = json.loads(contract.read_text())
-    policy["slicing"]["max_changed_files"] = 2
+    policy["definition_of_done"]["require"].append("Allow a regression file")
     contract.write_text(json.dumps(policy))
     git("commit", "-qam", "Allow a regression file")
     config = Path(env["KATA_DISCOVERY_CONFIG"])

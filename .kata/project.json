@@ -75,7 +75,7 @@
           },
           {
             "path": "laravel-rust/contracts/bugfix.py",
-            "sha256": "7ee2fb2e82608e230ee707776953f3aa0948ac550a01c4bc658561969a5e9900"
+            "sha256": "c4996c9d70c4b83210f3019617696a47d1f5abdbfe37be64591e1dddc667d47f"
           },
           {
             "path": "workflows/bugfix.yaml",
@@ -95,7 +95,7 @@
           },
           {
             "path": "laravel-rust/contracts/delivery.py",
-            "sha256": "4df5631b78f28b71576417e25da3d5ec79ae116a9888cdb94c927b49c0094a88"
+            "sha256": "30ba4dc77b32910e1e7a0ac3c5dededae7a8013eb81fbe715f8405b589f58ceb"
           },
           {
             "path": "laravel-rust/contracts/browser_server.py",

@@ -53,17 +53,30 @@ pub(crate) fn suggest(parent: &Value, runner: &str) -> Result<Value> {
     Ok(result)
 }
 
+fn command(contract: &Value) -> Result<&Value> {
+    let command = contract
+        .get("bugfix")
+        .filter(|value| value.is_object())
+        .ok_or("Project contract does not define a Bugfix command")?;
+    if !array(&command["argv"])?
+        .iter()
+        .any(|arg| text(arg).is_ok_and(|value| value.contains("{test}")))
+    {
+        return Err("Bugfix command must reference {test}");
+    }
+    Ok(command)
+}
+
 pub(crate) fn preflight(parent: &Value) -> Result<Value> {
     eligible(parent)?;
     revalidate(parent, true)?;
     let (project, _) = context(parent)?;
     let image = text(&project["check_image"])?;
     let repo = Path::new(text(&project["checkout"])?);
-    let scratch = Scratch::create(repo, text(&parent["inputs"]["_sdlc_feature"]["base_sha"])?)?;
-    let empty = scratch.0.join(".git/preflight");
-    fs::create_dir(&empty).map_err(|_| "Cannot prepare preflight")?;
-    crate::repository::timed_check(image, &empty, &["python", "-m", "pytest", "--version"], 1024, 30)
-        .map_err(|_| "The offline image requires Python and pytest")?;
+    let base = text(&parent["inputs"]["_sdlc_feature"]["base_sha"])?;
+    let contract = contract(repo, base, &project)?;
+    command(&contract)?;
+    super::checks::prepare(&contract, repo, base)?;
     Ok(json!({"ready":true,"image":image,"image_name":image}))
 }
 
@@ -84,16 +97,16 @@ pub(crate) fn prepare(parent: &Value, child: &mut Value, payload: &Value) -> Res
 }
 
 fn validate_path(path: &str, project: &Value) -> Result<()> {
-    let filename = path.rsplit('/').next().unwrap_or_default();
+    let filename = path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
     if !safe(path)
         || path.len() > 240
         || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
-        || !filename.starts_with("test_")
-        || !filename.ends_with(".py")
+        || !filename.contains('.')
+        || !(filename.contains("test") || filename.contains("spec"))
         || path.starts_with(".kata/")
         || path.contains("openspec/changes/")
     {
-        return Err("Choose a new test_*.py file under an allowed path");
+        return Err("Choose a new test file under an allowed path");
     }
     if !array(&project["allowed_paths"])?
         .iter()
@@ -125,44 +138,34 @@ fn configure(parent: &Value, child: &mut Value, spec: &Value, path: &str) -> Res
     Ok(())
 }
 
-fn regression(dir: &Path, project: &Value, path: &str, red: bool) -> Result<()> {
+fn regression(dir: &Path, project: &Value, contract: &Value, path: &str, red: bool) -> Result<()> {
     let export = dir.join(".git/regression");
     fs::create_dir(&export).map_err(|_| "Cannot export regression")?;
     git(dir, &["checkout-index", "--all", "--prefix=.git/regression/"], None)?;
-    let target = format!("{path}::test_bugfix_regression");
+    let command = command(contract)?;
+    let args = array(&command["argv"])?
+        .iter()
+        .map(text)
+        .map(|arg| arg.map(|value| value.replace("{test}", path)))
+        .collect::<Result<Vec<_>>>()?;
+    let argv = args.iter().map(String::as_str).collect::<Vec<_>>();
     let result = crate::repository::timed_check(
         text(&project["check_image"])?,
         &export,
-        &[
-            "python",
-            "-m",
-            "pytest",
-            "-q",
-            "-rA",
-            "--tb=short",
-            "--color=no",
-            &target,
-        ],
+        &argv,
         32768,
-        120,
+        command["timeout"].as_u64().unwrap_or(120),
     );
-    let matches = |output: &str, verdict: &str| {
-        output
-            .lines()
-            .any(|line| line.split_whitespace().take(2).eq([verdict, &target]))
-    };
-    match result {
-        Err(out)
-            if red
-                && out.starts_with("Offline check failed (exit status: 1):")
-                && matches(&out, "FAILED")
-                && (out.contains("AssertionError") || out.contains("DID NOT RAISE")) =>
+    match (red, result) {
+        (true, Err(out))
+            if out.starts_with("Offline check failed (exit status:")
+                && !out.starts_with("Check infrastructure unavailable") =>
         {
             Ok(())
         }
-        Ok(out) if !red && matches(&out, "PASSED") => Ok(()),
-        _ if red => Err("Regression did not reproduce an assertion failure"),
-        _ => Err("Regression did not pass"),
+        (false, Ok(_)) => Ok(()),
+        (true, _) => Err("Regression did not reproduce an assertion failure"),
+        (false, _) => Err("Regression did not pass"),
     }
 }
 
@@ -187,7 +190,7 @@ pub(super) fn reproduce(record: &mut Value, dir: &Path, project: &Value, contrac
     if git(&parent.0, &["write-tree"], None)? != git(dir, &["write-tree"], None)? {
         return Err("Reproduction may only add the test");
     }
-    regression(dir, project, path, true)?;
+    regression(dir, project, contract, path, true)?;
     let evidence = json!({"status":"reproduced","candidate":sha,"test_path":path,"sha256":digest(test)});
     record["_regression"] = json!(entry);
     record["candidate"] = json!(sha);
@@ -202,10 +205,11 @@ pub(super) fn sealed(record: &Value, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check(record: &mut Value, dir: &Path, project: &Value, sha: &str) -> Result<()> {
+pub(super) fn check(record: &mut Value, dir: &Path, project: &Value, contract: &Value, sha: &str) -> Result<()> {
     regression(
         dir,
         project,
+        contract,
         text(&record["inputs"]["_sdlc_feature"]["bugfix"]["test_path"])?,
         false,
     )?;

@@ -7,9 +7,13 @@ cd "$(dirname "$0")/.."
 : "${DATABASE_URL:?Set the migrated database URL}"
 : "${DB_CONNECTION:?Choose sqlite or postgres}"
 : "${APP_KEY:?Set the Laravel application key}"
-: "${KATA_OPERATOR_AUTH_SHA256:?Configure operator authentication}"
-test "${#KATA_OPERATOR_AUTH_SHA256}" -eq 64
-case "$KATA_OPERATOR_AUTH_SHA256" in *[!0-9a-f]*) exit 2;; esac
+if [ -n "${KATA_OPERATOR_AUTH_SHA256-}" ]; then
+  test "${#KATA_OPERATOR_AUTH_SHA256}" -eq 64
+  case "$KATA_OPERATOR_AUTH_SHA256" in *[!0-9a-f]*) exit 2;; esac
+elif [ "${KATA_LOCAL_NO_AUTH-}" != "true" ]; then
+  echo "Configure KATA_OPERATOR_AUTH_SHA256 or set KATA_LOCAL_NO_AUTH=true for a loopback-only local server" >&2
+  exit 2
+fi
 : "${KATA_SCRATCH_ROOT:?Set an absolute scratch directory shared with Docker}"
 test -d "$KATA_SCRATCH_ROOT"
 test -w "$KATA_SCRATCH_ROOT"

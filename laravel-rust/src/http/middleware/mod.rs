@@ -53,26 +53,30 @@ pub async fn trusted_hosts(request: Request, next: Next) -> Response {
     }
     let probe = request.method().as_str() == "GET" && matches!(request.path(), "/api/version" | "/api/health" | "/up");
     if !probe && !matches!(laravel::config().app.env, laravel::config::app::Environment::Testing) {
-        let Ok(expected) = std::env::var("KATA_OPERATOR_AUTH_SHA256") else {
+        let expected = std::env::var("KATA_OPERATOR_AUTH_SHA256")
+            .ok()
+            .filter(|value| !value.is_empty());
+        if let Some(expected) = expected {
+            let valid = request.headers().get_all("authorization").iter().count() == 1
+                && request
+                    .header("authorization")
+                    .and_then(|v| v.strip_prefix("Basic "))
+                    .is_some_and(|credentials| {
+                        let actual = crate::workflows::delivery::digest(credentials);
+                        !credentials.is_empty() && bool::from(actual.as_bytes().ct_eq(expected.as_bytes()))
+                    });
+            if !valid {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [("www-authenticate", "Basic realm=\"Kata operator\"")],
+                    Json(json!({"detail":"Operator credentials required"})),
+                )
+                    .into_response();
+            }
+        } else if !std::env::var("KATA_LOCAL_NO_AUTH").is_ok_and(|value| value == "true") {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({"detail":"Operator access is not configured"})),
-            )
-                .into_response();
-        };
-        let valid = request.headers().get_all("authorization").iter().count() == 1
-            && request
-                .header("authorization")
-                .and_then(|v| v.strip_prefix("Basic "))
-                .is_some_and(|credentials| {
-                    let actual = crate::workflows::delivery::digest(credentials);
-                    !credentials.is_empty() && bool::from(actual.as_bytes().ct_eq(expected.as_bytes()))
-                });
-        if !valid {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [("www-authenticate", "Basic realm=\"Kata operator\"")],
-                Json(json!({"detail":"Operator credentials required"})),
             )
                 .into_response();
         }

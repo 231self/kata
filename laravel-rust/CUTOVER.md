@@ -55,8 +55,66 @@ a run or submitting a decision. History lists show expiry without writing.
 Workers sharing this directory run one offline check at a time. A stop
 request during a feature action shows `stopping` until the worker finishes
 the isolated action and discards its result. Only then can changes be discarded.
-Check failures expose the check name and failure category. Keep raw output
-private when reproducing a failed check.
+Baseline and candidate failures record the configured check, revision, stage,
+exit code and timeout flag. The runner looks for known test and build errors in
+the last 32 KiB of each stream. It emits up to four fixed labels, including
+recognized TypeScript codes and locations matched to changed files. These are
+untrusted hints. Raw lines, test names and compiler messages stay out of the
+run and model prompts. Infrastructure failures do not authorize code edits.
+
+For an inconclusive candidate check, Super God Mode can request `replay_check`
+once during supervised repair. Kata reserves the attempt before contacting
+the supervisor, verifies the policy and candidate again, and runs only the failed
+configured check in a fresh offline container. Inspect `super_god_mode.check_replayed`
+for the result. A pass, infrastructure error or inconclusive replay stops repair.
+Even when the replay identifies a code issue, the changed candidate still needs
+all checks, both reviews and operator approval. An interrupted repair consumes
+the reservation. Reproduce remaining opaque failures privately.
+
+For review findings and diagnosed code failures, the supervisor must plan a
+focused repair when possible. A malformed, empty or truncated model reply gets
+one bounded correction with a static reason, never extra permissions or raw
+output echo. This applies to plan, implement, repair, review and supervisor
+roles. Reviews stay independent and read-only, and worker retries never skip
+fresh checks or reviews.
+
+When safe progress genuinely needs an operator preference or missing context,
+the supervisor returns `needs_human` with one question. The run pauses as
+`needs_human_input`, keeps its candidate and evidence, and resumes the same run
+after `POST /api/runs/{id}/input` supplies an actor and answer. A Super God Mode
+run also pauses this way when a configured baseline or candidate check reports
+infrastructure unavailable, then reruns that check on the same candidate after
+the operator restores the check environment. Human input is recorded in
+`human_inputs` and limited to five requests. A `stop` still needs a
+`blocker` (`safety`, `scope`, `human_decision`, `infrastructure` or
+`no_safe_path`) and a diagnosis. Repeated invalid supervisor replies fail
+closed. The repair worker adds missing behavioral tests and tests disputed
+assumptions. Each changed candidate returns to verification in the same run,
+within the graph and repeated-failure limits. Approval stays manual.
+
+A project contract may include an optional `check_image` recipe with `name`,
+`dockerfile` under `.kata/`, and `integrity` SHA-256 entries for the Dockerfile
+and locked build inputs. Kata validates those digests against the pinned base.
+During intake, if the configured Docker image is missing, Kata builds it once
+from a verified base checkout before baseline checks. The build is host
+preparation; check execution remains offline, networkless, read-only and
+unprivileged. Projects without a recipe still require a pre-provisioned image.
+Bugfix requires a project contract `bugfix` command with `name`, `argv`
+containing a `{test}` placeholder, optional `timeout`, and optional protected
+`integrity` inputs. The command must exit unsuccessfully on the parent candidate
+and zero after the fix; Kata does not assume Python or pytest.
+
+The offline delivery lifecycle suite (`contracts/delivery.py`, also run by
+`scripts/check-offline.sh` and the protected candidate check) covers the Super
+God Mode recovery contract. It exercises same-run repair through approval;
+empty, truncated or malformed planner, implementer, repairer, reviewer and
+supervisor replies; ANSI-colored Vitest failures without leaking raw output;
+one bounded human-input pause and resume in the same run, including check
+infrastructure recovery; one-time check image building from a verified recipe;
+candidate-bound
+diagnostic replay; stale or injected supervisor commands; safety,
+infrastructure and persistent-failure stops; repeated blockers; step and repair
+budgets; and fresh checks, reviews and approval before any handoff.
 
 ## Backup and rehearsal
 
@@ -118,6 +176,8 @@ python3 -c 'import base64,getpass,hashlib; print(hashlib.sha256(base64.b64encode
 
 Sign in as `kata`. The reviewer name is an audit label within this single
 operator account. Rotate the password by updating the digest and restarting.
+For a loopback-only local server, leave `KATA_OPERATOR_AUTH_SHA256` unset and
+set `KATA_LOCAL_NO_AUTH=true`; any configured digest still takes precedence.
 Keep the registry and discovery files outside checkouts.
 The registry supplies `checkout`, `base_branch`, `name`, `github_repo`,
 `allowed_paths`, `check_image` and `checks`. For browser-registered workspaces,
