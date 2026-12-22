@@ -184,6 +184,7 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
         <ul>
           {failedTests.map((failure, index) => <li key={`${failure.test}-${index}`}>
             {failure.test}{failure.file && <code>{failure.file}</code>}
+            {failure.summary && <small>{failure.errorClass ? `${failure.errorClass}: ` : ""}{failure.summary}</small>}
           </li>)}
         </ul>
       </div>}

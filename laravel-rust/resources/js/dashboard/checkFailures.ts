@@ -1,17 +1,73 @@
 export interface CheckFailure {
   test: string;
   file?: string;
+  errorClass?: string;
+  summary?: string;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function scalar(value: unknown): string | undefined {
+  const entry = record(value);
+  if (!entry) return undefined;
+  if (entry.type === "string") {
+    if (typeof entry.value === "string") return `"${entry.value}"`;
+    if (entry.redacted) return `string(length ${typeof entry.length === "number" ? entry.length : "unknown"})`;
+  }
+  if (entry.type === "number" && typeof entry.value === "number") return String(entry.value);
+  if (entry.type === "boolean" && typeof entry.value === "boolean") return String(entry.value);
+  if (entry.type === "null") return "null";
+  if (entry.type === "undefined") return "undefined";
+  if (entry.type === "missing") return "missing";
+  return undefined;
+}
+
+function assertionSummary(assertion: unknown): string | undefined {
+  const entry = record(assertion);
+  if (!entry) return undefined;
+  if (entry.kind === "nonconfigurable_property") {
+    return typeof entry.property === "string"
+      ? `Cannot redefine property: ${entry.property}`
+      : "Cannot redefine property";
+  }
+  if (entry.kind === "value_mismatch") {
+    const expected = scalar(entry.expected);
+    const received = scalar(entry.received);
+    if (expected && received) return `Expected ${expected}, received ${received}`;
+  }
+  if (entry.kind === "property_mismatch" && Array.isArray(entry.properties)) {
+    const first = record(entry.properties[0]);
+    if (first && typeof first.property === "string") {
+      const expected = scalar(first.expected);
+      const received = scalar(first.received);
+      if (expected && received) return `${first.property}: expected ${expected}, received ${received}`;
+    }
+  }
+  return undefined;
 }
 
 export function checkFailures(diagnostic: unknown): CheckFailure[] {
-  if (!diagnostic || typeof diagnostic !== "object") return [];
-  const failures = (diagnostic as { failures?: unknown }).failures;
-  if (!Array.isArray(failures)) return [];
-  return failures.flatMap((item) => {
-    if (!item || typeof item !== "object") return [];
-    const { test, file } = item as { test?: unknown; file?: unknown };
-    if (typeof test !== "string" || !test) return [];
-    return [typeof file === "string" && file ? { test, file } : { test }];
+  const root = record(diagnostic);
+  if (!root) return [];
+  const reproduction = record(root.reproduction);
+  const source = reproduction && Array.isArray(reproduction.failures) && reproduction.failures.length > 0
+    ? reproduction.failures
+    : root.failures;
+  if (!Array.isArray(source)) return [];
+  return source.flatMap((item) => {
+    const entry = record(item);
+    if (!entry || typeof entry.test !== "string" || !entry.test) return [];
+    const summary = assertionSummary(entry.assertion);
+    return [{
+      test: entry.test,
+      ...(typeof entry.file === "string" && entry.file ? { file: entry.file } : {}),
+      ...(typeof entry.error_class === "string" && entry.error_class ? { errorClass: entry.error_class } : {}),
+      ...(summary ? { summary } : {}),
+    }];
   }).slice(0, 5);
 }
 

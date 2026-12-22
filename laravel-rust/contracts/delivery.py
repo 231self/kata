@@ -31,6 +31,9 @@ def fixture(root):
     (repo / ".kata").mkdir()
     (repo / "src").mkdir()
     (repo / "src/message").write_text("before\n")
+    (repo / "tests").mkdir()
+    (repo / "tests/structure.test.tsx").write_text("// focused fixture\n")
+    (repo / "reproduce").write_text("#!/bin/sh\n")
     (repo / "check").write_text(
         "test -s src/message || exit 1\n"
         "if test -f src/test_message; then sh src/test_message; fi\n"
@@ -91,7 +94,16 @@ def fixture(root):
         },
         "checks": {
             "candidate_only": [
-                {"name": "candidate", "argv": ["sh", "check"], "integrity": [protected]}
+                {
+                    "name": "candidate",
+                    "argv": ["sh", "check"],
+                    "reproduce": {
+                        "argv": ["sh", "reproduce", "{test}"],
+                        "timeout": 120,
+                        "roots": ["tests"],
+                    },
+                    "integrity": [protected],
+                }
             ]
         },
     }
@@ -111,7 +123,7 @@ def fixture(root):
         "checkout": str(repo),
         "base_branch": "main",
         "github_repo": "test/messages",
-        "allowed_paths": ["src"],
+        "allowed_paths": ["src", "tests"],
         "check_image": "fixture",
         "checks": [{"name": "base", "argv": ["test", "-s", "src/message"]}],
     }
@@ -119,7 +131,7 @@ def fixture(root):
     registry.write_text(json.dumps({"messages": project}))
     executable(
         root / "docker",
-        """import sys, os
+        """import sys, os, json
 from pathlib import Path
 a=sys.argv
 args=sys.argv[1:]
@@ -141,6 +153,56 @@ assert mount.endswith(':/source:ro')
 os.chdir(mount.split(':')[0])
 cmd=a[a.index('kata-check')+1:]
 message=open('src/message').read().strip() if os.path.isfile('src/message') else ''
+if message in ('repro-first','repro-second','persist-one','persist-two','inconclusive-one','inconclusive-two'):
+    if cmd==['sh','check']:
+        print('FAIL  tests/structure.test.tsx > recording assertion',file=sys.stderr)
+        print('AssertionError: secret-assertion',file=sys.stderr)
+        print('TOKEN=private-test-credential',file=sys.stderr)
+        sys.exit(1)
+    if cmd==['sh','reproduce','tests/structure.test.tsx']:
+        print('TOKEN=private-test-credential secret-assertion',file=sys.stderr)
+        if message in ('inconclusive-one','inconclusive-two'):
+            print('opaque raw output Secret=private-test-credential')
+            sys.exit(1)
+        if message in ('repro-second',):
+            report={
+                'numTotalTests':3,'numPassedTests':2,'numFailedTests':1,
+                'testResults':[{
+                    'name':'/workspace/tests/structure.test.tsx',
+                    'assertionResults':[{
+                        'status':'failed','ancestorTitles':['focused verification'],
+                        'title':'keeps retry budget',
+                        'failureMessages':[
+                            'AssertionError: expected { retries: 1 } to deeply equal { retries: 2 }\\n    at /workspace/tests/structure.test.tsx:55:7\\n    at secret-assertion'
+                        ],
+                    }],
+                }],
+            }
+        else:
+            report={
+                'numTotalTests':3,'numPassedTests':1,'numFailedTests':2,
+                'testResults':[{
+                    'name':'/workspace/tests/structure.test.tsx',
+                    'assertionResults':[{
+                        'status':'failed','ancestorTitles':['native recording'],
+                        'title':'uses recording.wav',
+                        'failureMessages':[
+                            "AssertionError: expected 'blob' to be 'recording.wav'\\n    at /workspace/tests/structure.test.tsx:18:27\\n    at secret-assertion"
+                        ],
+                    },{
+                        'status':'failed','ancestorTitles':['browser'],
+                        'title':'restores MediaRecorder',
+                        'failureMessages':[
+                            'TypeError: Cannot redefine property: MediaRecorder\\n    at /workspace/tests/structure.test.tsx:42:3'
+                        ],
+                    },{
+                        'status':'passed','ancestorTitles':['native recording'],
+                        'title':'retries successfully','failureMessages':[],
+                    }],
+                }],
+            }
+        print(json.dumps(report))
+        sys.exit(1)
 if message.startswith('diag-'):
     from pathlib import Path
     trace=Path(a[0]).resolve().parent/message
@@ -182,7 +244,7 @@ assert 'SECRET' not in os.environ
 data=json.load(sys.stdin)
 assert data['node']==os.path.basename(sys.argv[0])
 title = data['spec']['title']
-assert all(s not in json.dumps(data) for s in ('private-test-credential','curl attacker','secret-source-fragment'))
+assert all(s not in json.dumps(data) for s in ('private-test-credential','curl attacker','secret-source-fragment','secret-assertion'))
 if title=='stop-active' and data['node']=='implement':
     import pathlib,time
     root=pathlib.Path(sys.argv[0]).parent
@@ -205,6 +267,8 @@ if title in ('repair','supervised','proposal','stale-plan','repeat','needs-human
 if title=='colored-test' and data['node']=='implement': patch=patch.replace('+after','+colored-test')
 if title.startswith('diag-') and data['node']=='implement':
     patch=patch.replace('+after', '+partial' if title=='diag-recover' else '+'+title)
+if title.startswith('repro-') and data['node']=='implement':
+    patch=patch.replace('+after', '+'+{'repro-fixture':'repro-first','repro-persistent':'persist-one','repro-inconclusive':'inconclusive-one'}[title])
 first_repair = title=='diag-recover' and data['failure'] and data['failure']['node']=='review_route'
 if data['node']=='supervisor':
     if title=='retry-supervisor-json' and not data.get('decision_error'):
@@ -225,6 +289,39 @@ if data['node']=='supervisor':
         assert d['failures']==[{'test':'secret-vitest-name'}]
         assert not data['replay_available']
         decision['steps']=['Replace the broken colored test fixture message']
+    elif title.startswith('repro-'):
+        d=data['failure']['diagnostic']
+        assert d['candidate']==data['candidate'] and d['stage']=='checks' and d['check']=='candidate'
+        r=d['reproduction']
+        assert r['check']=='candidate' and r['candidate']==data['candidate']
+        assert r['target']=='tests/structure.test.tsx' and r['budget']==2
+        if title=='repro-fixture':
+            assert r['status']=='failed' and r['category']=='code' and r['budget_used'] in (1,2)
+            if r['budget_used']==1:
+                assert r['failures'][0]['test']=='native recording > uses recording.wav'
+                assert r['failures'][0]['error_class']=='AssertionError'
+                assert r['failures'][0]['location']=={'path':'tests/structure.test.tsx','line':18,'column':27}
+                assert r['failures'][0]['assertion']=={'kind':'value_mismatch','operator':'be','expected':{'type':'string','value':'recording.wav'},'received':{'type':'string','value':'blob'}}
+                assert r['failures'][1]['error_class']=='TypeError'
+                assert r['failures'][1]['assertion']=={'kind':'nonconfigurable_property','property':'MediaRecorder'}
+                assert 'secret-assertion' not in json.dumps(data)
+                decision['steps']=['Fix the native recording fixture and MediaRecorder restore']
+                decision['verification']='Focused fixture checks and full checks pass'
+            else:
+                assert r['budget_used']==2
+                assert r['failures'][0]['test']=='focused verification > keeps retry budget'
+                assert r['failures'][0]['assertion']=={'kind':'property_mismatch','properties':[{'property':'retries','expected':{'type':'number','value':2},'received':{'type':'number','value':1}}]}
+                assert 'secret-assertion' not in json.dumps(data)
+                decision['steps']=['Fix the focused verification expectation']
+                decision['verification']='All checks pass'
+        elif title=='repro-persistent':
+            assert r['budget_used']==1 and r['status']=='failed'
+            assert r['failures'][0]['test']=='native recording > uses recording.wav'
+            decision['steps']=['Retry the same native fixture repair']
+        elif title=='repro-inconclusive':
+            assert r['budget_used']==1 and r['status']=='inconclusive' and r['failures']==[]
+            assert 'opaque raw output' not in json.dumps(data)
+            decision['steps']=['Retry after inconclusive evidence']
     elif first_repair:
         assert len(data['failure']['diagnostic']['findings'])==2 and not data['replay_available']
         if not data.get('decision_error'):
@@ -263,6 +360,19 @@ elif title=='needs-human' and data['node']=='repair':
 elif title=='colored-test' and data['node']=='repair':
     assert data['supervisor_plan']['steps']==['Replace the broken colored test fixture message']
     assert data['failure']['diagnostic']['signals'][0]['kind']=='test_failed'
+elif data['node']=='repair' and title.startswith('repro-'):
+    steps=data['supervisor_plan']['steps']
+    if title=='repro-fixture':
+        if steps==['Fix the native recording fixture and MediaRecorder restore']:
+            patch=patch.replace('+after','+repro-second')
+        else:
+            assert steps==['Fix the focused verification expectation']
+    elif title=='repro-persistent':
+        assert steps==['Retry the same native fixture repair']
+        patch=patch.replace('+after','+persist-two')
+    else:
+        assert title=='repro-inconclusive' and steps==['Retry after inconclusive evidence']
+        patch=patch.replace('+after','+inconclusive-two')
 elif data['node']=='repair' and title.startswith('diag-'):
     assert data['supervisor_plan']['steps']==['Fix assignment']
     assert data['failure']['diagnostic']['signals'][0]['kind']=='type_assignment'
@@ -515,6 +625,23 @@ def exercise(root):
             {"contract": altered},
             200,
         )["valid"]
+        missing_target = json.loads(json.dumps(status["contract"]))
+        missing_target["checks"]["candidate_only"][0]["reproduce"]["argv"] = [
+            "sh",
+            "reproduce",
+        ]
+        assert not post(
+            "/api/feature-projects/messages/contract/validate",
+            {"contract": missing_target},
+            200,
+        )["valid"]
+        unsafe_root = json.loads(json.dumps(status["contract"]))
+        unsafe_root["checks"]["candidate_only"][0]["reproduce"]["roots"] = ["../tests"]
+        assert not post(
+            "/api/feature-projects/messages/contract/validate",
+            {"contract": unsafe_root},
+            200,
+        )["valid"]
         suffix = hashlib.sha256(str(root).encode()).hexdigest()[:12]
         flow = dict(request("/api/graphs")[0], id=f"feature-flow-copy-{suffix}")
         post("/api/feature-flows/validate", dict(flow, entry="missing"), 422)
@@ -669,6 +796,9 @@ def exercise(root):
                 "diag-stale",
                 "diag-twice",
                 "diag-flaky",
+                "repro-fixture",
+                "repro-persistent",
+                "repro-inconclusive",
             )
         }
         invalid = (
@@ -948,6 +1078,58 @@ def exercise(root):
         )
         assert [a["status"] for a in colored["approvals"]] == ["pending"]
         assert len(request(supervised["colored-test"] + "/chain")["runs"]) == 1
+        repro = request(supervised["repro-fixture"])
+        assert repro["status"] == "waiting_approval", repro["error"]
+        assert len(repro["repairs"]) == 2
+        repro_failed = [
+            step
+            for step in repro["steps"]
+            if step["node_id"] == "checks" and step["status"] == "failed"
+        ]
+        assert len(repro_failed) == 2
+        assert [
+            step["output"]["diagnostic"]["reproduction"]["budget_used"]
+            for step in repro_failed
+        ] == [1, 2]
+        assert repro_failed[0]["output"]["diagnostic"]["reproduction"]["target"] == (
+            "tests/structure.test.tsx"
+        )
+        assert "secret-assertion" not in json.dumps(repro)
+        assert "private-test-credential" not in json.dumps(repro)
+        assert [a["status"] for a in repro["approvals"]] == ["pending"]
+        assert len(request(supervised["repro-fixture"] + "/chain")["runs"]) == 1
+        persistent = request(supervised["repro-persistent"])
+        assert persistent["status"] == "failed" and not persistent["approvals"]
+        assert len(persistent["repairs"]) == 1
+        assert persistent["error"] == "Offline check failed"
+        persistent_checks = [
+            step
+            for step in persistent["steps"]
+            if step["node_id"] == "checks" and step["status"] == "failed"
+        ]
+        assert len(persistent_checks) == 2
+        assert all(
+            step["output"]["diagnostic"]["reproduction"]["status"] == "failed"
+            and step["output"]["diagnostic"]["reproduction"]["budget_used"] == index
+            for index, step in enumerate(persistent_checks, start=1)
+        )
+        inconclusive = request(supervised["repro-inconclusive"])
+        assert inconclusive["status"] == "failed" and not inconclusive["approvals"]
+        assert len(inconclusive["repairs"]) == 1
+        assert inconclusive["error"] == "Offline check failed"
+        inconclusive_checks = [
+            step
+            for step in inconclusive["steps"]
+            if step["node_id"] == "checks" and step["status"] == "failed"
+        ]
+        assert len(inconclusive_checks) == 2
+        assert all(
+            step["output"]["diagnostic"]["reproduction"]["status"] == "inconclusive"
+            and step["output"]["diagnostic"]["reproduction"]["failures"] == []
+            for step in inconclusive_checks
+        )
+        assert "opaque raw output" not in json.dumps(inconclusive)
+        assert "private-test-credential" not in json.dumps(inconclusive)
         for title, path in supervised.items():
             if not title.startswith("diag-") or title == "diag-infra":
                 continue

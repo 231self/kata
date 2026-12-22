@@ -738,6 +738,40 @@ pub(crate) fn validate_contract(repo: &Path, base: &str, project: &Value, contra
                 return Err("Invalid check command");
             }
         }
+        if let Some(reproduce) = check.get("reproduce").filter(|value| !value.is_null()) {
+            let recipe = reproduce.as_object().ok_or("Invalid reproduction recipe")?;
+            let argv = array(&recipe["argv"])?;
+            let roots = array(&recipe["roots"])?;
+            if !recipe
+                .keys()
+                .all(|key| matches!(key.as_str(), "argv" | "timeout" | "roots"))
+                || argv.len() > 16
+                || !argv
+                    .iter()
+                    .all(|arg| text(arg).is_ok_and(|value| !value.contains('\0')))
+                || !argv
+                    .iter()
+                    .any(|arg| text(arg).is_ok_and(|value| value.contains("{test}")))
+                || recipe
+                    .get("timeout")
+                    .is_some_and(|value| !value.as_u64().is_some_and(|n| (1..=120).contains(&n)))
+                || roots.len() > 8
+                || roots.iter().any(|root| match text(root) {
+                    Ok(value) => {
+                        !safe(value)
+                            || value.len() > 180
+                            || !value
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || b"./_-".contains(&byte))
+                            || !git(repo, &["cat-file", "-t", &format!("{base}:{value}")], None)
+                                .is_ok_and(|kind| kind.trim() == "tree")
+                    }
+                    Err(_) => true,
+                })
+            {
+                return Err("Invalid reproduction recipe");
+            }
+        }
     }
     if let Some(bugfix) = contract.get("bugfix").filter(|value| !value.is_null()) {
         let configured = bugfix.as_object().ok_or("Invalid Bugfix check")?;
@@ -1791,7 +1825,14 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         let checks = checks::configured(&project, &contract, node)?;
         let mut evidence = vec![];
         for (index, check) in checks.iter().enumerate() {
-            if let Some(detail) = checks::run(&project, check, &exported, &record["_files"])? {
+            if let Some(mut detail) = checks::run(&project, check, &exported, &record["_files"])? {
+                if input["super_god_mode"] == true && detail["category"] == "code" {
+                    if let Some(reproduction) =
+                        checks::targeted(record, &project, check, &exported, &detail, &revision)?
+                    {
+                        detail["reproduction"] = reproduction;
+                    }
+                }
                 let reason = match detail["category"].as_str() {
                     Some("code" | "inconclusive") => "Offline check failed",
                     Some("interrupted") => "Check execution interrupted",
