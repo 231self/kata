@@ -1,4 +1,16 @@
 import { expect, test } from '@playwright/test';
+import { checkFailureLabel, checkFailures, toolIssues } from '../../resources/js/dashboard/checkFailures';
+
+test('shows tool locations without inventing failed tests or coordinates', () => {
+    const diagnostic = { signals: [
+        { tool: 'ruff', code: 'F811', kind: 'redefinition', location: { path: 'src/a.py', line: 179, column: 29 } },
+        { tool: 'prettier', code: 'format', kind: 'formatting', location: { path: 'app.ts' } },
+        { kind: 'unhandled_error' },
+    ] };
+    expect(checkFailures(diagnostic)).toEqual([]);
+    expect(toolIssues(diagnostic)).toEqual(['ruff · F811 · redefinition · src/a.py:179:29', 'prettier · format · formatting · app.ts']);
+    expect(checkFailureLabel(diagnostic)).toBe(toolIssues(diagnostic)[0]);
+});
 
 test('serves a working same-origin Inertia page offline', async ({ page }) => {
     const pageErrors: string[] = [];

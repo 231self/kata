@@ -76,9 +76,22 @@ export function checkFailures(diagnostic: unknown): CheckFailure[] {
   }).slice(0, 5);
 }
 
+export function toolIssues(diagnostic: unknown): string[] {
+  const signals = record(diagnostic)?.signals;
+  if (!Array.isArray(signals)) return [];
+  return signals.slice(0, 4).flatMap(value => {
+    const item = record(value);
+    if (!item || typeof item.tool !== "string" || typeof item.code !== "string" || typeof item.kind !== "string") return [];
+    const at = record(item.location);
+    const path = typeof at?.path === "string"
+      ? [at.path, at.line, at.column].filter(part => part != null).join(":") : undefined;
+    return [[item.tool, item.code, item.kind.replaceAll("_", " "), path].filter(Boolean).join(" · ")];
+  });
+}
+
 export function checkFailureLabel(diagnostic: unknown) {
   const failures = checkFailures(diagnostic);
-  if (!failures.length) return undefined;
+  if (!failures.length) return toolIssues(diagnostic)[0];
   const [first] = failures;
   const label = first.file ? `${first.test} (${first.file})` : first.test;
   return failures.length === 1 ? label : `${label} and ${failures.length - 1} more`;

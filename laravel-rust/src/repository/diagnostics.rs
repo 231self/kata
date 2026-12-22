@@ -2,6 +2,10 @@
 use serde_json::{Value, json};
 use std::path::Path;
 
+#[cfg(test)]
+mod tool_tests;
+mod tools;
+
 pub(crate) fn check(image: &str, checkout: &Path, argv: &[&str], seconds: u64, files: &Value) -> Result<Value, Value> {
     let result = super::run_check(image, checkout, argv, 32768, seconds, true);
     let diagnostic = diagnose(result, files, "");
@@ -540,6 +544,13 @@ fn summarize(
         } else {
             "unrecognized"
         };
+        let before = signals.len();
+        if target.is_empty() && code != Some(0) && !timeout && !infrastructure {
+            tools::collect(stream, files, &mut signals);
+            if signals.len() > before {
+                kind = "code";
+            }
+        }
         let mut pending = None;
         let mut current: Option<usize> = None;
         if let Some(report) = test_report(stream) {
@@ -755,6 +766,21 @@ fn summarize(
 }
 
 fn failed_test(line: &str) -> Option<Value> {
+    if let Some(rest) = line.strip_prefix("FAILED ") {
+        // Pytest parameters and assertion summaries can include arbitrary data.
+        let id = rest.split(['[', ' ']).next()?;
+        let (path, name) = id.split_once("::")?;
+        if !path.ends_with(".py")
+            || name
+                .split("::")
+                .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            || name.len() > 200
+            || sensitive(name)
+        {
+            return None;
+        }
+        return Some(json!({"file":safe_path(path)?, "test":name}));
+    }
     let raw = if let Some(rest) = line.strip_prefix("FAIL ") {
         rest.trim()
     } else if let Some(rest) = line.strip_prefix("× ").or_else(|| line.strip_prefix("✗ ")) {
@@ -852,7 +878,7 @@ fn safe_path(raw: &str) -> Option<String> {
 }
 
 fn classify(line: &str, files: &Value) -> Option<Value> {
-    if let Some((location, error)) = line.split_once(": error TS") {
+    if let Some((location, error)) = line.split_once(": error TS").or_else(|| line.split_once(" - error TS")) {
         let (code, _) = error.split_once(':')?;
         let kind = match code {
             "2304" => "unknown_name",
@@ -863,24 +889,24 @@ fn classify(line: &str, files: &Value) -> Option<Value> {
             "2554" => "argument_count",
             "2741" => "required_property",
             "7006" => "implicit_any",
-            "1005" => "syntax",
+            "1005" | "1109" | "1128" => "syntax",
+            "2305" | "2614" => "missing_export",
+            "6133" | "6192" | "6196" => "unused_declaration",
+            "18046" | "18047" | "18048" | "2532" | "2531" => "unsafe_access",
+            "2769" | "2353" | "2344" | "7053" => "type_mismatch",
             _ => return None,
         };
-        let mut signal = json!({"tool":"typescript","code":format!("TS{code}"),"kind":kind});
-        if let Some((path, coords)) = location.strip_suffix(')')?.rsplit_once('(') {
-            let path = path.strip_prefix("/workspace/").unwrap_or(path);
-            if let Some(file) = files.as_array().into_iter().flatten().find(|f| f["path"] == path)
-                && path.len() <= 180
-                && path.bytes().all(|c| c.is_ascii_alphanumeric() || b"./_-".contains(&c))
-                && let Some((row, col)) = coords.split_once(',')
-                && let (Ok(row), Ok(col)) = (row.parse::<u32>(), col.parse::<u32>())
-                && (1..=100000).contains(&row)
-                && (1..=10000).contains(&col)
-            {
-                signal["location"] = json!({"path":file["path"],"line":row,"column":col});
-            }
-        }
-        return Some(signal);
+        let (path, row, col) = location
+            .strip_suffix(')')
+            .and_then(|v| v.rsplit_once('('))
+            .and_then(|(path, pair)| pair.split_once(',').map(|(row, col)| (path, row, col)))
+            .or_else(|| {
+                let (prefix, col) = location.rsplit_once(':')?;
+                let (path, row) = prefix.rsplit_once(':')?;
+                Some((path, row, col))
+            })?;
+        let at = tools::location(path, row.parse().ok()?, col.parse().ok()?, files)?;
+        return Some(json!({"tool":"typescript","code":format!("TS{code}"),"kind":kind,"location":at}));
     }
     let kind = if line.starts_with("AssertionError") || line.starts_with("E   AssertionError") {
         "assertion_failed"
