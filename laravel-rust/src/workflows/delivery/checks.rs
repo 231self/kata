@@ -67,16 +67,30 @@ pub(super) fn eligible(record: &Value) -> bool {
     record["inputs"]["_sdlc_feature"]["super_god_mode"] == true
         && record["_diagnostic_step"].is_null()
         && failure["node"] == "checks"
-        && failure["diagnostic"]["category"] == "inconclusive"
+        && matches!(
+            failure["diagnostic"]["category"].as_str(),
+            Some("inconclusive" | "unclassified" | "no_output")
+        )
         && failure["diagnostic"]["candidate"] == record["candidate"]
+}
+
+fn stable_diagnostic(diagnostic: &Value) -> Value {
+    let mut diagnostic = diagnostic.clone();
+    if let Some(object) = diagnostic.as_object_mut() {
+        object.remove("candidate");
+    }
+    diagnostic
 }
 
 pub(super) fn same_blocker(previous: &Value, current: &Value) -> bool {
     // A different candidate or a different line number must not reset the stop budget.
-    if previous["node"] != "checks" || current["node"] != "checks" {
-        return previous == current;
+    if previous["node"] != current["node"] || previous["error"] != current["error"] {
+        return false;
     }
-    if previous["error"] != current["error"] || previous["diagnostic"]["check"] != current["diagnostic"]["check"] {
+    if previous["node"] != "checks" {
+        return stable_diagnostic(&previous["diagnostic"]) == stable_diagnostic(&current["diagnostic"]);
+    }
+    if previous["diagnostic"]["check"] != current["diagnostic"]["check"] {
         return false;
     }
     let current_reproduction = current["diagnostic"]["reproduction"].is_object();
@@ -112,7 +126,9 @@ fn failure_keys(failures: &[Value]) -> Option<Vec<String>> {
     let mut keys = failures
         .iter()
         .filter_map(|failure| {
-            let test = failure["test"].as_str()?;
+            let test = failure["test"]
+                .as_str()
+                .or_else(|| failure["kind"].as_str().filter(|_| failure["error_class"].is_string()))?;
             let file = failure["file"].as_str().unwrap_or("");
             let class = failure["error_class"].as_str().unwrap_or("");
             let location = failure["location"]["path"].as_str().unwrap_or("");
@@ -213,23 +229,70 @@ pub(super) fn export(dir: &Path) -> Result<PathBuf> {
     Ok(exported)
 }
 
-pub(super) fn run(project: &Value, check: &Value, exported: &Path, files: &Value) -> Result<Option<Value>> {
+pub(super) fn run(project: &Value, check: &Value, exported: &Path, files: &Value) -> Result<(bool, Value)> {
     let args = array(&check["argv"])?.iter().map(text).collect::<Result<Vec<_>>>()?;
-    Ok(crate::repository::diagnostics::check(
+    let result = crate::repository::diagnostics::check(
         text(&project["check_image"])?,
         exported,
         &args,
         check["timeout"].as_u64().unwrap_or(600),
         files,
-    )
-    .err())
+    );
+    Ok(match result {
+        Ok(detail) => (true, detail),
+        Err(detail) => (false, detail),
+    })
 }
 
 pub(super) fn evidence(mut detail: Value, check: &Value, index: usize, stage: &str, revision: &str) -> Value {
+    detail["name"] = check["name"].clone();
+    detail["passed"] = json!(detail["status"] == "passed");
     detail["check"] = check["name"].clone();
     detail["index"] = json!(index);
     detail["stage"] = json!(stage);
     detail["candidate"] = json!(revision);
+    if detail["reproduction"].is_object() {
+        detail["reproduction"]["stage"] = json!(stage);
+        detail["reproduction"]["index"] = json!(index);
+    }
+    detail
+}
+
+pub(super) fn failure_evidence(detail: Value, error: &str, node: &str, revision: &Value) -> Value {
+    let mut detail = if detail.is_object() { detail } else { json!({}) };
+    let category = if error.contains("interrupted") {
+        "interrupted"
+    } else if error.contains("infrastructure") {
+        "infrastructure"
+    } else if error.contains("timeout") || error.contains("timed out") {
+        "timeout"
+    } else if error == "Review requested changes" {
+        "review"
+    } else {
+        "runner"
+    };
+    let defaults = [
+        ("status", json!("failed")),
+        ("category", json!(category)),
+        ("detail", json!(error)),
+        ("node", json!(node)),
+        ("stage", json!(node)),
+        ("candidate", revision.clone()),
+        ("exit_code", Value::Null),
+        ("timed_out", json!(false)),
+        (
+            "tests",
+            json!({"total":null,"passed":null,"failed":null,"unhandled":null}),
+        ),
+        ("output", json!({})),
+        ("signals", json!([])),
+        ("failures", json!([])),
+    ];
+    for (key, value) in defaults {
+        if detail.get(key).is_none() || (detail[key].is_null() && key != "candidate") {
+            detail[key] = value;
+        }
+    }
     detail
 }
 
@@ -252,8 +315,7 @@ pub(super) fn replay(record: &Value) -> Result<Value> {
     if sha != record["candidate"] || json!(files) != record["_files"] {
         return Err("Candidate changed");
     }
-    let detail = run(&project, check, &export(&scratch.0)?, &record["_files"])?
-        .unwrap_or_else(|| json!({"category":"passed","exit_code":0,"timed_out":false,"signals":[]}));
+    let (_, detail) = run(&project, check, &export(&scratch.0)?, &record["_files"])?;
     Ok(evidence(detail, check, index, "checks", &sha))
 }
 
@@ -277,6 +339,37 @@ mod tests {
         record["candidate"] = json!("a");
         record["_last_failure"]["node"] = json!("baseline");
         assert!(!eligible(&record));
+    }
+
+    #[test]
+    fn every_runner_failure_and_success_has_a_filled_evidence_shape() {
+        let diagnostic = failure_evidence(
+            Value::Null,
+            "Runner failed or exceeded limits",
+            "implement",
+            &json!("abc"),
+        );
+        assert_eq!(diagnostic["status"], "failed");
+        assert_eq!(diagnostic["category"], "runner");
+        assert_eq!(diagnostic["candidate"], "abc");
+        assert_eq!(
+            diagnostic["tests"],
+            json!({"total":null,"passed":null,"failed":null,"unhandled":null})
+        );
+        assert_eq!(diagnostic["output"], json!({}));
+        assert_eq!(diagnostic["signals"], json!([]));
+        assert_eq!(diagnostic["failures"], json!([]));
+        let passed = evidence(
+            json!({"status":"passed","category":"passed","tests":{"total":2,"passed":2,"failed":0,"unhandled":0},"output":{"stderr":"empty","stdout":"empty"},"signals":[],"failures":[]}),
+            &json!({"name":"unit"}),
+            0,
+            "checks",
+            "abc",
+        );
+        assert_eq!(passed["passed"], true);
+        assert_eq!(passed["status"], "passed");
+        assert_eq!(passed["category"], "passed");
+        assert_eq!(passed["tests"]["passed"], 2);
     }
 
     #[test]
@@ -318,5 +411,16 @@ mod tests {
         inconclusive["diagnostic"]["reproduction"] = json!({"status": "inconclusive", "failures": []});
         assert!(same_blocker(&first, &inconclusive));
         assert!(same_blocker(&first, &reproduced(assertion("recording.wav", "blob"))));
+        let review = |candidate: &str| {
+            json!({
+                "node": "review_route",
+                "error": "Review requested changes",
+                "diagnostic": {"findings": ["Message incomplete"], "candidate": candidate, "status": "failed"}
+            })
+        };
+        assert!(same_blocker(&review("one"), &review("two")));
+        let mut changed = review("two");
+        changed["diagnostic"]["findings"] = json!(["Different finding"]);
+        assert!(!same_blocker(&review("one"), &changed));
     }
 }

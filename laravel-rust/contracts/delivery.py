@@ -220,8 +220,8 @@ if cmd==['sh','check'] and open('src/message').read().strip()=='interrupted':
     print('TOKEN=private-test-credential',file=sys.stderr)
     sys.exit(137)
 if cmd==['sh','check'] and open('src/message').read().strip()=='colored-test':
-    print('\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m secret-vitest-name',file=sys.stderr)
-    print('\x1b[31m     \x1b[31m\u00d7 secret-vitest-name\x1b[39m',file=sys.stderr)
+    print('\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m colored-vitest-name',file=sys.stderr)
+    print('\x1b[31m     \x1b[31m\u00d7 colored-vitest-name\x1b[39m',file=sys.stderr)
     print('\x1b[31m\x1b[1mAssertionError\x1b[22m: secret-assertion\x1b[39m',file=sys.stderr)
     sys.exit(1)
 os.execvp(cmd[0],cmd)
@@ -286,7 +286,8 @@ if data['node']=='supervisor':
         assert d['candidate']==data['candidate'] and d['stage']=='checks' and d['check']=='candidate'
         assert d['category']=='code' and d['exit_code']==1 and not d['timed_out']
         assert [s['kind'] for s in d['signals']]==['test_failed','assertion_failed']
-        assert d['failures']==[{'test':'secret-vitest-name'}]
+        assert d['failures']==[{'test':'colored-vitest-name','error_class':'AssertionError','message':'Assertion failed'}]
+        assert d['tests']=={'total':None,'passed':None,'failed':None,'unhandled':None}
         assert not data['replay_available']
         decision['steps']=['Replace the broken colored test fixture message']
     elif title.startswith('repro-'):
@@ -335,8 +336,8 @@ if data['node']=='supervisor':
         d=data['failure']['diagnostic']
         assert d['candidate']==data['candidate'] and d['stage']=='checks' and d['check']=='candidate'
         assert d['exit_code']==2 and not d['timed_out']
-        if d['category']=='inconclusive' or title=='diag-twice':
-            assert data['replay_available']==(d['category']=='inconclusive')
+        if d['category']=='unclassified' or title=='diag-twice':
+            assert data['replay_available']==(d['category']=='unclassified')
             decision=dict(action='replay_check',candidate=data['candidate'],diagnosis='Need evidence')
             if title=='diag-command': decision['argv']=['other']
             if title=='diag-stale': decision['candidate']='0'*40
@@ -1173,6 +1174,13 @@ def exercise(root):
                 c["candidate"] == run["candidate"] and c["passed"]
                 for c in [*run["checks"], *run["reviews"].values()]
             )
+            for check in run["checks"]:
+                assert check["status"] == "passed"
+                assert check["category"] == "passed"
+                assert check["exit_code"] == 0
+                assert set(check["tests"]) == {"total", "passed", "failed", "unhandled"}
+                assert set(check["output"]) == {"stderr", "stdout"}
+                assert check["failures"] == [] and check["signals"] == []
             assert [a["status"] for a in run["approvals"]] == ["pending"]
         colored = request(supervised["colored-test"])
         assert colored["status"] == "waiting_approval", colored["error"]
@@ -1186,7 +1194,7 @@ def exercise(root):
             signal["kind"] for signal in failed_check["output"]["diagnostic"]["signals"]
         ] == ["test_failed", "assertion_failed"]
         assert failed_check["output"]["diagnostic"]["failures"] == [
-            {"test": "secret-vitest-name"}
+            {"test": "colored-vitest-name", "error_class": "AssertionError", "message": "Assertion failed"}
         ]
         assert not any(
             event["kind"] == "super_god_mode.check_replayed"
@@ -1324,7 +1332,7 @@ def exercise(root):
             stopped = request(supervised[title])
             assert stopped["status"] == "failed" and not stopped["approvals"]
             assert len(request(supervised[title] + "/chain")["runs"]) == 1
-            assert sum(s["node_id"] == "repair" for s in stopped["steps"]) == 1
+            assert sum(s["node_id"] == "repair" for s in stopped["steps"]) == 1, title
         assert (
             request(supervised["proposal"] + "/chain")["runs"][0]["supervisor"][
                 "spec_change"
