@@ -1,6 +1,7 @@
 """Require a configured regression check to fail before a Bugfix can proceed."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -149,6 +150,110 @@ print(json.dumps({'patch':patch}))""",
     print("Bugfix verified:", env["DB_CONNECTION"])
 
 
+def exercise_claude(root, graph):
+    env, repo, git, _ = fixture(root)
+    contract = repo / ".kata/project.json"
+    policy = json.loads(contract.read_text())
+    policy["definition_of_done"]["require"].append("Allow a regression file")
+    contract.write_text(json.dumps(policy))
+    git("commit", "-qam", "Allow a regression file")
+    config = Path(env["KATA_DISCOVERY_CONFIG"])
+    discovery = json.loads(config.read_text())
+    discovery["flows"].append(graph)
+    guard = Path(__file__).resolve().parents[1] / "scripts" / "claude_guard.py"
+    log = root / "bugfix.calls"
+    cli = executable(
+        root / "claude",
+        f"""import json,os,pathlib,sys
+args=sys.argv[1:]
+def arg(name): return args[args.index(name)+1]
+assert 'SECRET' not in os.environ and '--restricted' in args
+assert arg('--model') == 'opus'
+raw=sys.stdin.read()
+def record(node,title):
+    with pathlib.Path({str(log)!r}).open('a') as f: f.write(node+' '+title+'\\n')
+if 'Task:\\n' in raw:
+    req=json.loads(raw.split('Task:\\n',1)[1].rsplit('\\nFiles:\\n',1)[0])
+    node=req['node']; title=req['spec']['title']
+    record(node,title)
+    if node=='plan':
+        print(json.dumps(dict(subtype='success',is_error=False,result='Plan the change.')))
+    elif node=='suggest':
+        assert req['execution']=='files' and '+after' in req['patch']
+        reply=dict(candidate=req['candidate'],title='Fix message',expected_behavior='Show fixed',rationale='Incomplete message',test_path='src/test_message.py')
+        print(json.dumps(dict(subtype='success',is_error=False,result=json.dumps(reply))))
+    elif node=='reproduce':
+        expected='after' if title=='already' else 'fixed'
+        pathlib.Path('src/test_message.py').write_text("from pathlib import Path\\ndef test_bugfix_regression():\\n    assert Path('src/message').read_text().strip() == '%s', 'wrong message'\\n" % expected)
+        print(json.dumps(dict(subtype='success',is_error=False,result='done')))
+    elif node=='implement':
+        pathlib.Path('src/message').write_text('fixed\\n' if req.get('bugfix') else 'after\\n')
+        print(json.dumps(dict(subtype='success',is_error=False,result='done')))
+    elif node=='repair':
+        print(json.dumps(dict(subtype='success',is_error=False,result='done')))
+    else:
+        raise AssertionError(node)
+else:
+    req=json.loads(raw.rsplit('\\nRequest:\\n',1)[1])
+    role=req['node']; title=req['spec']['title']
+    record(role,title)
+    passed=not (title=='block' and role=='acceptance')
+    reply=dict(candidate=req['candidate'],reviewer=role,passed=passed,findings=[] if passed else ['Message incomplete'])
+    print(json.dumps(dict(subtype='success',is_error=False,result='secret-raw-output',structured_output=reply)))
+""",
+    )
+    discovery["adapters"]["claude"] = {
+        "driver": "claude",
+        "executable": cli,
+        "guard": str(guard),
+        "models": {role: "opus" for role in ("plan", "implement", "acceptance", "maintainability", "repair", "supervisor", "suggest", "reproduce")},
+    }
+    discovery["models"]["claude"] = [{"id": "opus", "label": "opus", "efforts": ["low", "medium", "high"]}]
+    discovery["runners"].append({"id": "claude", "name": "Claude Code", "available": True})
+    config.write_text(json.dumps(discovery))
+
+    def post(path, payload, status=202):
+        return request(path, status, method="POST", payload=payload)
+
+    def work():
+        subprocess.run([BINARY, "queue:work", "--stop-when-empty"], env=env, check=True, timeout=180)
+
+    spec = {"title": "block", "brief": "Update message", "acceptance": ["Correct message"]}
+    with server(env):
+        parent = "/api/runs/" + post("/api/features", {
+            "project": "messages",
+            "runner": "claude",
+            "flow_version": 2,
+            "expected_base_sha": git("rev-parse", "HEAD"),
+            "spec": spec,
+        })["id"]
+    work()
+    with server(env):
+        before = request(parent)
+        assert before["status"] == "failed" and before["error"] == "No change after repair", before.get("error")
+        assert post(parent + "/bugfix/suggest", {"runner": "claude"}, 200)["test_path"] == "src/test_message.py"
+        child = "/api/runs/" + post(parent + "/bugfix", {
+            "spec": dict(spec, title="fix"),
+            "runner": "claude",
+            "test_path": "src/test_message.py",
+            "request_id": "claude-fix",
+        })["id"]
+    work()
+    with server(env):
+        fixed = request(child)
+        assert fixed["status"] == "waiting_approval", fixed.get("error")
+        assert set(fixed["reviews"]) == {"acceptance", "maintainability"}
+        lines = log.read_text().splitlines()
+        assert "suggest block" in lines
+        assert any(line == "reproduce fix" for line in lines)
+        assert any(line == "implement fix" for line in lines)
+        assert "acceptance fix" in lines and "maintainability fix" in lines
+    print("Claude Bugfix verified:", env["DB_CONNECTION"])
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp), yaml.safe_load(Path(sys.argv[2]).read_text()))
+    if "KATA_TEST_POSTGRES_URL" not in os.environ:
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise_claude(Path(tmp), yaml.safe_load(Path(sys.argv[2]).read_text()))

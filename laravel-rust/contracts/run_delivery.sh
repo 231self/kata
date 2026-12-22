@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 export RUSTUP_TOOLCHAIN=1.100.1 CARGO_TARGET_DIR="$HOME/target" CARGO_INCREMENTAL=0
-export KATA_RUST_BINARY="$CARGO_TARGET_DIR/debug/kata-laravel-rust"
+export KATA_RUST_BINARY="$CARGO_TARGET_DIR/debug/kata"
 unset KATA_TEST_POSTGRES_URL
 cp -R /opt/laravel-rust-deps/node_modules .
 npm run build

@@ -13,4 +13,4 @@ CONFIG=.cargo/config.toml
 if [ -f /opt/laravel-rust/cargo-config.toml ]; then CONFIG=/opt/laravel-rust/cargo-config.toml; fi
 RUSTUP_TOOLCHAIN=1.100.1 cargo --config "$CONFIG" test --locked --offline
 RUSTUP_TOOLCHAIN=1.100.1 cargo --config "$CONFIG" build --locked --offline
-python3 contracts/delivery.py "${CARGO_TARGET_DIR:-target}/debug/kata-laravel-rust"
+python3 contracts/delivery.py "${CARGO_TARGET_DIR:-target}/debug/kata"

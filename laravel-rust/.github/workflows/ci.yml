@@ -18,7 +18,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       DB_CONNECTION: sqlite
-      DATABASE_URL: sqlite:/tmp/kata-laravel-rust-ci.sqlite
+      DATABASE_URL: sqlite:/tmp/kata-ci.sqlite
       DB_URL: ''
       DB_DATABASE: ''
       APP_ENV: testing

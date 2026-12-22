@@ -9,7 +9,9 @@ use std::{
 };
 
 pub fn routes(route: &mut Router) {
-    route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
+    route.get("/version", async || {
+        Json(json!({ "laravel": laravel::VERSION, "kata": env!("CARGO_PKG_VERSION") }))
+    });
     route.get("/health", health);
     route.get("/config", config);
     route.get("/graphs", graphs);
@@ -35,6 +37,7 @@ pub fn routes(route: &mut Router) {
     route.get("/runs/{run_id}/approvals", runs::approvals);
     route.get("/runs/{run_id}/feedback", runs::feedback);
     route.get("/runs/{run_id}/outcome", runs::outcome);
+    route.post("/runs/{run_id}/outcome/open", runs::open_outcome_file);
     route.post("/runs/{run_id}/approvals/{approval_id}", runs::decide_approval);
     route.post("/runs/{run_id}/input", runs::provide_input);
     route.post("/runs/{run_id}/stop", runs::stop);

@@ -16,6 +16,12 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 - `resources/js/pages/` — Inertia React page components.
 - `tests/` — Feature and direct component tests (`#[laravel::test]`).
 
+## Version and releases
+
+- Current Kata version: `0.3.0` (`laravel-rust/Cargo.toml`, package and binary `kata`).
+- For each release, bump the package version in `laravel-rust/Cargo.toml` and the matching `kata` entry in `laravel-rust/Cargo.lock`.
+- Kata is distributed as source and built locally; there is no GitHub release build workflow or prebuilt archive. Build the frontend before Rust with `npm run build` because `public/build/` and `resources/views/` are embedded into the `kata` binary at compile time.
+
 ## Commands
 
 - Run tests: `cargo test` (filter by name, e.g. `cargo test posts`)
@@ -24,7 +30,7 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 - Format Rust: `cargo fmt`
 - Typecheck frontend: `npm run types:check`
 - Lint/format frontend: `npm run check` / `npm run check:fix`
-- Build frontend assets: `npm run build` (or `npm run build:ssr` for SSR)
+- Build frontend assets: `npm run build` (or `npm run build:ssr` for SSR) before `cargo build`; the assets are embedded in the binary.
 
 ## Conventions
 

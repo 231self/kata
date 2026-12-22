@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { defineConfig } from '@playwright/test';
 
 const home = process.env.HOME ?? '/check-home';
-const binary = process.env.KATA_RUST_BINARY ?? join(home, 'target/debug/kata-laravel-rust');
+const binary = process.env.KATA_RUST_BINARY ?? join(home, 'target/debug/kata');
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
     ?? (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
 

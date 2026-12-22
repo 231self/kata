@@ -671,6 +671,190 @@ print(json.dumps(result))
                 ), run["error"]
 
 
+def exercise_claude_native(root):
+    env, repo, git, base = fixture(root)
+    editor_log = root / "editor.log"
+    env["KATA_OPEN_EDITOR"] = executable(
+        root / "open-editor",
+        f"""import pathlib,sys
+with pathlib.Path({str(editor_log)!r}).open('a') as log:
+    log.write(sys.argv[1]+'\\n')
+""",
+    )
+    config = Path(env["KATA_DISCOVERY_CONFIG"])
+    discovery = json.loads(config.read_text())
+    guard = Path(__file__).resolve().parents[1] / "scripts" / "claude_guard.py"
+    assert guard.is_file()
+
+    def guard_check(event, write, expected):
+        result = subprocess.run(
+            [str(guard), *(["--write"] if write else [])],
+            cwd=repo,
+            input=json.dumps(event),
+            text=True,
+            capture_output=True,
+        )
+        assert (result.returncode == 0) == expected, (event, result.returncode)
+    guard_check({"cwd": str(repo), "tool_name": "Read", "tool_input": {"file_path": "src/message"}}, False, True)
+    guard_check({"cwd": str(repo), "tool_name": "Read", "tool_input": {"file_path": str(repo / "src/message")}}, False, True)
+    guard_check({"cwd": str(repo), "tool_name": "Read", "tool_input": {"file_path": str(root / "outside")}}, False, False)
+    guard_check({"cwd": str(repo), "tool_name": "Edit", "tool_input": {"file_path": "src/message"}}, False, False)
+    guard_check({"cwd": str(repo), "tool_name": "Edit", "tool_input": {"file_path": "src/message"}}, True, True)
+    guard_check({"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": "tests/new.txt"}}, True, True)
+    guard_check({"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": ".env.local"}}, True, False)
+    guard_check({"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": ".git/config"}}, True, False)
+    guard_check({"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": "../escape"}}, True, False)
+
+    call_log = root / "native.calls"
+    claude_cli = executable(
+        root / "claude",
+        f"""import json,os,pathlib,sys
+assert 'SECRET' not in os.environ
+args=sys.argv[1:]
+def arg(name): return args[args.index(name)+1]
+assert '--restricted' in args and '--no-session-persistence' in args
+assert '--strict-mcp-config' in args and '--disable-slash-commands' in args
+assert arg('--permission-mode') == 'dontAsk'
+raw=sys.stdin.read()
+if 'Task:\\n' in raw:
+    req=json.loads(raw.split('Task:\\n',1)[1].rsplit('\\nFiles:\\n',1)[0])
+    node=req['node']; title=req['spec']['title']
+    expected={{'plan':'model-plan','implement':'model-implement','repair':'model-repair','supervisor':'model-plan','reproduce':'model-implement','suggest':'model-plan'}}[node]
+    assert arg('--model') == expected, (node,arg('--model'))
+    edit=node in ('implement','repair','reproduce')
+    tools='Read,Edit,Write' if edit else 'Read'
+    assert arg('--tools') == arg('--allowedTools') == tools
+    hook=json.loads(arg('--settings'))['hooks']['PreToolUse'][0]
+    assert hook['matcher'] == ('^(Read|Edit|Write)$' if edit else '^Read$')
+    command=hook['hooks'][0]['command']
+    assert (' --write' in command) == edit and 'claude_guard.py' in command
+    log=pathlib.Path({str(call_log)!r})
+    count=sum(1 for line in log.read_text().splitlines() if line == node+' '+title) if log.exists() else 0
+    with log.open('a') as f: f.write(node+' '+title+'\\n')
+    usage=dict(input_tokens=10,output_tokens=4,cache_creation_input_tokens=0,cache_read_input_tokens=1)
+    if node=='plan':
+        print(json.dumps(dict(subtype='success',is_error=False,result='Implement the message change.',usage=usage)))
+        sys.exit()
+    if node in ('implement','repair'):
+        if title=='native-implement-retry' and node=='implement' and count==0:
+            pass
+        elif title=='native-supervise' and node=='implement':
+            pathlib.Path('src/message').write_text('partial\\n')
+        else:
+            pathlib.Path('src/message').write_text('after\\n')
+        print(json.dumps(dict(subtype='success',is_error=False,result='done',usage=usage)))
+        sys.exit()
+    if node=='supervisor':
+        assert 'retry_reason' not in req or req.get('retry_reason') == 'The previous reply was empty, truncated or not one valid JSON object. Return exactly the documented JSON object and no prose.'
+        decision=dict(action='recover',diagnosis='Message still needs work',candidate=req['candidate'],steps=['Update the message'],verification='Run configured checks')
+        print(json.dumps(dict(subtype='success',is_error=False,result=json.dumps(decision),usage=usage)))
+        sys.exit()
+    raise AssertionError(node)
+assert arg('--tools') == arg('--allowedTools') == 'Read'
+hook=json.loads(arg('--settings'))['hooks']['PreToolUse'][0]
+assert hook['matcher'] == '^Read$' and ' --write' not in hook['hooks'][0]['command']
+req=json.loads(raw.rsplit('\\nRequest:\\n',1)[1])
+role=req['node']; title=req['spec']['title']
+log=pathlib.Path({str(call_log)!r})
+with log.open('a') as f: f.write(role+' '+title+'\\n')
+assert arg('--model') == {{'acceptance':'model-acceptance','maintainability':'model-maintainability'}}[role]
+schema=json.loads(arg('--json-schema'))
+assert schema['properties']['reviewer']['enum'] == [role]
+passed=not (title=='native-supervise' and role=='acceptance' and pathlib.Path('src/message').read_text().strip()!='after')
+reply=dict(candidate=req['candidate'],reviewer=role,passed=passed,findings=[] if passed else ['Message incomplete'])
+print(json.dumps(dict(subtype='success',is_error=False,result='secret-raw-output',structured_output=reply,usage=dict(input_tokens=10,output_tokens=4,cache_creation_input_tokens=0,cache_read_input_tokens=1))))
+""",
+    )
+    discovery["adapters"]["claude"] = {
+        "driver": "claude",
+        "executable": claude_cli,
+        "guard": str(guard),
+        "models": {role: "opus" for role in ("plan", "implement", "acceptance", "maintainability", "repair", "supervisor", "suggest", "reproduce")},
+    }
+    discovery["models"]["claude"] = [
+        {"id": model, "label": model, "efforts": ["low", "medium", "high", "xhigh", "max"]}
+        for model in ("model-plan", "model-implement", "model-acceptance", "model-maintainability", "model-repair")
+    ]
+    discovery["runners"].append({"id": "claude", "name": "Claude Code", "available": True})
+    config.write_text(json.dumps(discovery))
+    node_models = {
+        "plan": {"model": "model-plan", "effort": "high"},
+        "implement": {"model": "model-implement", "effort": None},
+        "acceptance": {"model": "model-acceptance", "effort": None},
+        "maintainability": {"model": "model-maintainability", "effort": None},
+        "repair": {"model": "model-repair", "effort": None},
+    }
+
+    def post(path, payload, status=202):
+        return request(path, status, method="POST", payload=payload)
+
+    def work():
+        subprocess.run([BINARY, "queue:work", "--stop-when-empty"], env=env, check=True, timeout=180)
+
+    with server(env):
+        assert request("/api/feature-runners/claude/models")[0]["id"] == "model-plan"
+        runs = {}
+        for title in ("native-basic", "native-implement-retry", "native-supervise"):
+            payload = {
+                "project": "messages",
+                "runner": "claude",
+                "flow_id": "feature-bootstrap",
+                "flow_version": 2,
+                "expected_base_sha": base,
+                "super_god_mode": title == "native-supervise",
+                "node_models": node_models,
+                "spec": {"title": title, "brief": "Change message", "acceptance": ["Update message"]},
+            }
+            runs[title] = "/api/runs/" + post("/api/features", payload)["id"]
+    work()
+    with server(env):
+        for title, path in runs.items():
+            run = request(path)
+            assert run["status"] == "waiting_approval", (title, run["error"])
+            assert run["candidate"] and set(run["reviews"]) == {"acceptance", "maintainability"}
+            assert "secret-raw-output" not in json.dumps(run)
+            plan_step = next(step for step in run["steps"] if step["node_id"] == "plan")
+            assert plan_step["usage"] == {
+                "calls": 1,
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 1,
+                "output_tokens": 4,
+                "total_tokens": 15,
+            }, plan_step["usage"]
+            completion = next(event for event in run["events"] if event["kind"] == "node.completed" and event["node_id"] == "plan")
+            assert completion["data"]["usage"]["total_tokens"] == 15
+            assert all(
+                step["usage"]["total_tokens"] >= 15
+                for step in run["steps"]
+                if step["node_id"] in {"plan", "implement", "acceptance", "maintainability"}
+            )
+        calls = call_log.read_text().splitlines()
+        def actual(title):
+            return [line.split()[0] for line in calls if line.endswith(" " + title)]
+        assert actual("native-basic") == [
+            "plan", "implement", "acceptance", "maintainability"
+        ]
+        assert actual("native-implement-retry") == [
+            "plan", "implement", "implement", "acceptance", "maintainability"
+        ]
+        assert actual("native-supervise") == [
+            "plan", "implement", "acceptance", "maintainability", "supervisor",
+            "repair", "acceptance", "maintainability",
+        ]
+        assert summary(runs["native-supervise"]) == "recover"
+        assert post(runs["native-basic"] + "/outcome/open", {"file": 0}, 200) == {"opened": "src/message"}
+        post(runs["native-basic"] + "/outcome/open", {"file": 99}, 404)
+        assert editor_log.read_text().strip() == str((repo / "src/message").resolve())
+    print("Native Claude runner passed:", env["DB_CONNECTION"])
+
+
+def summary(path):
+    events = request(path + "/events")
+    decisions = [e for e in events if e["kind"] == "super_god_mode.decision"]
+    return decisions[-1]["data"]["action"] if decisions else None
+
+
 def exercise(root):
     env, repo, git, base = fixture(root)
     credentials = base64.b64encode(b"kata:disposable-secret")
@@ -1413,6 +1597,13 @@ def exercise(root):
         assert retry["candidate"] == request(wrong)["candidate"]
         assert retry["steps"][0]["node_id"] == "checks"
         assert retry["events"][-1]["kind"] == "god_mode.stopped"
+        assert retry["events"][-1]["data"]["code"] == "candidate_mismatch"
+        attempts = [e["data"] for e in retry["events"] if e["kind"] == "review.invalid_evidence"]
+        assert [(d["attempt"], d["retry"]) for d in attempts] == [(1, True), (2, False)]
+        diagnostic = retry["artifacts"][-1]["data"]["diagnostic"]
+        assert diagnostic["code"] == "candidate_mismatch" and diagnostic["reviewer"] == "acceptance"
+        assert diagnostic == retry["steps"][-1]["output"]["diagnostic"]
+        assert diagnostic == next(e["data"]["diagnostic"] for e in retry["events"] if e["kind"] == "node.failed")
         fixed = request(repaired)
         summary = request(repaired + "/chain")["runs"][0]["blockers"]
         assert summary == {
@@ -1623,3 +1814,5 @@ if __name__ == "__main__":
     if "KATA_TEST_POSTGRES_URL" not in os.environ:
         with tempfile.TemporaryDirectory() as tmp:
             exercise_claude(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise_claude_native(Path(tmp))

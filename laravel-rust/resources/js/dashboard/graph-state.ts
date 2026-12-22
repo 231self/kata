@@ -1,10 +1,30 @@
-import { eventRoute, type RuntimeEvent, type WorkflowGraph } from "./api";
+import { eventRoute, type RuntimeEvent, type Usage, type WorkflowGraph } from "./api";
 
 export type NodeStatus = "pending" | "running" | "complete" | "finding" | "waiting" | "failed" | "stopped";
 
 export interface NodeState {
   status: NodeStatus;
   visits: number;
+  usage?: Usage;
+}
+
+export function formatTokens(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(count >= 10_000_000 ? 0 : 1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(count >= 100_000 ? 0 : 1)}K`;
+  return count.toLocaleString();
+}
+
+export function addUsage(current: Usage | undefined, next: Partial<Usage> | undefined): Usage | undefined {
+  if (!next) return current;
+  const base: Usage = current ?? { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+  return {
+    input_tokens: base.input_tokens + (next.input_tokens ?? 0),
+    cache_creation_input_tokens: base.cache_creation_input_tokens + (next.cache_creation_input_tokens ?? 0),
+    cache_read_input_tokens: base.cache_read_input_tokens + (next.cache_read_input_tokens ?? 0),
+    output_tokens: base.output_tokens + (next.output_tokens ?? 0),
+    total_tokens: base.total_tokens + (next.total_tokens ?? 0),
+    calls: (base.calls ?? 0) + (next.calls ?? 1),
+  };
 }
 
 export const statusLabels: Record<NodeStatus, string> = {
@@ -67,6 +87,7 @@ export function summarizeGraph(graph: WorkflowGraph, events: RuntimeEvent[]) {
       completed.add(node);
       state.status = event.data.approved === false ? "failed" :
         event.data.passed === false ? "finding" : "complete";
+      state.usage = addUsage(state.usage, event.data.usage as Partial<Usage> | undefined);
     }
     if (event.kind === "node.retry") state.status = "running";
     if (event.kind === "node.failed" || event.kind === "approval.expired" || event.kind === "approval.rejected") {
