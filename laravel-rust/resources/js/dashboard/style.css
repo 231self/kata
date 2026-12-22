@@ -833,3 +833,9 @@ select {
   .overview-title { align-items: flex-start; }
   .feature-recovery, .feature-intake { padding: 14px; }
 }
+.kata-version {
+  padding: 0.75rem 1.5rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  text-align: right;
+}

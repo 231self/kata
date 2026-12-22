@@ -142,6 +142,12 @@ Every successful or failed check stores the same structured evidence shape: `nam
 
 See [feature delivery](docs/features.md), [deployment and recovery](laravel-rust/CUTOVER.md), and the [Laravel Rust foundation notes](laravel-rust/README.foundation.md) for registry, discovery, runner, jj handoff, and recovery details.
 
+## Kata version
+
+The dashboard footer shows Kata’s version from `laravel-rust/Cargo.toml`. Bump
+that version and update `laravel-rust/Cargo.lock` for each release. Installed
+bundles also show the source revision from their `release.json` manifest.
+
 ## Run the deterministic demo
 
 The deterministic demo exercises the built-in `sdlc-demo` graph with a fixture workflow. Include its graph and `modes: ["demo"]`, `planners: ["deterministic"]` in `discovery.json`, then start it from the dashboard or API:

@@ -15,6 +15,7 @@ test('serves a working same-origin Inertia page offline', async ({ page }) => {
 
     await expect(page.locator('main')).toBeVisible();
     await expect(page.locator('body')).toContainText('Kata');
+    await expect(page.locator('footer.kata-version')).toHaveText(/^Kata v\d+\.\d+\.\d+(?: · [0-9a-f]{8})?$/i);
     await expect(page.getByTestId('project-contract-status')).toHaveText('Contract ready');
     await page.getByLabel('Project', {exact:true}).selectOption('messages');
     await page.getByRole('button', {name:'Import OpenSpec change'}).click();

@@ -89,24 +89,22 @@ fn report_failures(report: &Value, target: &str) -> Vec<Value> {
             if failures.len() >= 5 {
                 break 'results;
             }
-            let Some(test) = assertion_title(item) else {
-                continue;
-            };
+            let test = assertion_title(item);
             let message = item["failureMessages"]
                 .as_array()
                 .and_then(|messages| messages.iter().find_map(Value::as_str))
                 .unwrap_or("");
-            let first = message.lines().next().unwrap_or("").trim();
-            let (message_class, message_detail) = split_error_head(first);
-            let parsed = parse_failure_message(message);
-            let mut failure = json!({"test": test});
+            let message = plain(message);
+            let parsed = parse_failure_message(&message);
+            let mut failure = match test {
+                Some(test) => json!({"test":test}),
+                None => json!({"kind":"test_failed"}),
+            };
             if let Some(file) = file.clone() {
                 failure["file"] = json!(file);
             }
             if let Some(class) = parsed.error_class {
-                if message_class.as_deref() == Some(class.as_str())
-                    && let Some(safe) = safe_message(&class, message_detail)
-                {
+                if let Some(safe) = parsed.message {
                     failure["message"] = json!(safe);
                 }
                 failure["error_class"] = json!(class);
@@ -151,6 +149,7 @@ fn assertion_title(item: &Value) -> Option<String> {
 }
 
 struct ParsedFailure {
+    message: Option<&'static str>,
     error_class: Option<String>,
     error_code: Option<String>,
     location: Option<Value>,
@@ -160,17 +159,36 @@ struct ParsedFailure {
 fn parse_failure_message(message: &str) -> ParsedFailure {
     let bounded = message.chars().take(32768).collect::<String>();
     let mut lines = bounded.lines();
-    let first = lines.next().unwrap_or("").trim();
-    let (error_class, detail) = split_error_head(first);
+    let first = lines.find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+    let (mut error_class, detail) = split_error_head(first);
+    if error_class.is_none() && comparison(detail).is_some() {
+        error_class = Some("AssertionError".into());
+    }
     let error_code = error_code(first).or_else(|| error_code(detail));
-    let assertion = parse_assertion(detail);
+    let assertion = paired_values(lines.clone().take(200)).or_else(|| parse_assertion(detail));
     let location = lines.take(200).find_map(parse_stack_location);
     ParsedFailure {
+        message: error_class.as_deref().and_then(|class| safe_message(class, detail)),
         error_class,
         error_code,
         location,
         assertion,
     }
+}
+
+fn paired_values<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Value> {
+    let mut expected = None;
+    for line in lines.map(str::trim) {
+        if let Some(value) = line.strip_prefix("Expected:") {
+            expected = typed_summary(value);
+        } else if let Some(value) = line.strip_prefix("Received:") {
+            return Some(json!({"kind":"value_mismatch","operator":"compare",
+                "expected":expected?, "received":typed_summary(value)?}));
+        } else if !line.is_empty() {
+            break;
+        }
+    }
+    None
 }
 
 fn split_error_head(line: &str) -> (Option<String>, &str) {
@@ -235,7 +253,7 @@ fn parse_stack_location(line: &str) -> Option<Value> {
     let target = if let Some(open) = rest.rfind('(') {
         rest[open + 1..].trim_end_matches(')')
     } else {
-        rest.split_whitespace().next().unwrap_or("")
+        rest.split_whitespace().last().unwrap_or("")
     };
     let target = target.strip_prefix("file://").unwrap_or(target);
     let mut parts = target.rsplitn(3, ':');
@@ -523,7 +541,7 @@ fn summarize(
             "unrecognized"
         };
         let mut pending = None;
-        let mut current = None;
+        let mut current: Option<usize> = None;
         if let Some(report) = test_report(stream) {
             kind = "test_report";
             for (key, field) in [
@@ -546,8 +564,9 @@ fn summarize(
                 add(&mut failures, entry, 5);
             }
             if let Some(errors) = report["unhandledErrors"].as_array() {
-                tests["unhandled"] = json!(errors.len());
-                let before = failures.len();
+                if tests["unhandled"].is_null() {
+                    tests["unhandled"] = json!(errors.len());
+                }
                 for error in errors.iter().take(5) {
                     unhandled = true;
                     let mut entry = json!({"kind":"unhandled_error"});
@@ -559,17 +578,30 @@ fn summarize(
                     }
                     add(&mut failures, entry, 5);
                 }
-                if failures.len() == before {
-                    add(&mut failures, json!({"kind":"unhandled_error"}), 5);
-                }
-            } else if report["numUnhandledErrors"].as_u64().is_some_and(|n| n > 0) {
-                add(&mut failures, json!({"kind":"unhandled_error"}), 5);
             }
         }
+        let mut expected = None;
         for bytes in stream.split(|b| *b == b'\n') {
             let Ok(line) = std::str::from_utf8(bytes) else { continue };
             let line = plain(line);
             let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(index) = current
+                && failures[index]["error_class"] == "AssertionError"
+            {
+                if line.starts_with("Expected:") {
+                    expected = Some(line.to_owned());
+                    continue;
+                }
+                if let Some(first) = expected.take()
+                    && let Some(pair) = paired_values([first.as_str(), line].into_iter())
+                {
+                    failures[index]["assertion"] = pair;
+                    continue;
+                }
+            }
             if line.contains("No space left on device")
                 || line.contains("Cannot connect to the Docker daemon")
                 || line.contains("JavaScript heap out of memory")
@@ -608,8 +640,20 @@ fn summarize(
                 continue;
             }
             if let Some(failure) = failed_test(line) {
-                add(&mut failures, failure.clone(), 5);
-                current = failures.iter().position(|f| f == &failure);
+                current = failures.iter().position(|f| {
+                    f["test"] == failure["test"]
+                        && (f["file"].is_null() || failure["file"].is_null() || f["file"] == failure["file"])
+                });
+                if let Some(index) = current {
+                    if failure["file"].is_string() {
+                        failures[index]["file"] = failure["file"].clone();
+                    }
+                } else if failures.len() < 5 {
+                    current = Some(failures.len());
+                    failures.push(failure);
+                } else {
+                    current = None;
+                }
                 pending = None;
             }
             if let Some(item) = classify(line, files) {
@@ -631,7 +675,8 @@ fn summarize(
                 } else if current.is_none() && class != "Error" {
                     let mut entry = json!({"kind":"exception"});
                     exception(&mut entry, &class, detail);
-                    add(&mut failures, entry, 5);
+                    add(&mut failures, entry.clone(), 5);
+                    current = failures.iter().position(|f| f == &entry);
                     if kind == "unrecognized" {
                         kind = "code";
                     }
@@ -644,6 +689,23 @@ fn summarize(
             }
         }
         output[source] = json!(kind);
+    }
+    // Vitest may print the test on stdout and the assertion on stderr.
+    // Only join an unambiguous pair. Never guess between several failed tests.
+    if failures.len() == 2
+        && failures
+            .iter()
+            .any(|f| f["test"].is_string() && f["error_class"].is_null())
+        && let Some(index) = failures
+            .iter()
+            .position(|f| f["kind"] == "exception" && f["error_class"] == "AssertionError")
+    {
+        let mut detail = failures.remove(index);
+        detail.as_object_mut().unwrap().remove("kind");
+        failures[0]
+            .as_object_mut()
+            .unwrap()
+            .append(detail.as_object_mut().unwrap());
     }
     unhandled |= tests["unhandled"].as_u64().unwrap_or(0) > 0;
     if unhandled {
@@ -679,7 +741,7 @@ fn summarize(
         failures.clear();
     }
     json!({
-        "status":match category { "passed"=>"passed", "code"=>"failed", _=>"inconclusive" },
+        "status":match category { "passed"=>"passed", "code"=>"failed", _ if target.is_empty()=>"failed", _=>"inconclusive" },
         "tests":tests,
         "output":output,
         "signal":signal,
@@ -733,6 +795,7 @@ fn bounded_title(raw: &str) -> Option<String> {
     let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if sensitive(&title)
         || title.contains(['/', '\\', '@', '=', ':', '`', '$', ';', '{', '}', '<', '"'])
+        || title.split_whitespace().any(|word| word.len() > 48)
         || title.chars().any(char::is_control)
     {
         return None;
@@ -882,7 +945,7 @@ mod tests {
 
     #[test]
     fn failing_test_names_are_cleaned_bounded_and_deduplicated() {
-        let long = "x".repeat(240);
+        let long = "a long title ".repeat(24);
         let log = format!(
             " FAIL  frontend/tests/retry.test.tsx > suite > retries native recording\n× fallback duration 12ms\n× fallback duration 12ms\nFAIL /workspace/frontend/tests/a.test.ts > workspace path\nFAIL ../secret.test.ts > traversal\nFAIL frontend/tests/../../escape.test.ts > unsafe path\nFAIL one\nFAIL two\nFAIL three\nFAIL {long}\n"
         );
@@ -1006,7 +1069,7 @@ mod tests {
             [br#"{"numFailedTests": 1, "testResults": []}"#, b""],
             &Value::Null,
         );
-        assert_eq!(empty["status"], "inconclusive");
+        assert_eq!(empty["status"], "failed");
         assert_eq!(empty["category"], "unclassified");
         assert_eq!(empty["failures"], json!([]));
     }
@@ -1047,6 +1110,37 @@ mod tests {
         assert_eq!(result["failures"][0]["message"], "Assertion failed");
         assert_eq!(result["failures"][0]["location"]["path"], "tests/a.test.tsx");
         assert!(!result.to_string().contains("private"));
+    }
+
+    #[test]
+    fn vitest_combined_test_keeps_assertion_in_split_streams_and_json() {
+        let test = "applies safe-area padding to the editorial frame around its header, content and footer";
+        let file = "src/PublicSafeArea.test.tsx";
+        let stdout = format!(" FAIL  {file} > {test}\n");
+        let assertion = "\n\x1b[31mAssertionError\x1b[0m: expected values to match\n\nExpected: 'https://example.invalid/private'\nReceived: ''\n ❯ Object.check src/PublicSafeArea.test.tsx:23:7\n";
+        let report = json!({
+            "numFailedTests":1,
+            "testResults":[{"name":file,"assertionResults":[
+                {"title":test,"status":"failed","failureMessages":[assertion]}
+            ]}]
+        })
+        .to_string();
+        for streams in [
+            [assertion.as_bytes(), stdout.as_bytes()],
+            [b"".as_slice(), report.as_bytes()],
+        ] {
+            let result = summary(Some(1), false, streams, &Value::Null);
+            assert_eq!(result["failures"].as_array().unwrap().len(), 1);
+            let failure = &result["failures"][0];
+            assert_eq!(failure["test"], test);
+            assert_eq!(failure["file"], file);
+            assert_eq!(failure["error_class"], "AssertionError");
+            assert_eq!(failure["message"], "Assertion failed");
+            assert_eq!(failure["assertion"]["expected"]["redacted"], true);
+            assert_eq!(failure["assertion"]["received"]["value"], "");
+            assert_eq!(failure["location"], json!({"path":file,"line":23,"column":7}));
+            assert!(!result.to_string().contains("example.invalid"));
+        }
     }
 
     #[test]
