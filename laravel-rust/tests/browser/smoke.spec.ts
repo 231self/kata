@@ -49,6 +49,10 @@ test('serves a working same-origin Inertia page offline', async ({ page }) => {
     await expect(page.getByTestId('run-status')).toContainText('Converged');
     await page.getByText('Outcome', {exact:true}).first().click();
     await expect(page.getByText('src/message', {exact:true}).first()).toBeVisible();
+    const openFile = page.getByLabel('Open src/message in default editor');
+    await expect(openFile).toBeVisible();
+    await expect(openFile).toHaveText('');
+    await expect(openFile.locator('svg')).toBeVisible();
     await page.getByText('src/message', {exact:true}).first().click();
     await expect(page.locator('.outcome-diff')).toContainText('+after');
     await expect(page.getByRole('heading',{name:'Spec progress'})).toBeVisible();

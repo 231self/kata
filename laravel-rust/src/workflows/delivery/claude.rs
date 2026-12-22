@@ -1,6 +1,7 @@
 //! Native Claude Code runner for feature planning, implementation and repair.
 //! Claude edits only isolated scratch checkouts through a guarded file tool set.
 use super::*;
+use std::collections::HashMap;
 
 fn command_quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', "'\\''"))
@@ -31,11 +32,6 @@ pub(super) fn usage_from_envelope(envelope: &Value) -> Option<Value> {
     })
 }
 
-pub(super) fn usage_from_bytes(output: &[u8]) -> Option<Value> {
-    let envelope: Value = serde_json::from_slice(output).ok()?;
-    usage_from_envelope(&envelope)
-}
-
 fn with_usage(mut reply: Value, usage: Option<Value>) -> Value {
     if let Some(usage) = usage {
         reply["usage"] = usage;
@@ -43,7 +39,118 @@ fn with_usage(mut reply: Value, usage: Option<Value>) -> Value {
     reply
 }
 
-pub(super) fn run(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
+struct ClaudeStream {
+    live: LiveActivity,
+    raw: Vec<u8>,
+    events: bool,
+    envelope: Option<Value>,
+    tools: HashMap<String, String>,
+}
+
+impl ClaudeStream {
+    fn new(live: &LiveActivity) -> Self {
+        Self {
+            live: live.clone(),
+            raw: Vec::new(),
+            events: false,
+            envelope: None,
+            tools: HashMap::new(),
+        }
+    }
+
+    fn line(&mut self, line: &[u8]) -> Result<()> {
+        if line.is_empty() {
+            return Ok(());
+        }
+        let parsed = serde_json::from_slice::<Value>(line).ok();
+        let kind = parsed
+            .as_ref()
+            .and_then(|value| value["type"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_default();
+        if matches!(
+            kind.as_str(),
+            "system" | "assistant" | "user" | "result" | "stream_event" | "rate_limit_event"
+        ) && let Some(value) = parsed
+        {
+            self.events = true;
+            match kind.as_str() {
+                "assistant" => {
+                    self.live.emit("assistant_turn", None, None);
+                    if let Some(blocks) = value["message"]["content"].as_array() {
+                        for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
+                            let name = block["name"].as_str().filter(|name| {
+                                !name.is_empty()
+                                    && name.len() <= 64
+                                    && name.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/')
+                                    })
+                            });
+                            if let (Some(id), Some(name)) = (block["id"].as_str(), name) {
+                                self.tools.insert(id.to_owned(), name.to_owned());
+                                self.live.emit("tool_started", Some(name), None);
+                            }
+                        }
+                    }
+                }
+                "user" => {
+                    if let Some(blocks) = value["message"]["content"].as_array() {
+                        for block in blocks.iter().filter(|block| block["type"] == "tool_result") {
+                            let name = block["tool_use_id"].as_str().and_then(|id| self.tools.remove(id));
+                            let kind = if block["is_error"] == true {
+                                "tool_failed"
+                            } else {
+                                "tool_finished"
+                            };
+                            self.live.emit(kind, name.as_deref(), None);
+                        }
+                    }
+                }
+                "result" => {
+                    self.envelope = Some(json!({
+                        "is_error": value["is_error"],
+                        "subtype": value["subtype"],
+                        "result": value["result"],
+                        "structured_output": value["structured_output"],
+                        "usage": value["usage"],
+                    }));
+                }
+                "stream_event" if value["event"]["type"] == "error" => {
+                    self.live.emit("provider_error", None, None);
+                }
+                "system" if value["subtype"] == "error" => {
+                    self.live.emit("provider_error", None, None);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if !self.events {
+            self.raw.extend_from_slice(line);
+            self.raw.push(b'\n');
+            if self.raw.len() > 2_000_000 {
+                return Err("Runner output limit exceeded");
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value> {
+        if self.events {
+            self.envelope.ok_or("Invalid runner response")
+        } else {
+            serde_json::from_slice(&self.raw).map_err(|_| "Invalid runner response")
+        }
+    }
+}
+
+pub(super) fn invoke_stream(command: Command, prompt: Vec<u8>, live: &LiveActivity) -> Result<Value> {
+    let mut stream = ClaudeStream::new(live);
+    stream_lines(command, prompt, |line| stream.line(line))?;
+    stream.finish()
+}
+
+pub(super) fn run(config: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Result<Value> {
     let node = text(&request["node"])?;
     if request["execution"] == "docker" {
         return Err("Claude Code does not support Docker command execution");
@@ -99,7 +206,8 @@ pub(super) fn run(config: &Value, dir: &Path, request: &Value) -> Result<Value> 
             "--model",
             model,
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--settings",
             &settings.to_string(),
         ]);
@@ -113,8 +221,7 @@ pub(super) fn run(config: &Value, dir: &Path, request: &Value) -> Result<Value> 
         cmd.args(["--effort", effort]);
     }
     let prompt = runner_prompt(dir, request, node)?;
-    let output = bounded(cmd, prompt.into_bytes())?;
-    let envelope: Value = serde_json::from_slice(&output).map_err(|_| "Invalid runner response")?;
+    let envelope = invoke_stream(cmd, prompt.into_bytes(), live)?;
     if envelope["is_error"] != false || envelope["subtype"] != "success" {
         return Err("Claude execution failed");
     }
@@ -138,19 +245,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claude_stream_reports_tools_and_builds_the_final_envelope() {
+        let live = LiveActivity::new(
+            &json!({"id":"","inputs":{"_sdlc_feature":{"runner":"claude"}}}),
+            "plan",
+            "step",
+        );
+        let mut stream = ClaudeStream::new(&live);
+        for line in [
+            json!({"type":"system","subtype":"init"}),
+            json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"Read","input":{"file_path":"secret"}}]}}),
+            json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","is_error":false,"content":"secret file"}]}}),
+            json!({"type":"result","subtype":"success","is_error":false,"result":"Final reply","usage":{"input_tokens":10,"output_tokens":4,"cache_creation_input_tokens":2,"cache_read_input_tokens":1}}),
+        ] {
+            stream.line(line.to_string().as_bytes()).unwrap();
+        }
+        let rows = live.streamed();
+        assert_eq!(
+            rows.iter().map(|row| row["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["assistant_turn", "tool_started", "tool_finished"]
+        );
+        assert_eq!(rows[1]["tool"], "Read");
+        assert!(!rows.iter().any(|row| row.to_string().contains("secret")));
+        let envelope = stream.finish().unwrap();
+        assert_eq!(envelope["result"], "Final reply");
+        assert_eq!(usage_from_envelope(&envelope).unwrap()["total_tokens"], 17);
+    }
+
+    #[test]
+    fn claude_legacy_json_envelope_remains_supported() {
+        let live = LiveActivity::none();
+        let mut stream = ClaudeStream::new(&live);
+        stream
+            .line(br#"{"subtype":"success","is_error":false,"result":"{\"ok\":true}","usage":{"input_tokens":2,"output_tokens":3}}"#)
+            .unwrap();
+        let envelope = stream.finish().unwrap();
+        assert_eq!(envelope["result"], "{\"ok\":true}");
+        assert_eq!(usage_from_envelope(&envelope).unwrap()["total_tokens"], 5);
+    }
+
+    #[test]
     fn claude_requires_a_selected_or_configured_model_and_rejects_docker() {
         let config = json!({"executable":"/missing/claude","guard":"/missing/guard.py","models":{"plan":"opus"}});
         let dir = Path::new("/tmp");
+        let live = LiveActivity::none();
         assert_eq!(
-            run(&config, dir, &json!({"node":"plan","execution":"docker"})),
+            run(&config, dir, &json!({"node":"plan","execution":"docker"}), &live),
             Err("Claude Code does not support Docker command execution")
         );
         assert_eq!(
-            run(&config, dir, &json!({"node":"plan"})),
+            run(&config, dir, &json!({"node":"plan"}), &live),
             Err("Invalid Claude configuration")
         );
         assert_eq!(
-            run(&config, dir, &json!({"node":"repair"})),
+            run(&config, dir, &json!({"node":"repair"}), &live),
             Err("Missing runner model")
         );
     }

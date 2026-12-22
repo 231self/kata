@@ -390,11 +390,12 @@ select {
 .outcome-requirements small, .outcome-excluded small { display: block; color: var(--muted); }
 .outcome-evidence { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
 .outcome-evidence .button { min-height: 26px; padding: 0 6px; font-size: 10px; }
-.outcome-files details > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; list-style: none; }
+.outcome-files details > summary { display: flex; align-items: center; gap: 5px; list-style: none; }
 .outcome-files details > summary::-webkit-details-marker { display: none; }
-.outcome-file-summary { min-width: 0; overflow-wrap: anywhere; }
-.outcome-open-button { display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 3px 6px; border: 1px solid #bcd4c5; border-radius: 5px; background: #f5fbf7; color: #245d47; font-size: 9px; font-weight: 800; }
-.outcome-open-button:hover:not(:disabled) { background: #e6f4eb; border-color: #8db7a0; }
+.outcome-file-summary { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.outcome-open-button { display: inline-grid; place-items: center; vertical-align: middle; width: 20px; height: 20px; margin-left: 4px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #3d6f5a; opacity: .78; }
+.outcome-open-button:hover:not(:disabled), .outcome-open-button:focus-visible { background: #e6f4eb; color: #1f5c43; opacity: 1; }
+.outcome-open-button:disabled { opacity: .38; }
 .outcome-open-note { margin-top: 4px; color: #35624f; }
 .outcome-open-error { margin-top: 4px; color: #96382d; }
 .outcome-diff { margin-top: 6px; }

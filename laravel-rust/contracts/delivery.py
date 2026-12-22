@@ -732,8 +732,12 @@ if 'Task:\\n' in raw:
     count=sum(1 for line in log.read_text().splitlines() if line == node+' '+title) if log.exists() else 0
     with log.open('a') as f: f.write(node+' '+title+'\\n')
     usage=dict(input_tokens=10,output_tokens=4,cache_creation_input_tokens=0,cache_read_input_tokens=1)
+    def streamed(tool, text):
+        print(json.dumps(dict(type='assistant',message=dict(role='assistant',content=[dict(type='tool_use',id='tool-1',name=tool,input=dict(file_path='src/message'))]))))
+        print(json.dumps(dict(type='user',message=dict(role='user',content=[dict(type='tool_result',tool_use_id='tool-1',is_error=False,content='secret file contents')]))))
+        print(json.dumps(dict(type='result',subtype='success',is_error=False,result=text,usage=usage)))
     if node=='plan':
-        print(json.dumps(dict(subtype='success',is_error=False,result='Implement the message change.',usage=usage)))
+        streamed('Read','Implement the message change.')
         sys.exit()
     if node in ('implement','repair'):
         if title=='native-implement-retry' and node=='implement' and count==0:
@@ -742,12 +746,12 @@ if 'Task:\\n' in raw:
             pathlib.Path('src/message').write_text('partial\\n')
         else:
             pathlib.Path('src/message').write_text('after\\n')
-        print(json.dumps(dict(subtype='success',is_error=False,result='done',usage=usage)))
+        streamed('Edit','done')
         sys.exit()
     if node=='supervisor':
         assert 'retry_reason' not in req or req.get('retry_reason') == 'The previous reply was empty, truncated or not one valid JSON object. Return exactly the documented JSON object and no prose.'
         decision=dict(action='recover',diagnosis='Message still needs work',candidate=req['candidate'],steps=['Update the message'],verification='Run configured checks')
-        print(json.dumps(dict(subtype='success',is_error=False,result=json.dumps(decision),usage=usage)))
+        streamed('Read',json.dumps(decision))
         sys.exit()
     raise AssertionError(node)
 assert arg('--tools') == arg('--allowedTools') == 'Read'
@@ -762,7 +766,9 @@ schema=json.loads(arg('--json-schema'))
 assert schema['properties']['reviewer']['enum'] == [role]
 passed=not (title=='native-supervise' and role=='acceptance' and pathlib.Path('src/message').read_text().strip()!='after')
 reply=dict(candidate=req['candidate'],reviewer=role,passed=passed,findings=[] if passed else ['Message incomplete'])
-print(json.dumps(dict(subtype='success',is_error=False,result='secret-raw-output',structured_output=reply,usage=dict(input_tokens=10,output_tokens=4,cache_creation_input_tokens=0,cache_read_input_tokens=1))))
+print(json.dumps(dict(type='assistant',message=dict(role='assistant',content=[dict(type='tool_use',id='tool-1',name='Read',input=dict(file_path='src/message'))]))))
+print(json.dumps(dict(type='user',message=dict(role='user',content=[dict(type='tool_result',tool_use_id='tool-1',is_error=False,content='secret file contents')]))))
+print(json.dumps(dict(type='result',subtype='success',is_error=False,result='secret-raw-output',structured_output=reply,usage=dict(input_tokens=10,output_tokens=4,cache_creation_input_tokens=0,cache_read_input_tokens=1))))
 """,
     )
     discovery["adapters"]["claude"] = {
@@ -842,6 +848,12 @@ print(json.dumps(dict(subtype='success',is_error=False,result='secret-raw-output
             "plan", "implement", "acceptance", "maintainability", "supervisor",
             "repair", "acceptance", "maintainability",
         ]
+        stream = urllib.request.urlopen(
+            "http://127.0.0.1:8000" + runs["native-basic"] + "/runner-output", timeout=5
+        ).read().decode()
+        assert '"kind":"assistant_turn"' in stream and '"kind":"tool_started"' in stream
+        assert '"kind":"tool_finished"' in stream and '"tool":"Edit"' in stream
+        assert "secret file contents" not in stream
         assert summary(runs["native-supervise"]) == "recover"
         assert post(runs["native-basic"] + "/outcome/open", {"file": 0}, 200) == {"opened": "src/message"}
         post(runs["native-basic"] + "/outcome/open", {"file": 99}, 404)

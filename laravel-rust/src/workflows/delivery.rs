@@ -26,6 +26,9 @@ mod decision;
 pub(crate) mod graph;
 mod jj;
 mod review;
+mod runner_stream;
+
+use runner_stream::{LiveActivity, PiStream, stream_lines};
 
 #[derive(Queueable)]
 pub struct Deliver {
@@ -193,6 +196,30 @@ fn activity(record: &mut Value, node: &str, step: &str, kind: &str, usage: Optio
         .push(row);
 }
 
+async fn finalize_activity(
+    started: &Value,
+    record: &mut Value,
+    live: &LiveActivity,
+) -> std::result::Result<Value, Response> {
+    let base = started["_output"].as_array().cloned().unwrap_or_default();
+    let local = record["_output"].as_array().cloned().unwrap_or_default();
+    let mut output = base.clone();
+    output.extend(live.streamed());
+    output.extend(local.into_iter().skip(base.len()));
+    record["_output"] = json!(output);
+    let id = started["id"].as_str().unwrap_or_default();
+    let current = document(id).await?.ok_or_else(|| fail(503, "Database unavailable"))?;
+    let mut before = started.clone();
+    let mut now = current.clone();
+    for value in [&mut before, &mut now] {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("_output");
+            object.remove("updated_at");
+        }
+    }
+    Ok(if before == now { current } else { started.clone() })
+}
+
 async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> {
     let Some(before) = document(id)
         .await
@@ -286,8 +313,10 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         .map_err(|_| std::io::Error::other("Step start conflict"))?;
     let mut record = started.clone();
     let action = node.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
-        let result = execute(&mut record, &action);
+    let live = LiveActivity::new(&started, node, &step);
+    let live_for_step = live.clone();
+    let result = laravel::task::spawn_blocking(move || {
+        let result = execute(&mut record, &action, &live_for_step);
         record.as_object_mut().unwrap().remove("_active_step");
         (record, result)
     })
@@ -331,7 +360,10 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         let events = record["events"].as_array_mut().unwrap();
         events.push(json!({"id":events.len()+1,"node_id":node,"step_id":step,"kind":"super_god_mode.input_requested",
             "data":{"id":request["id"],"question":request["question"],"diagnosis":request["diagnosis"],"candidate":request["candidate"]},"created_at":now}));
-        replace(&started, &record)
+        let before_save = finalize_activity(&started, &mut record, &live)
+            .await
+            .map_err(|_| std::io::Error::other("Run changed"))?;
+        replace(&before_save, &record)
             .await
             .map_err(|_| std::io::Error::other("Run changed"))?;
         return Ok("stop".into());
@@ -449,12 +481,15 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
         events.push(json!({"id":events.len()+1,"node_id":null,"step_id":null,"kind":"run.finished","data":{"status":"failed"},"created_at":now}));
     }
     record["updated_at"] = json!(now);
+    let before_save = finalize_activity(&started, &mut record, &live)
+        .await
+        .map_err(|_| std::io::Error::other("Run write conflict"))?;
     let recovery = (!passed && route == "stop" && record["inputs"]["_sdlc_feature"]["god_mode"] == true)
         .then(|| recheck_child(&mut record))
         .flatten();
     let saved = match recovery {
-        Some(child) => save_recovery(&started, &record, &child).await,
-        None => replace(&started, &record)
+        Some(child) => save_recovery(&before_save, &record, &child).await,
+        None => replace(&before_save, &record)
             .await
             .map_err(|_| std::io::Error::other("Run write conflict").into()),
     };
@@ -1359,15 +1394,15 @@ fn native(runner: &Value) -> bool {
     matches!(runner["driver"].as_str(), Some("pi" | "claude"))
 }
 
-fn run_native(runner: &Value, dir: &Path, request: &Value) -> Result<Value> {
+fn run_native(runner: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Result<Value> {
     match runner["driver"].as_str() {
-        Some("pi") => pi(runner, dir, request),
-        Some("claude") => claude::run(runner, dir, request),
+        Some("pi") => pi(runner, dir, request, live),
+        Some("claude") => claude::run(runner, dir, request, live),
         _ => Err("Unsupported runner driver"),
     }
 }
 
-fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
+fn pi(config: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Result<Value> {
     let node = text(&request["node"])?;
     let edit = matches!(node, "implement" | "repair" | "reproduce");
     let docker = edit && request["execution"] == "docker";
@@ -1387,7 +1422,7 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
         .args([
             "--print",
             "--mode",
-            "text",
+            "json",
             "--no-session",
             "--no-extensions",
             "--no-mcp",
@@ -1423,9 +1458,19 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
     if let Some(instance) = &container {
         cmd.env("KATA_COMMAND_CONTAINER", &instance.0);
     }
-    let output = bounded(cmd, prompt.into_bytes())?;
+    let mut stream = PiStream::new(live);
+    stream_lines(cmd, prompt.into_bytes(), |line| stream.line(line))?;
+    let (output, usage) = stream.finish()?;
+    let attach_usage = |mut reply: Value| {
+        if let Some(usage) = usage {
+            reply["usage"] = usage;
+        }
+        reply
+    };
     if node == "plan" {
-        return Ok(json!({"plan":String::from_utf8(output).map_err(|_|"Invalid plan")?}));
+        return Ok(attach_usage(
+            json!({"plan":String::from_utf8(output).map_err(|_|"Invalid plan")?}),
+        ));
     }
     if edit {
         if let Some(instance) = container.as_mut() {
@@ -1438,12 +1483,12 @@ fn pi(config: &Value, dir: &Path, request: &Value) -> Result<Value> {
         if patch.is_empty() || patch.len() > 2_000_000 {
             return Err("No changes or patch too large");
         }
-        return Ok(json!({"patch":patch}));
+        return Ok(attach_usage(json!({"patch":patch})));
     }
     if matches!(node, "acceptance" | "maintainability") {
-        return review::parse(&output, true);
+        return review::parse(&output, true).map(attach_usage);
     }
-    parse_pi_json(&output)
+    parse_pi_json(&output).map(attach_usage)
 }
 
 fn parse_pi_json(output: &[u8]) -> Result<Value> {
@@ -1611,13 +1656,13 @@ fn candidate(dir: &Path, base: &str, patch: &str, project: &Value, contract: &Va
     Ok((sha.trim().to_owned(), files))
 }
 
-fn supervise(record: &mut Value, runner: &Value, dir: &Path, request: &mut Value) -> Result<()> {
+fn supervise(record: &mut Value, runner: &Value, dir: &Path, request: &mut Value, live: &LiveActivity) -> Result<()> {
     let mut prompt = request.clone();
     prompt["node"] = json!("supervisor");
     prompt["model"] = record["inputs"]["_sdlc_feature"]["node_models"]["plan"].clone();
     let ask = |prompt: &Value| {
         if native(runner) {
-            run_native(runner, dir, prompt)
+            run_native(runner, dir, prompt, live)
         } else {
             adapter(&runner["supervisor"], prompt.clone())
         }
@@ -1793,7 +1838,7 @@ fn supervise(record: &mut Value, runner: &Value, dir: &Path, request: &mut Value
     }
 }
 
-fn execute(record: &mut Value, node: &str) -> Result<Value> {
+fn execute(record: &mut Value, node: &str, live: &LiveActivity) -> Result<Value> {
     match node {
         "needs_decision" => return decision::conflict(record)?.ok_or("Missing conflict"),
         "resolve_review" => return decision::resolve(record),
@@ -1849,7 +1894,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         let mut retry = false;
         let plan = loop {
             let mut reply = if native {
-                run_native(runner, &Scratch::create(repo, base)?.0, &request)
+                run_native(runner, &Scratch::create(repo, base)?.0, &request, live)
             } else {
                 adapter(&runner[node], request.clone())
             };
@@ -1893,7 +1938,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
             if sha != record["candidate"] || json!(files) != record["_files"] {
                 return Err("Candidate changed");
             }
-            supervise(record, runner, &review.0, &mut request)?;
+            supervise(record, runner, &review.0, &mut request, live)?;
         }
         let correction = match node {
             "repair" => {
@@ -1913,7 +1958,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
                 if let Some(previous) = record["_patch"].as_str().or(record["_previous_patch"].as_str()) {
                     git(&writable.0, &["apply", "--index", "-"], Some(previous))?;
                 }
-                run_native(runner, &writable.0, &request)
+                run_native(runner, &writable.0, &request, live)
             } else {
                 adapter(&runner[node], request.clone())
             };
@@ -2036,7 +2081,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
     if node != "outcome_review" {
         if input["runner"] == "claude" && (runner.get("review_cli").is_some() || runner["driver"] == "claude") {
             verify_checks(record, &contract, &project)?;
-            let review = claude_review::run(record, runner, dir, request)?;
+            let review = claude_review::run(record, runner, dir, request, live)?;
             record["reviews"][node] = review.clone();
             return Ok(review);
         }
@@ -2046,7 +2091,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         let criteria = array(&input["spec"]["acceptance"])?.len();
         let review = review::run(record, node, request, review::Retries::Standard, |_, request| {
             let reply = if native {
-                run_native(runner, dir, request)
+                run_native(runner, dir, request, live)
             } else {
                 adapter(&runner[node], request.clone())
             }?;
