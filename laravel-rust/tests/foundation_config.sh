@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-grep -q '^name = "kata-laravel-rust"' Cargo.toml
+grep -q '^name = "kata"' Cargo.toml
 grep -q 'dtolnay/rust-toolchain@1.100.1' .github/workflows/ci.yml
 grep -q 'DB_CONNECTION: sqlite' .github/workflows/ci.yml
 ! grep -qi 'postgres' .github/workflows/ci.yml

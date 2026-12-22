@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-: "${KATA_RUST_BINARY:?Set an absolute path to the compiled kata-laravel-rust binary}"
+: "${KATA_RUST_BINARY:?Set an absolute path to the compiled kata binary}"
 : "${SDLC_FEATURE_PROJECTS:?Set the absolute project registry path}"
 : "${KATA_DISCOVERY_CONFIG:?Set the absolute discovery configuration path}"
 : "${DATABASE_URL:?Set the migrated database URL}"
@@ -18,7 +18,6 @@ fi
 test -d "$KATA_SCRATCH_ROOT"
 test -w "$KATA_SCRATCH_ROOT"
 test -x "$KATA_RUST_BINARY"
-test -f public/build/manifest.json
 test -r "$SDLC_FEATURE_PROJECTS"
 test -r "$KATA_DISCOVERY_CONFIG"
 export QUEUE_CONNECTION=database WORKFLOW_STORE=database INERTIA_SSR=false APP_DEBUG=false

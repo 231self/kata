@@ -3,7 +3,7 @@ set -eu
 unset DB_URL DB_DATABASE DATABASE_URL KATA_TEST_POSTGRES_URL
 export CARGO_NET_OFFLINE=true DB_CONNECTION=sqlite APP_ENV=testing
 # A file-backed database is isolated per run and supports durable queue/workflow state.
-DB_FILE="$(mktemp "${TMPDIR:-/tmp}/kata-laravel-rust-check-XXXXXXXX")"
+DB_FILE="$(mktemp "${TMPDIR:-/tmp}/kata-check-XXXXXXXX")"
 trap 'rm -f "$DB_FILE"' EXIT HUP INT TERM
 export DATABASE_URL="sqlite:${DB_FILE}"
 unset DB_URL DB_DATABASE
@@ -27,5 +27,5 @@ fi
 npm run build
 cargo --config "$CARGO_CONFIG" build --locked --offline
 cargo --config "$CARGO_CONFIG" test --locked --offline
-python3 contracts/delivery.py "${CARGO_TARGET_DIR:-target}/debug/kata-laravel-rust"
-python3 contracts/history.py "${CARGO_TARGET_DIR:-target}/debug/kata-laravel-rust"
+python3 contracts/delivery.py "${CARGO_TARGET_DIR:-target}/debug/kata"
+python3 contracts/history.py "${CARGO_TARGET_DIR:-target}/debug/kata"

@@ -10,7 +10,8 @@ import {
   type WorkflowGraph,
 } from "./api";
 import { checkFailureLabel } from "./checkFailures";
-import { statusLabels, type NodeState } from "./graph-state";
+import { formatTokens, statusLabels, type NodeState } from "./graph-state";
+import { ReadableData } from "./ReadableData";
 import { LiveOutput } from "./LiveOutput";
 import { RunChain } from "./RunChain";
 import { RunOutcome } from "./RunOutcome";
@@ -85,23 +86,43 @@ function handoffDetail(event: RuntimeEvent) {
 }
 
 function TraceFeed({ graph, events }: { graph: WorkflowGraph; events: RuntimeEvent[] }) {
+  const [activeId, setActiveId] = useState<number | null>(null);
+  const ordered = [...events].reverse();
+  const active = ordered.find((event) => event.id === activeId) ?? ordered[0];
   if (!events.length) return <Empty icon={History} title="No events yet" detail="Execution events appear here as nodes run." />;
-  return (
-    <ol className="trace-feed">
-      {[...events].reverse().map((event) => {
+  const activeDescription = active ? describeEvent(active, graph) : undefined;
+  const usage = active?.data.usage as { total_tokens?: number; input_tokens?: number; output_tokens?: number } | undefined;
+  return <>
+    {active && activeDescription && <section className={`trace-detail tone-${activeDescription.tone ?? "default"}`} aria-label="Human-readable trace">
+      <div className="trace-detail-heading">
+        <div className={`trace-icon tone-${activeDescription.tone ?? "default"}`}><activeDescription.icon size={14} /></div>
+        <div>
+          <strong>{activeDescription.title}</strong>
+          <small>{nodeLabel(graph, active.node_id)} · {new Date(active.created_at).toLocaleString()}</small>
+        </div>
+        {usage?.total_tokens ? <span className="trace-usage">{formatTokens(usage.total_tokens)} tokens</span> : null}
+      </div>
+      {activeDescription.detail && <p className="trace-detail-summary">{activeDescription.detail}</p>}
+      <ReadableData data={active.data} empty="This step finished without additional details." />
+    </section>}
+    <ol className="trace-feed" aria-label="Trace events">
+      {ordered.map((event) => {
         const { title, detail, icon: Icon, tone } = describeEvent(event, graph);
         return (
-          <li key={event.id} className={tone ? `trace-${tone}` : undefined}>
-            <div className={`trace-icon tone-${tone ?? "default"}`}><Icon size={13} /></div>
-            <div className={`trace-text${detail && detail.length > 90 ? " has-long-detail" : ""}`}>
-              <strong>{title}</strong>{detail && <small>{detail}</small>}
-            </div>
-            <time dateTime={event.created_at} title={new Date(event.created_at).toLocaleString()}>{timeLabel(event.created_at)}</time>
+          <li key={event.id} className={`${tone ? `trace-${tone}` : ""}${event.id === active?.id ? " is-active" : ""}`}>
+            <button type="button" className="trace-row" aria-pressed={event.id === active?.id}
+              onClick={() => setActiveId(event.id)}>
+              <div className={`trace-icon tone-${tone ?? "default"}`}><Icon size={13} /></div>
+              <div className={`trace-text${detail && detail.length > 90 ? " has-long-detail" : ""}`}>
+                <strong>{title}</strong>{detail && <small>{detail}</small>}
+              </div>
+              <time dateTime={event.created_at} title={new Date(event.created_at).toLocaleString()}>{timeLabel(event.created_at)}</time>
+            </button>
           </li>
         );
       })}
     </ol>
-  );
+  </>;
 }
 
 function Empty({ icon: Icon, title, detail }: { icon: typeof Box; title: string; detail?: string }) {
@@ -295,8 +316,8 @@ function ArtifactDetails({ artifact, artifacts, discarded, onArtifact }: {
           ))}
         </ul>
       ) : <p className="quiet">Root artifact</p>}
-      <h4>Evidence</h4>
-      <pre>{JSON.stringify(artifact.data, null, 2)}</pre>
+      <h4>Trace</h4>
+      <ReadableData data={artifact.data} empty="This step published no additional details." />
     </div>
   );
 }

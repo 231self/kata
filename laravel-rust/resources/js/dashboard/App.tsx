@@ -66,7 +66,12 @@ export function App() {
           void Promise.allSettled([api.featureProjects(signal), api.featureRunners(signal), api.workspaceConfig(signal)]).then(([projects, options, workspace]) => {
             if (signal.aborted) return;
             if (projects.status === "fulfilled") setFeatureProjects(projects.value);
-            if (options.status === "fulfilled") setRunners(options.value.runners);
+            if (options.status === "fulfilled") {
+              setRunners(options.value.runners);
+              if (options.value.runners.some(({ id, available }) => id === options.value.default && available)) {
+                setFeatureRunner((current) => current === "pi" ? options.value.default : current);
+              }
+            }
             if (workspace.status === "fulfilled") setWorkspaceRoots(workspace.value.roots);
             const failure = [projects, options, workspace].find((item) => item.status === "rejected");
             setFeatureError(failure?.reason instanceof Error ? failure.reason.message : null);

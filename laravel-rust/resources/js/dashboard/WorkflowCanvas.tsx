@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 
 import { isFeatureFlow, type NodeSpec, type WorkflowGraph } from "./api";
-import { edgeRole, statusLabels, type NodeState } from "./graph-state";
+import { edgeRole, formatTokens, statusLabels, type NodeState } from "./graph-state";
 import { isDemoLayout, nodeHeight, nodeWidth, positions, roundedPath, routeFor } from "./graph-layout";
 
 type CardData = {
@@ -63,8 +63,10 @@ const cardHandles: NonNullable<CardNode["handles"]> = sides.flatMap((position) =
 const WorkflowCard = memo(function WorkflowCard({ id, data }: NodeProps<CardNode>) {
   const { spec, label, execution } = data;
   const Icon = actionIcons[id] ?? kindIcons[spec.kind];
-  const hint = execution.visits > 1 ? `Visit ${execution.visits} · ${statusLabels[execution.status]}` :
-    statusLabels[execution.status];
+  const usage = execution.usage && execution.usage.total_tokens > 0 ?
+    ` · ${formatTokens(execution.usage.total_tokens)} tokens` : "";
+  const hint = execution.visits > 1 ? `Visit ${execution.visits} · ${statusLabels[execution.status]}${usage}` :
+    `${statusLabels[execution.status]}${usage}`;
 
   return (
     <div className={`workflow-card workflow-card--${spec.kind} is-${execution.status}`}
@@ -76,8 +78,8 @@ const WorkflowCard = memo(function WorkflowCard({ id, data }: NodeProps<CardNode
       <div className="card-icon"><Icon size={14} strokeWidth={1.85} /></div>
       <div className="card-copy">
         <strong>{label}</strong>
-        {execution.visits > 1 ? <small>Visit {execution.visits} · {statusLabels[execution.status]}</small> :
-          <small>{statusLabels[execution.status]}</small>}
+        {execution.visits > 1 ? <small title={execution.usage && `${execution.usage.input_tokens.toLocaleString()} input · ${execution.usage.output_tokens.toLocaleString()} output`}><span>Visit {execution.visits} · </span>{statusLabels[execution.status]}{usage}</small> :
+          <small title={execution.usage && `${execution.usage.input_tokens.toLocaleString()} input · ${execution.usage.output_tokens.toLocaleString()} output`}>{statusLabels[execution.status]}{usage}</small>}
       </div>
       <span className="node-light" />
     </div>

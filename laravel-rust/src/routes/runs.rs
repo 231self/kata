@@ -3,6 +3,7 @@ use laravel::prelude::*;
 use laravel::routing::Params;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::api::{fail, source, valid_project_entry};
@@ -735,6 +736,91 @@ pub async fn outcome(Params(run_id): Params<String>, Query(query): Query<Outcome
         },
         Ok(None) => fail(404, "Unknown run"),
         Err(response) => response,
+    }
+}
+
+pub async fn open_outcome_file(Params(run_id): Params<String>, request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    let Some(index) = payload.get("file").and_then(Value::as_u64) else {
+        return fail(422, "file must be a valid outcome index");
+    };
+    let document = match document(&run_id).await {
+        Ok(Some(document)) => document,
+        Ok(None) => return fail(404, "Unknown run"),
+        Err(response) => return response,
+    };
+    if document.get("outcome").and_then(Value::as_object).is_none() {
+        return fail(404, "No completed feature outcome is available");
+    }
+    let Some(entry) = document["outcome"]["files"]
+        .as_array()
+        .and_then(|files| files.get(index as usize))
+    else {
+        return fail(404, "File diff unavailable");
+    };
+    let Some(path) = entry["path"].as_str().filter(|path| {
+        !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains(['\\', ':', '\n', '\r', '\t'])
+            && path.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && !part.eq_ignore_ascii_case(".git")
+                    && !part.eq_ignore_ascii_case(".jj")
+            })
+    }) else {
+        return fail(422, "Unsafe file path");
+    };
+    let checkout = if document["_workspace"]["checkout"].is_string() {
+        PathBuf::from(document["_workspace"]["checkout"].as_str().unwrap())
+    } else {
+        let registry = match super::api::source("SDLC_FEATURE_PROJECTS") {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let project = document["inputs"]["_sdlc_feature"]["project"]
+            .as_str()
+            .unwrap_or_default();
+        let Some(checkout) = registry[project]["checkout"].as_str() else {
+            return fail(404, "Workspace checkout unavailable");
+        };
+        PathBuf::from(checkout)
+    };
+    let Ok(root) = checkout.canonicalize() else {
+        return fail(404, "Workspace checkout unavailable");
+    };
+    let Ok(target) = (root.join(path)).canonicalize() else {
+        return fail(
+            409,
+            "File is not present in the workspace. Apply the verified patch first.",
+        );
+    };
+    if !target.starts_with(&root) || !target.is_file() {
+        return fail(
+            409,
+            "File is not present in the workspace. Apply the verified patch first.",
+        );
+    }
+    let mut command = if let Ok(editor) = std::env::var("KATA_OPEN_EDITOR") {
+        let editor = PathBuf::from(editor);
+        if editor.components().count() == 1 {
+            Command::new(editor)
+        } else {
+            Command::new(&editor)
+        }
+    } else if cfg!(target_os = "macos") {
+        let mut command = Command::new("open");
+        command.arg("-t");
+        command
+    } else if cfg!(target_os = "linux") {
+        Command::new("xdg-open")
+    } else {
+        return fail(422, "Opening files is not supported on this platform");
+    };
+    match command.arg(&target).status() {
+        Ok(status) if status.success() => Json(json!({"opened":path})).into_response(),
+        _ => fail(503, "Could not open the file in the default editor"),
     }
 }
 

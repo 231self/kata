@@ -2105,8 +2105,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "kata-laravel-rust"
-version = "0.2.0"
+name = "kata"
+version = "0.3.0"
 dependencies = [
  "laravel-rust",
  "mimalloc",

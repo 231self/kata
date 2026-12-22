@@ -1,10 +1,10 @@
 # Laravel Rust foundation
 
-The official Laravel Rust 0.4.0 scaffold baseline was verified before Kata changes: offline build and SQLite starter GET `/` succeeded (`kata-laravel-starter`). The application in this directory uses Laravel Rust routing, Inertia React, Vite, migrations, queue, scheduler, broadcasting, and workflow facilities.
+The official Laravel Rust 0.4.0 scaffold baseline was verified before Kata changes: offline build and SQLite starter GET `/` succeeded (`kata-starter`). The application in this directory uses Laravel Rust routing, Inertia React, Vite, migrations, queue, scheduler, broadcasting, and workflow facilities.
 
 ## Run
 
-Provision the pinned frontend and Cargo dependencies from the approved offline dependency image/cache, then run `npm run build` and `cargo --config /opt/laravel-rust/cargo-config.toml run` from this directory. Configure `.env` for the deployment database; `/api/version` is available on the same origin.
+Provision the pinned frontend and Cargo dependencies from the approved offline dependency image/cache, then run `npm run build` and `cargo --config /opt/laravel-rust/cargo-config.toml run` from this directory. The dashboard assets and root view are embedded into the binary at compile time. Configure `.env` for the deployment database; `/api/version` is available on the same origin.
 
 ## Isolated checks
 
@@ -12,7 +12,7 @@ The rehearsal used `kata-check:laravel-dashboard` (image ID
 `sha256:d47de31f4202e6e01fd9a6ef6b1d7adffd0c1ead566ac350466e65b6e288dc1e`).
 Its `/opt/starter/Cargo.toml` pins `laravel-rust = "=0.4.0"`. The image
 provides Rust and Cargo 1.100.1, Node 26.15.0, npm 12.2.3 and SQLite 3.54.1.
-`kata-laravel-starter` builds the copied starter with `npm run build` and
+`kata-starter` builds the copied starter with `npm run build` and
 `cargo --config /opt/laravel-rust/cargo-config.toml build --bin smoke --offline --locked`,
 migrates a temporary SQLite database and checks the nonempty response
 from `GET /` on loopback port 18080. The separate PostgreSQL rehearsal

@@ -78,6 +78,22 @@ output echo. This applies to plan, implement, repair, review and supervisor
 roles. Reviews stay independent and read-only, and worker retries never skip
 fresh checks or reviews.
 
+For a failed acceptance or maintainability step, open its trace. Each rejected
+reply creates `review.invalid_evidence`. A process failure creates
+`review.runner_failed`. The final attempt also appears in the failed step,
+artifact and `node.failed` event under `diagnostic`. Look for `reviewer`,
+`candidate`, `attempt`, `category`, `code` and `reason`. `retry` means another
+attempt in this step; `recheck` marks eligibility for automatic recovery.
+The diagnostic excludes the prompt, rejected response and process output.
+
+For example, `passing_position` means the reviewer supplied a position on a
+passing verdict. `incomplete_json` means parsing reached the end before the
+reply was complete. `timeout` means the timeout wrapper returned status 124.
+God Mode may recheck after a timeout or unsuccessful exit. It stops when the
+same candidate, reviewer, runner, model selection and error code repeat in
+consecutive runs, or when the recovery limit is reached. The `god_mode.stopped`
+event includes the failed rule or execution error.
+
 When safe progress genuinely needs an operator preference or missing context,
 the supervisor returns `needs_human` with one question. The run pauses as
 `needs_human_input`, keeps its candidate and evidence, and resumes the same run
@@ -197,32 +213,66 @@ coding additionally requires `docker_guard` (scripts/pi_docker.ts),
 `command_image`, a non-root worker and a runner advertised with `docker: true`.
 Only configure `adapters.publish` with a trusted draft publication executable.
 
-For an existing Claude Code runner, merge the following into `adapters.claude`
-(keep the other role adapters and model defaults):
+Configure a native Claude Code runner in `adapters.claude`:
 
 ```json
 {
-  "review_cli": "/absolute/path/to/claude",
-  "review_guard": "/absolute/path/to/laravel-rust/scripts/claude_review_guard.py",
-  "models": {"acceptance": "opus", "maintainability": "opus"}
+  "driver": "claude",
+  "executable": "/absolute/path/to/claude",
+  "guard": "/absolute/path/to/kata/scripts/claude_guard.py",
+  "models": {
+    "plan": "opus",
+    "implement": "sonnet",
+    "repair": "opus",
+    "supervisor": "opus",
+    "suggest": "opus",
+    "reproduce": "opus",
+    "acceptance": "opus",
+    "maintainability": "opus"
+  }
 }
 ```
+
+Add a matching `runners` entry with `"id": "claude"` and `"available": true`,
+and list selectable model IDs in `models.claude`. Model strings are passed to
+`claude --model`; the dashboard lets users select a different model and effort
+for each step. The values above are defaults only.
 
 Use trusted, executable paths outside the candidate checkout. The worker needs
 `timeout` and Python 3.9+ on its restricted PATH, a logged-in Claude Code service
 account (`HOME`, `USER`, `LOGNAME`), and a CLI supporting `--restricted` and
 `--json-schema`. Configure this before starting a run: discovery changes invalidate
-old policy fingerprints. Without `review_cli`, existing adapters are unchanged.
+old policy fingerprints. Claude workers run in local file mode, not Docker.
 
-Only the two Claude review roles use this path. Each invocation is a fresh,
-read-only session. The schema pins the exact candidate and role; Kata validates
-`structured_output`, never the text fallback. A malformed verdict produces a
-`review.invalid_evidence` event with a fixed reason, not the CLI response. The
-same reviewer gets one correction, plus one more in God Mode, within the same
-step. The base, policy, and candidate must still match, and all required checks
-must have passed on that candidate. Exhaustion stops the run without creating a
-recheck child. Genuine negative reviews still go to the ordinary review join and
-repair/decision gates. No evidence is reused across runs or after a repair.
+All feature roles use the native driver. Planning, supervision, suggestions and
+reviews expose only the guarded Read tool. Implementation, repair and bugfix
+reproduction expose only guarded Read, Edit and Write tools. The hook rejects
+symlinks, hardlinks, paths outside the scratch checkout, and `.git`, `.jj`,
+`.kata`, `.claude`, `.ssh` or `.env*` paths. Each invocation is a fresh session
+with no shell, MCP servers or session persistence. Edit roles run in an isolated
+scratch checkout and Kata captures the resulting patch for verification.
+Malformed outputs get the same bounded correction as Pi. Claude reviews still
+require structured output; the schema pins the exact candidate and role, and
+Kata validates `structured_output`, never the text fallback. A malformed verdict
+produces a `review.invalid_evidence` event with a fixed reason, not the CLI
+response. The same reviewer gets one correction, plus one more in God Mode,
+within the same step. The base, policy, and candidate must still match, and all
+required checks must have passed on that candidate. Exhaustion stops the run
+without creating a recheck child. Genuine negative reviews still go to the
+ordinary review join and repair/decision gates. No evidence is reused across
+runs or after a repair.
+
+Legacy review-only configurations with `review_cli` and `review_guard` remain
+supported. `executable`/`guard` are used as fallbacks when those fields are
+absent.
+
+Kata is installed and updated from source. Build the frontend with
+`npm run build` first, then build `cargo build --release --locked`; the `kata`
+binary embeds the dashboard assets, root view, and migrations. At runtime only
+the binary, configuration files, database, and any runner guard scripts needed
+by your adapters are required. To update, pull the source, rebuild, replace the
+binary, run `kata migrate --force`, and restart the server and worker. Keep the
+database, registry, discovery file, and backups in place.
 
 After authorization and final verification, run `sh scripts/serve-kata.sh`
 under the service supervisor. It starts the same binary as a database worker

@@ -128,8 +128,28 @@ export interface HumanInput {
   created_at: string;
 }
 
+export interface Usage {
+  input_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  calls?: number;
+}
+
+export interface RunStep {
+  id: string;
+  node_id: string;
+  status: string;
+  visit?: number;
+  route?: string;
+  usage?: Usage;
+  output?: Record<string, unknown>;
+}
+
 export interface Run extends RunSummary {
   graph: WorkflowGraph;
+  steps?: RunStep[];
   input_request?: InputRequest | null;
   human_inputs?: HumanInput[];
   inputs?: {
@@ -338,6 +358,8 @@ export const api = {
     request<FeatureOutcome>(`/runs/${id}/outcome`, { signal }),
   featureOutcomeDiff: (id: string, file: number, signal: AbortSignal) =>
     request<{ text: string; truncated: boolean }>(`/runs/${id}/outcome?file=${file}`, { signal }),
+  openOutcomeFile: (id: string, file: number) =>
+    post<{ opened: string }>(`/runs/${id}/outcome/open`, { file }),
   runChain: (id: string, signal: AbortSignal) =>
     request<{ root: string; runs: RunChainEntry[] }>(`/runs/${id}/chain`, { signal }),
   graphs: (signal: AbortSignal) => request<WorkflowGraph[]>("/graphs", { signal }),

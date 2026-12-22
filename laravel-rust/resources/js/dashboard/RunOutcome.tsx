@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
+import { ExternalLink } from "lucide-react";
 import { api, type FeatureOutcome } from "./api";
 import { ReadableText } from "./ReadableText";
 
@@ -108,11 +109,38 @@ function OutcomeFile({ runId, index, entry }: {
   runId: string; index: number; entry: NonNullable<FeatureOutcome["files"]>[number];
 }) {
   const [open, setOpen] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [note, setNote] = useState<string>();
+  const [openError, setOpenError] = useState<string>();
+  async function openInEditor(event: MouseEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (opening) return;
+    setOpening(true);
+    setOpenError(undefined);
+    setNote(undefined);
+    try {
+      const result = await api.openOutcomeFile(runId, index);
+      setNote(`Opened ${result.opened} in your default editor.`);
+    } catch (failure) {
+      setOpenError(failure instanceof Error ? failure.message : "Could not open the file.");
+    } finally {
+      setOpening(false);
+    }
+  }
   return <li><details onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary>
-      <span className="outcome-file-status">{fileLabels[entry.status] ?? "Changed"}</span>
-      {" "}<code>{entry.previous && `${entry.previous} → `}{entry.path}</code>
+      <span className="outcome-file-summary">
+        <span className="outcome-file-status">{fileLabels[entry.status] ?? "Changed"}</span>
+        {" "}<code>{entry.previous && `${entry.previous} → `}{entry.path}</code>
+      </span>
+      {entry.status !== "D" && <button type="button" className="outcome-open-button" disabled={opening}
+        aria-label={`Open ${entry.path} in default editor`} onClick={openInEditor}>
+        <ExternalLink size={12} /> {opening ? "Opening…" : "Open file"}
+      </button>}
     </summary>
+    {note && <p className="feature-note outcome-open-note" role="status">{note}</p>}
+    {openError && <p className="feature-note outcome-open-error" role="alert">{openError}</p>}
     {open && <OutcomeDiff runId={runId} index={index} />}
   </details></li>;
 }

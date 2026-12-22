@@ -19,8 +19,8 @@ with tempfile.TemporaryDirectory() as tmp:
     env, *_ = fixture(Path(tmp))
     env.update(INERTIA_SSR="false", BROADCAST_CONNECTION="discard", MAIL_MAILER="log")
     with (
-        subprocess.Popen([BINARY, "queue:work", "--sleep=1"], env=env) as worker,
-        subprocess.Popen([BINARY], env=env) as server,
+        subprocess.Popen([BINARY, "queue:work", "--sleep=1"], env=env, cwd=tmp) as worker,
+        subprocess.Popen([BINARY], env=env, cwd=tmp) as server,
     ):
         try:
             raise SystemExit(server.wait())

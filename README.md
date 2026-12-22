@@ -3,7 +3,7 @@
 [![CI](https://github.com/231self/kata/actions/workflows/ci.yml/badge.svg)](https://github.com/231self/kata/actions/workflows/ci.yml)
 [![MITNC-1.0 license](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 
-Kata is a browser app for taking a feature from a human-written OpenSpec requirement to a verified candidate in an existing Git or jj repository. The application is built with Laravel for Rust 0.4.0 and an Inertia React dashboard. Pi is the default runner, with OpenCode, Codex, or Claude Code selectable through the host adapter configuration. Database-backed workflows persist runs, evidence, reviews, approvals, and queue work across restarts.
+Kata is a browser app for taking a feature from a human-written OpenSpec requirement to a verified candidate in an existing Git or jj repository. The application is built with Laravel for Rust 0.4.0 and an Inertia React dashboard. Pi is the built-in default runner. Claude Code has a native runner for every feature role with guarded file access and per-role model selection. OpenCode and Codex can be added through host adapter configuration. Database-backed workflows persist runs, evidence, reviews, approvals, and queue work across restarts.
 
 [Deliver a feature](#deliver-a-feature) · [Run locally](#run-locally) · [Super God Mode](#super-god-mode) · [Run the deterministic demo](#run-the-deterministic-demo) · [Architecture](#architecture) · [Verify](#verify)
 
@@ -32,19 +32,22 @@ flowchart LR
 
 ### Start the host app
 
-Work from the repository root. Install Git, Docker, Rust 1.100.1, Node 24, and a supported runner with access to a configured model. jj is optional for local `jj:@-` handoffs.
+Kata is built locally from source. For a copyable prompt that an AI coding agent
+can follow to install and start Kata, see [INSTALL.md](INSTALL.md).
 
-Build the application from `laravel-rust`:
+Work from the repository root. Install Git, Rust 1.100.1, Node 24, Python 3.9+, `timeout`, and a supported runner with access to a configured model. Docker and jj are optional.
+
+Build the frontend before Rust, because `public/build` and `resources/views` are embedded into the `kata` binary:
 
 ```sh
 cd laravel-rust
 npm ci --ignore-scripts
 npm run build
-cargo build --locked --offline
-export KATA_RUST_BINARY="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/kata-laravel-rust"
+cargo build --release --locked
+export KATA_RUST_BINARY="$PWD/target/release/kata"
 ```
 
-Configure the database, operator login, project registry, discovery file, Pi runner, and scratch directory as described in the [deployment guide](laravel-rust/CUTOVER.md#switch-and-rollback). A typical local setup uses SQLite:
+Configure the database, operator login, project registry, discovery file, runner(s), and scratch directory as described in the [deployment guide](laravel-rust/CUTOVER.md#switch-and-rollback). A typical local setup uses SQLite:
 
 ```sh
 export APP_KEY="base64:..."
@@ -69,6 +72,30 @@ sh scripts/serve-kata.sh
 ```
 
 Open [Kata](http://127.0.0.1:8080/) and check `/api/health` for database readiness. The worker and server use the same binary and database.
+
+### Kata command-line usage
+
+The binary is `kata`. Run `kata --help` for the concise Kata help menu and
+`kata list` for every framework command.
+
+```sh
+kata --version                         # print the Kata version
+kata migrate --force                   # run pending migrations
+kata                                   # start the HTTP server
+kata queue:work --sleep=1              # start a database queue worker
+kata schedule:run                      # run due scheduled tasks
+sh scripts/serve-kata.sh               # start server and worker together
+kata help kata:import-history          # import legacy offline history
+```
+
+Run commands with the environment shown above (`APP_KEY`, database settings,
+discovery/registry paths, workspace roots, and scratch directory). Use
+`kata --version` to verify a local build.
+
+Update a source installation by pulling the repository, running `npm ci
+--ignore-scripts`, `npm run build`, and `cargo build --release --locked`,
+replacing the installed binary, running `kata migrate --force`, and restarting.
+Kata does not download or publish prebuilt binaries.
 
 ### Use the browser
 
@@ -144,25 +171,24 @@ See [feature delivery](docs/features.md), [deployment and recovery](laravel-rust
 
 ## Kata version
 
-The dashboard footer shows Kata’s version from `laravel-rust/Cargo.toml`. Bump
-that version and update `laravel-rust/Cargo.lock` for each release. Installed
-bundles also show the source revision from their `release.json` manifest.
+The dashboard footer shows Kata’s version from `laravel-rust/Cargo.toml`, and
+`kata --version` prints the same version. Bump that version and update
+`laravel-rust/Cargo.lock` for each release.
 
-## Releases
+## Build and install
 
-Download the Ubuntu 24.04 Linux bundle for `amd64` (x86-64) or `arm64`
-(AArch64) from [GitHub Releases](https://github.com/231self/kata/releases).
-Keep `SHA256SUMS` beside the downloaded archive and run
-`sha256sum --ignore-missing -c SHA256SUMS` before extracting it. The bundle
-contains the binary, built dashboard, workflow definitions, and launch scripts.
-Configure Docker, a supported runner, and a database as described in the bundled
-`CUTOVER.md`. Point `KATA_RUST_BINARY` at the extracted `kata-laravel-rust`,
-run `kata-laravel-rust migrate --force` against the configured database, then run
-`sh scripts/serve-kata.sh` from the extracted bundle.
+Kata is distributed as source. Clone the repository, build the frontend with
+`npm run build`, then build the binary with `cargo build --release --locked`.
+The `kata` binary embeds the dashboard assets, root view, and migrations, so no
+`public/` or `resources/` directory is needed next to the executable. Configure
+the database, registry, discovery file, and runner guards as described in
+[CUTOVER.md](laravel-rust/CUTOVER.md), run `kata migrate --force`, then start the
+server and queue worker. [INSTALL.md](INSTALL.md) contains a copyable prompt for
+an agent that builds, configures, and verifies a local installation.
 
-Maintainers can run **Release artifacts** manually to build both archives without
-publishing. To publish, push a tag `vX.Y.Z` from `main` that matches `Cargo.toml`.
-The workflow publishes only after both native builds and archive smoke tests pass.
+There is no GitHub release build workflow or prebuilt archive. To update, pull
+the source, rebuild locally, replace the binary, migrate, and restart. Keep the
+database and configuration files in place.
 
 ## Run the deterministic demo
 
@@ -259,5 +285,5 @@ The CI workflow runs the same offline, discovery, OpenSpec, browser, decision, B
 - [Atomic](https://github.com/nxpatterns/atomic--coding-agent-runtime) for auditable orchestration and harness separation
 - [React Flow](https://reactflow.dev/) for the interactive workflow canvas
 
-Kata is source-available under the [MIT + No Claude License (MITNC-1.0)](LICENSE).
+Kata is source-available under the [MIT + No Claude License (MITNC-1.0)](LICENSE). Install from source with the [agent prompt](INSTALL.md).
 Third-party notices and rights already granted under earlier licenses are unchanged.

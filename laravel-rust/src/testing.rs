@@ -25,8 +25,7 @@ pub fn configure() -> ApplicationBuilder {
     let database_url = if let Some(url) = postgres.clone() {
         url
     } else {
-        let database =
-            std::env::temp_dir().join(format!("kata-laravel-rust-test-{}-{nonce}.sqlite", std::process::id()));
+        let database = std::env::temp_dir().join(format!("kata-test-{}-{nonce}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&database);
         format!("sqlite:{}", database.display())
     };

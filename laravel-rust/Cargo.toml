@@ -1,6 +1,6 @@
 [package]
-name = "kata-laravel-rust"
-version = "0.2.0"
+name = "kata"
+version = "0.3.0"
 license-file = "../LICENSE"
 edition = "2024"
 rust-version = "1.99"
