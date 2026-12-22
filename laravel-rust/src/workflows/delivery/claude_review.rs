@@ -27,7 +27,7 @@ fn schema(candidate: &str, reviewer: &str) -> Value {
     })
 }
 
-fn invoke(config: &Value, dir: &Path, request: &Value) -> Result<Vec<u8>> {
+fn invoke(config: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Result<Value> {
     use std::os::unix::fs::PermissionsExt;
     let node = text(&request["node"])?;
     if !matches!(node, "acceptance" | "maintainability") {
@@ -84,7 +84,8 @@ fn invoke(config: &Value, dir: &Path, request: &Value) -> Result<Vec<u8>> {
             "--model",
             model,
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--settings",
             &settings.to_string(),
             "--json-schema",
@@ -105,11 +106,10 @@ fn invoke(config: &Value, dir: &Path, request: &Value) -> Result<Vec<u8>> {
         review::INSTRUCTION,
         &files[..files.floor_char_boundary(files.len().min(64000))]
     );
-    bounded(cmd, prompt.into_bytes())
+    claude::invoke_stream(cmd, prompt.into_bytes(), live)
 }
 
-fn decode(output: &[u8], sha: &str, node: &str, criteria: usize) -> Result<Value> {
-    let envelope = review::parse(output, false)?;
+fn decode_envelope(envelope: &Value, sha: &str, node: &str, criteria: usize) -> Result<Value> {
     if envelope["is_error"] != false || envelope["subtype"] != "success" {
         return Err("Claude review execution failed");
     }
@@ -126,7 +126,19 @@ fn decode(output: &[u8], sha: &str, node: &str, criteria: usize) -> Result<Value
     validated_review(reply, sha, node, criteria)
 }
 
-pub(super) fn run(record: &mut Value, config: &Value, dir: &Path, request: Value) -> Result<Value> {
+#[cfg(test)]
+fn decode(output: &[u8], sha: &str, node: &str, criteria: usize) -> Result<Value> {
+    let envelope = review::parse(output, false)?;
+    decode_envelope(&envelope, sha, node, criteria)
+}
+
+pub(super) fn run(
+    record: &mut Value,
+    config: &Value,
+    dir: &Path,
+    request: Value,
+    live: &LiveActivity,
+) -> Result<Value> {
     let node = text(&request["node"])?.to_owned();
     let sha = text(&record["candidate"])?.to_owned();
     let input = &record["inputs"]["_sdlc_feature"];
@@ -140,11 +152,11 @@ pub(super) fn run(record: &mut Value, config: &Value, dir: &Path, request: Value
         if request["retry_reason"].is_string() {
             revalidate(record, true)?;
         }
-        let output = invoke(config, dir, request)?;
-        if let Some(usage) = claude::usage_from_bytes(&output) {
+        let envelope = invoke(config, dir, request, live)?;
+        if let Some(usage) = claude::usage_from_envelope(&envelope) {
             record_usage(record, &usage);
         }
-        decode(&output, &sha, &node, criteria)
+        decode_envelope(&envelope, &sha, &node, criteria)
     })
 }
 

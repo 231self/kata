@@ -133,11 +133,12 @@ function OutcomeFile({ runId, index, entry }: {
       <span className="outcome-file-summary">
         <span className="outcome-file-status">{fileLabels[entry.status] ?? "Changed"}</span>
         {" "}<code>{entry.previous && `${entry.previous} → `}{entry.path}</code>
+        {entry.status !== "D" && <button type="button" className="outcome-open-button" disabled={opening}
+          aria-label={`Open ${entry.path} in default editor`} title={opening ? "Opening…" : "Open in default editor"}
+          onClick={openInEditor}>
+          <ExternalLink size={13} aria-hidden="true" />
+        </button>}
       </span>
-      {entry.status !== "D" && <button type="button" className="outcome-open-button" disabled={opening}
-        aria-label={`Open ${entry.path} in default editor`} onClick={openInEditor}>
-        <ExternalLink size={12} /> {opening ? "Opening…" : "Open file"}
-      </button>}
     </summary>
     {note && <p className="feature-note outcome-open-note" role="status">{note}</p>}
     {openError && <p className="feature-note outcome-open-error" role="alert">{openError}</p>}

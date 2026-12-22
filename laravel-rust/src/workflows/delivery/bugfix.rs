@@ -30,7 +30,7 @@ pub(crate) fn suggest(parent: &Value, runner: &str) -> Result<Value> {
     let request = json!({"node":"suggest","candidate":sha,"spec":input["spec"],"patch":parent["_patch"],
         "failure":parent["_last_failure"],"reviews":parent["reviews"],"allowed_paths":project["allowed_paths"],"execution":"files"});
     let reply = if native(config) {
-        run_native(config, &scratch.0, &request)?
+        run_native(config, &scratch.0, &request, &LiveActivity::none())?
     } else {
         adapter(&config["suggest"], request)?
     };

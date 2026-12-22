@@ -55,6 +55,8 @@ function EventIcon({ kind }: { kind: string }) {
   return <CircleDot size={13} />;
 }
 
+const runnerNodes = new Set(["plan", "implement", "reproduce", "acceptance", "maintainability", "repair"]);
+
 export function LiveOutput({ runId, graph, selectedStep }: {
   runId: string;
   graph: WorkflowGraph;
@@ -62,16 +64,15 @@ export function LiveOutput({ runId, graph, selectedStep }: {
 }) {
   const [rows, setRows] = useState<RunnerEvent[]>([]);
   const [connection, setConnection] = useState<"Connecting" | "Live" | "Reconnecting" | "Unavailable" | "Ended">("Connecting");
-  const [step, setStep] = useState(selectedStep?.id ?? "");
+  const [step, setStep] = useState(selectedStep && runnerNodes.has(selectedStep.nodeId) ? selectedStep.id : "");
   const [follow, setFollow] = useState(true);
   const list = useRef<HTMLOListElement>(null);
   const steps = new Map<string, string>();
-  if (selectedStep) steps.set(selectedStep.id, selectedStep.nodeId);
+  if (selectedStep && runnerNodes.has(selectedStep.nodeId)) steps.set(selectedStep.id, selectedStep.nodeId);
   for (const row of rows) steps.set(row.step_id, row.node_id);
   const visible = rows.filter((event) => !step || event.step_id === step);
   const visibleTokens = visible.reduce((total, event) => total + (event.usage?.total_tokens ?? 0), 0);
   const latest = visible.at(-1);
-  const first = visible[0];
 
   useEffect(() => {
     const source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/runner-output`);
@@ -169,8 +170,10 @@ export function LiveOutput({ runId, graph, selectedStep }: {
     </ol> : <div className="live-output-empty">
       <Activity size={22} />
       <p>{connection === "Ended" ? "No retained runner events for this view." :
-        connection === "Unavailable" ? "The API did not provide a live runner stream." : "Waiting for runner activity…"}</p>
-      {first && <small>Task {step ? step.slice(0, 8) : "all"}</small>}
+        connection === "Unavailable" ? "The API did not provide a live runner stream." :
+        step ? "No runner activity for this task. Runner steps report activity here; checks and reviews appear in Trace." :
+        "Waiting for runner activity…"}</p>
+      {step && <button type="button" className="live-jump-button" onClick={() => setStep("")}>Show all tasks</button>}
     </div>}
   </section>;
 }
