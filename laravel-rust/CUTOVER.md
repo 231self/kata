@@ -109,6 +109,7 @@ The offline delivery lifecycle suite (`contracts/delivery.py`, also run by
 God Mode recovery contract. It exercises same-run repair through approval;
 empty, truncated or malformed planner, implementer, repairer, reviewer and
 supervisor replies; ANSI-colored Vitest failures without leaking raw output;
+Ruff failures routed directly to supervised repair and rechecked before approval;
 one bounded human-input pause and resume in the same run, including check
 infrastructure recovery; one-time check image building from a verified recipe;
 candidate-bound

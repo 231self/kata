@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Bug, Check, ChevronRight, RefreshCw, Sparkles, X } from "lucide-react";
 import { api, runnerLabels, type ModelChoice, type Runner, type RunnerOption, type Snapshot } from "./api";
-import { checkFailures } from "./checkFailures";
+import { checkFailures, toolIssues } from "./checkFailures";
 import { NodeModelConfig, usesRunner } from "./NodeModelConfig";
 
 type BugfixPreflightState =
@@ -75,6 +75,7 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
   const authenticationFailed = last?.data.code === "runner_auth";
   const reason = typeof last?.data.error === "string" ? last.data.error : run.error;
   const failedTests = checkFailures(last?.data.diagnostic);
+  const issues = toolIssues(last?.data.diagnostic);
   const step = nodeId ? run.graph.nodes[nodeId]?.label ?? nodeId : null;
   const canRetry = !!previous?.spec && !previous.resume && !previous.bugfix && "review_route" in run.graph.nodes;
   const autoChild = events.find(({ kind }) => kind === "bugfix.auto_launched")?.data.run_id;
@@ -179,6 +180,10 @@ export function FeatureRecovery({ snapshot, runners, onRetry, onEdit, onInspect 
     <div>
       <h2>{step ? `${step} didn’t finish` : "Feature run failed"}</h2>
       {reason && <p className="feature-note"><strong>Reason:</strong> {reason}</p>}
+      {issues.length > 0 && <div className="feature-note check-failures">
+        <strong>Tool diagnostics:</strong>
+        <ul>{issues.map((issue, index) => <li key={index}><code>{issue}</code></li>)}</ul>
+      </div>}
       {failedTests.length > 0 && <div className="feature-note check-failures">
         <strong>{failedTests.length === 1 ? "Failing test" : "Failing tests"}:</strong>
         <ul>

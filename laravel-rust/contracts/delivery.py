@@ -219,6 +219,12 @@ if message.startswith('diag-'):
 if cmd==['sh','check'] and open('src/message').read().strip()=='interrupted':
     print('TOKEN=private-test-credential',file=sys.stderr)
     sys.exit(137)
+if cmd==['sh','check'] and message=='ruff-check':
+    print('I001 [*] secret-source-fragment')
+    print(' --> src/a.py:1:1')
+    print('F811 secret-source-fragment')
+    print(' --> src/a.py:3:5')
+    sys.exit(1)
 if cmd==['sh','check'] and open('src/message').read().strip()=='colored-test':
     print('\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m colored-vitest-name',file=sys.stderr)
     print('\x1b[31m     \x1b[31m\u00d7 colored-vitest-name\x1b[39m',file=sys.stderr)
@@ -264,6 +270,9 @@ if title=='retry-review' and data['node'] in ('acceptance','maintainability') an
     print('{"candidate":')
     sys.exit()
 if title in ('repair','supervised','proposal','stale-plan','repeat','needs-human','retry-supervisor-json') and data['node'] == 'implement': patch = patch.replace('+after', '+partial')
+if title=='ruff-check' and data['node']=='implement':
+    patch=patch.replace('+after','+ruff-check')
+    patch+='diff --git a/src/a.py b/src/a.py\nnew file mode 100644\n--- /dev/null\n+++ b/src/a.py\n@@ -0,0 +1,3 @@\n+import sys\n+import os\n+def os(): pass\n'
 if title=='colored-test' and data['node']=='implement': patch=patch.replace('+after','+colored-test')
 if title.startswith('diag-') and data['node']=='implement':
     patch=patch.replace('+after', '+partial' if title=='diag-recover' else '+'+title)
@@ -281,6 +290,12 @@ if data['node']=='supervisor':
         else:
             assert data['human_inputs'][-1]['answer']=='Yes, complete it'
             decision['steps']=['Complete message using the operator answer']
+    elif title=='ruff-check':
+        d=data['failure']['diagnostic']
+        assert d['category']=='code' and not d['failures'] and not data['replay_available']
+        assert [s['code'] for s in d['signals']]==['I001','F811']
+        assert d['signals'][1]['location']==dict(path='src/a.py',line=3,column=5)
+        decision['steps']=['Fix lint']
     elif title=='colored-test':
         d=data['failure']['diagnostic']
         assert d['candidate']==data['candidate'] and d['stage']=='checks' and d['check']=='candidate'
@@ -358,6 +373,9 @@ if data['node']=='repair' and first_repair:
 elif title=='needs-human' and data['node']=='repair':
     assert data['supervisor_plan']['steps']==['Complete message using the operator answer']
     assert data['human_inputs'][-1]['answer']=='Yes, complete it'
+elif title=='ruff-check' and data['node']=='repair':
+    assert data['supervisor_plan']['steps']==['Fix lint']
+    assert data['failure']['diagnostic']['signals'][1]['kind']=='redefinition'
 elif title=='colored-test' and data['node']=='repair':
     assert data['supervisor_plan']['steps']==['Replace the broken colored test fixture message']
     assert data['failure']['diagnostic']['signals'][0]['kind']=='test_failed'
@@ -904,6 +922,7 @@ def exercise(root):
                 "retry-supervisor-json",
                 "needs-human",
                 "colored-test",
+                "ruff-check",
                 "diag-recover",
                 "safety-stop",
                 "diag-opaque",
@@ -1182,6 +1201,17 @@ def exercise(root):
                 assert set(check["output"]) == {"stderr", "stdout"}
                 assert check["failures"] == [] and check["signals"] == []
             assert [a["status"] for a in run["approvals"]] == ["pending"]
+        lint = request(supervised["ruff-check"])
+        assert lint["status"] == "waiting_approval", lint["error"]
+        assert len(lint["repairs"]) == 1 and "secret-source-fragment" not in json.dumps(
+            lint
+        )
+        assert not any(
+            e["kind"] == "super_god_mode.check_replayed" for e in lint["events"]
+        )
+        assert all(
+            c["candidate"] == lint["candidate"] and c["passed"] for c in lint["checks"]
+        )
         colored = request(supervised["colored-test"])
         assert colored["status"] == "waiting_approval", colored["error"]
         assert "secret-assertion" not in json.dumps(colored)

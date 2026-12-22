@@ -115,7 +115,25 @@ pub(super) fn same_blocker(previous: &Value, current: &Value) -> bool {
 }
 
 fn failure_signature(diagnostic: &Value) -> Option<Vec<String>> {
-    failure_keys(diagnostic["failures"].as_array()?)
+    if let Some(keys) = failure_keys(diagnostic["failures"].as_array()?) {
+        return Some(keys);
+    }
+    // Moving an error within a file isn't progress; fixing one rule and hitting another is.
+    let mut keys = diagnostic["signals"]
+        .as_array()?
+        .iter()
+        .filter_map(|item| {
+            Some(format!(
+                "tool\x1f{}\x1f{}\x1f{}",
+                item["tool"].as_str()?,
+                item["code"].as_str()?,
+                item["location"]["path"].as_str()?
+            ))
+        })
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys.dedup();
+    (!keys.is_empty()).then_some(keys)
 }
 
 fn reproduction_signature(diagnostic: &Value) -> Option<Vec<String>> {
@@ -322,6 +340,18 @@ pub(super) fn replay(record: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lint_blockers_follow_rule_and_file_not_line() {
+        let failure = |code: &str, row: u64| {
+            json!({"node":"checks","error":"Offline check failed",
+            "diagnostic":{"check":"lint","failures":[],"signals":[{"tool":"ruff","code":code,
+                "location":{"path":"src/a.py","line":row}}]}})
+        };
+        let prior = failure("I001", 1);
+        assert!(same_blocker(&prior, &failure("I001", 12)));
+        assert!(!same_blocker(&prior, &failure("F811", 1)));
+    }
 
     #[test]
     fn retrying_an_interrupted_repair_cannot_refresh_the_replay_budget() {
