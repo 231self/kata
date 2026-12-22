@@ -20,6 +20,7 @@ use std::{
 type Result<T> = std::result::Result<T, &'static str>;
 pub(crate) mod bugfix;
 mod checks;
+mod claude_review;
 mod decision;
 pub(crate) mod graph;
 mod jj;
@@ -1318,17 +1319,29 @@ fn malformed_reply(error: &str) -> bool {
 
 fn validated_review(reply: &Value, revision: &str, node: &str) -> Result<Value> {
     let findings = reply["findings"].as_array().ok_or("Missing review findings")?;
-    if reply["candidate"] != revision
-        || (reply["passed"] == true && !reply["position"].is_null())
-        || reply["reviewer"] != node
-        || !reply["passed"].is_boolean()
-        || findings.len() > 50
-        || findings
-            .iter()
-            .any(|f| !f.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096))
-        || (reply["passed"] == true) != findings.is_empty()
+    if reply["candidate"] != revision {
+        return Err("Review evidence: candidate mismatch");
+    }
+    if reply["reviewer"] != node {
+        return Err("Review evidence: reviewer mismatch");
+    }
+    let passed = reply["passed"]
+        .as_bool()
+        .ok_or("Review evidence: expected boolean passed")?;
+    if passed && !reply["position"].is_null() {
+        return Err("Review evidence: passing verdict has position");
+    }
+    if findings.len() > 50 {
+        return Err("Review evidence: more than 50 findings");
+    }
+    if findings
+        .iter()
+        .any(|f| !f.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096))
     {
-        return Err("Review failed or evidence missing");
+        return Err("Review evidence: findings must be nonempty strings up to 4096 bytes");
+    }
+    if passed != findings.is_empty() {
+        return Err("Review evidence: passed must equal findings.is_empty()");
     }
     Ok(
         json!({"candidate":revision,"reviewer":node,"passed":reply["passed"],"findings":findings,"position":reply["position"]}),
@@ -1853,6 +1866,12 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         return Ok(report);
     }
     if node != "outcome_review" {
+        if input["runner"] == "claude" && runner.get("review_cli").is_some() {
+            verify_checks(record, &contract, &project)?;
+            let review = claude_review::run(record, runner, dir, request)?;
+            record["reviews"][node] = review.clone();
+            return Ok(review);
+        }
         if !native && runner["acceptance"] == runner["maintainability"] {
             return Err("Distinct review adapters required");
         }
@@ -1864,7 +1883,10 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
                 adapter(&runner[node], request.clone())
             };
             let attempt = match reply {
-                Ok(reply) => validated_review(&reply, &revision, node),
+                Ok(reply) => validated_review(&reply, &revision, node).map_err(|error| match error {
+                    "Missing review findings" => error,
+                    _ => "Review failed or evidence missing",
+                }),
                 Err(error) => Err(error),
             };
             match attempt {
@@ -1926,7 +1948,7 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
     Ok(json!({"candidate":revision}))
 }
 
-fn verify(record: &Value, contract: &Value, project: &Value) -> Result<()> {
+fn verify_checks(record: &Value, contract: &Value, project: &Value) -> Result<()> {
     let sha = text(&record["candidate"])?;
     if record["inputs"]["_sdlc_feature"]["bugfix"].is_object() && record["_regression_passed"] != sha {
         return Err("Missing regression proof");
@@ -1943,6 +1965,12 @@ fn verify(record: &Value, contract: &Value, project: &Value) -> Result<()> {
     {
         return Err("Missing checks");
     }
+    Ok(())
+}
+
+fn verify(record: &Value, contract: &Value, project: &Value) -> Result<()> {
+    verify_checks(record, contract, project)?;
+    let sha = text(&record["candidate"])?;
     for node in ["acceptance", "maintainability"] {
         let review = &record["reviews"][node];
         if review["candidate"] != sha

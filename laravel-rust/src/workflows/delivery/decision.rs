@@ -1,6 +1,6 @@
 use super::*;
 
-fn position(item: &Value, criteria: usize) -> Result<()> {
+pub(super) fn position(item: &Value, criteria: usize) -> Result<()> {
     let criterion = text(&item["criterion"])?;
     if !(1..=criteria).any(|i| criterion == format!("AC-{i:02}"))
         || !item["evidence"]["line"].as_u64().is_some_and(|n| n > 0)

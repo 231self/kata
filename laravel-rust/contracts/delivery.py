@@ -536,6 +536,122 @@ print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.
     return env, repo, git, base
 
 
+def exercise_claude(root):
+    env, _, _, base = fixture(root)
+    config = Path(env["KATA_DISCOVERY_CONFIG"])
+    discovery = json.loads(config.read_text())
+    adapters = discovery["adapters"]["pi"]
+    claude_cli = executable(
+        root / "claude",
+        r"""import json,os,pathlib,sys
+assert 'SECRET' not in os.environ
+args = sys.argv[1:]
+def arg(name): return args[args.index(name)+1]
+assert '--restricted' in args and '--no-session-persistence' in args
+assert arg('--tools') == arg('--allowedTools') == 'Read'
+assert arg('--model') == 'opus' and arg('--permission-mode') == 'dontAsk'
+assert '--strict-mcp-config' in args and '--disable-slash-commands' in args
+assert json.loads(arg('--settings'))['hooks']['PreToolUse'][0]['matcher'] == '^Read$'
+assert pathlib.Path('src/message').read_text() == 'after\n'
+req=json.loads(sys.stdin.read().rsplit('\nRequest:\n',1)[1])
+role=req['node']; title=req['spec']['title']
+schema=json.loads(arg('--json-schema'))
+assert schema['additionalProperties'] is False
+assert set(schema['required']) == {'candidate','reviewer','findings','passed'}
+assert schema['properties']['candidate']['enum']==[req['candidate']]
+assert schema['properties']['reviewer']['enum']==[role]
+log=pathlib.Path(sys.argv[0]).parent/(title+'.calls')
+with log.open('a') as f: print(role,file=f)
+count=log.read_text().splitlines().count(role)
+reply=dict(candidate=req['candidate'],reviewer=role,passed=True,findings=[])
+result=dict(subtype='success',is_error=False,result='secret-raw-output',structured_output=reply)
+if title=='claude-retry' and role=='maintainability':
+    if count==1: reply['reviewer']='secret-wrong-role'
+    if count==2:
+        assert 'reviewer mismatch' in req['retry_reason']
+        reply['passed']=False
+    if count==3: assert 'passed' in req['retry_reason']
+if title=='claude-exhaust': del result['structured_output']
+if title=='claude-reject' and role=='acceptance': reply.update(passed=False,findings=['Message incomplete'])
+print(json.dumps(result))
+""",
+    )
+    claude = dict(
+        adapters,
+        review_cli=claude_cli,
+        review_guard=executable(root / "guard", "pass"),
+        models={"acceptance": "opus", "maintainability": "opus"},
+    )
+    discovery["adapters"]["claude"] = claude
+    discovery["runners"].append(
+        {"id": "claude", "name": "Claude Code", "available": True}
+    )
+    config.write_text(json.dumps(discovery))
+    with server(env):
+        claude_runs = {}
+        for title in ("claude-retry", "claude-exhaust", "claude-reject"):
+            payload = {
+                "project": "messages",
+                "runner": "claude",
+                "flow_id": "feature-bootstrap",
+                "flow_version": 2,
+                "expected_base_sha": base,
+                "god_mode": True,
+                "spec": {
+                    "title": title,
+                    "brief": "Change message",
+                    "acceptance": ["Update message"],
+                },
+            }
+            run_id = request("/api/features", 202, method="POST", payload=payload)["id"]
+            claude_runs[title] = "/api/runs/" + run_id
+        subprocess.run(
+            [BINARY, "queue:work", "--stop-when-empty"],
+            env=env,
+            check=True,
+            timeout=120,
+        )
+        for title, path in claude_runs.items():
+            run = request(path)
+            assert "secret-raw-output" not in json.dumps(
+                run
+            ) and "secret-wrong-role" not in json.dumps(run)
+            assert len(request(path + "/chain")["runs"]) == 1
+            calls = (root / (title + ".calls")).read_text().splitlines()
+            nodes = [s["node_id"] for s in run["steps"]]
+            invalid = [
+                e["data"]
+                for e in run["events"]
+                if e["kind"] == "review.invalid_evidence"
+            ]
+            if title == "claude-retry":
+                assert calls == ["acceptance"] + ["maintainability"] * 3, calls
+                assert (
+                    run["status"] == "waiting_approval" and nodes.count("checks") == 1
+                ), run["error"]
+                assert (
+                    len(invalid) == 2
+                    and invalid[0]["reason"] == "Review evidence: reviewer mismatch"
+                )
+                assert all(
+                    r["candidate"] == run["candidate"] for r in run["reviews"].values()
+                )
+            elif title == "claude-exhaust":
+                assert calls == ["acceptance"] * 3 and nodes.count("checks") == 1
+                assert run["status"] == "failed" and not run["approvals"]
+                assert len(invalid) == 3 and not invalid[-1]["retry"]
+                assert run["error"] == "Missing Claude structured output"
+            else:
+                assert run["reviews"]["acceptance"]["findings"] == [
+                    "Message incomplete"
+                ]
+                assert not invalid and calls == ["acceptance", "maintainability"]
+                assert (
+                    run["status"] == "failed"
+                    and run["error"] == "No change after repair"
+                ), run["error"]
+
+
 def exercise(root):
     env, repo, git, base = fixture(root)
     credentials = base64.b64encode(b"kata:disposable-secret")
@@ -1466,3 +1582,6 @@ def exercise(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp))
+    if "KATA_TEST_POSTGRES_URL" not in os.environ:
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise_claude(Path(tmp))

@@ -196,6 +196,33 @@ coding additionally requires `docker_guard` (scripts/pi_docker.ts),
 `command_image`, a non-root worker and a runner advertised with `docker: true`.
 Only configure `adapters.publish` with a trusted draft publication executable.
 
+For an existing Claude Code runner, merge the following into `adapters.claude`
+(keep the other role adapters and model defaults):
+
+```json
+{
+  "review_cli": "/absolute/path/to/claude",
+  "review_guard": "/absolute/path/to/laravel-rust/scripts/claude_review_guard.py",
+  "models": {"acceptance": "opus", "maintainability": "opus"}
+}
+```
+
+Use trusted, executable paths outside the candidate checkout. The worker needs
+`timeout` and Python 3.9+ on its restricted PATH, a logged-in Claude Code service
+account (`HOME`, `USER`, `LOGNAME`), and a CLI supporting `--restricted` and
+`--json-schema`. Configure this before starting a run: discovery changes invalidate
+old policy fingerprints. Without `review_cli`, existing adapters are unchanged.
+
+Only the two Claude review roles use this path. Each invocation is a fresh,
+read-only session. The schema pins the exact candidate and role; Kata validates
+`structured_output`, never the text fallback. A malformed verdict produces a
+`review.invalid_evidence` event with a fixed reason, not the CLI response. The
+same reviewer gets one correction, plus one more in God Mode, within the same
+step. The base, policy, and candidate must still match, and all required checks
+must have passed on that candidate. Exhaustion stops the run without creating a
+recheck child. Genuine negative reviews still go to the ordinary review join and
+repair/decision gates. No evidence is reused across runs or after a repair.
+
 After authorization and final verification, run `sh scripts/serve-kata.sh`
 under the service supervisor. It starts the same binary as a database worker
 and an HTTP server serving compiled Inertia assets. Check `/api/health`, `/`,
