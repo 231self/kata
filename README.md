@@ -1,7 +1,7 @@
 # Kata 型 - Agentic SDLC Loop
 
 [![CI](https://github.com/231self/kata/actions/workflows/ci.yml/badge.svg)](https://github.com/231self/kata/actions/workflows/ci.yml)
-[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![MITNC-1.0 license](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 
 Kata is a browser app for taking a feature from a human-written OpenSpec requirement to a verified candidate in an existing Git or jj repository. The application is built with Laravel for Rust 0.4.0 and an Inertia React dashboard. Pi is the default runner, with OpenCode, Codex, or Claude Code selectable through the host adapter configuration. Database-backed workflows persist runs, evidence, reviews, approvals, and queue work across restarts.
 
@@ -148,6 +148,22 @@ The dashboard footer shows Kata’s version from `laravel-rust/Cargo.toml`. Bump
 that version and update `laravel-rust/Cargo.lock` for each release. Installed
 bundles also show the source revision from their `release.json` manifest.
 
+## Releases
+
+Download the Ubuntu 24.04 Linux bundle for `amd64` (x86-64) or `arm64`
+(AArch64) from [GitHub Releases](https://github.com/231self/kata/releases).
+Keep `SHA256SUMS` beside the downloaded archive and run
+`sha256sum --ignore-missing -c SHA256SUMS` before extracting it. The bundle
+contains the binary, built dashboard, workflow definitions, and launch scripts.
+Configure Docker, a supported runner, and a database as described in the bundled
+`CUTOVER.md`. Point `KATA_RUST_BINARY` at the extracted `kata-laravel-rust`,
+run `kata-laravel-rust migrate --force` against the configured database, then run
+`sh scripts/serve-kata.sh` from the extracted bundle.
+
+Maintainers can run **Release artifacts** manually to build both archives without
+publishing. To publish, push a tag `vX.Y.Z` from `main` that matches `Cargo.toml`.
+The workflow publishes only after both native builds and archive smoke tests pass.
+
 ## Run the deterministic demo
 
 The deterministic demo exercises the built-in `sdlc-demo` graph with a fixture workflow. Include its graph and `modes: ["demo"]`, `planners: ["deterministic"]` in `discovery.json`, then start it from the dashboard or API:
@@ -243,4 +259,5 @@ The CI workflow runs the same offline, discovery, OpenSpec, browser, decision, B
 - [Atomic](https://github.com/nxpatterns/atomic--coding-agent-runtime) for auditable orchestration and harness separation
 - [React Flow](https://reactflow.dev/) for the interactive workflow canvas
 
-Released under the [MIT License](LICENSE).
+Kata is source-available under the [MIT + No Claude License (MITNC-1.0)](LICENSE).
+Third-party notices and rights already granted under earlier licenses are unchanged.
