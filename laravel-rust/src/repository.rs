@@ -59,7 +59,15 @@ pub fn timed_check(
     max_output: usize,
     seconds: u64,
 ) -> Result<String, String> {
-    let (status, mut bytes, err) = run_check(image, checkout, command, max_output, seconds, false)?;
+    let CheckOutput {
+        status,
+        stdout: mut bytes,
+        stderr: err,
+        timed_out,
+    } = run_check(image, checkout, command, max_output, seconds, false)?;
+    if timed_out {
+        return Err("Check timeout".into());
+    }
     if !status.success() {
         let stderr = String::from_utf8_lossy(&err);
         let stdout = String::from_utf8_lossy(&bytes);
@@ -78,6 +86,13 @@ pub fn timed_check(
 
 pub(crate) mod diagnostics;
 
+struct CheckOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+}
+
 fn run_check(
     image: &str,
     checkout: &Path,
@@ -85,7 +100,7 @@ fn run_check(
     max_output: usize,
     seconds: u64,
     tail: bool,
-) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
+) -> Result<CheckOutput, String> {
     if command.is_empty() || image.is_empty() || image.starts_with('-') || !(1..=3600).contains(&seconds) {
         return Err("Invalid offline check".into());
     }
@@ -195,25 +210,30 @@ fn run_check(
     let stdout = drain(child.stdout.take().expect("piped stdout"), max_output, tail);
     let stderr = drain(child.stderr.take().expect("piped stderr"), max_output, tail);
     let start = std::time::Instant::now();
-    let status = loop {
+    let (status, timed_out) = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
+            break (status, false);
         }
         if start.elapsed().as_secs() >= seconds {
             let _ = child.kill();
-            let _ = child.wait();
+            let status = child.wait();
             let _ = Command::new(&docker)
                 .env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")
                 .args(["rm", "-f", &name])
                 .output();
-            return Err("Check timeout".into());
+            break (status.map_err(|_| "Check timeout")?, true);
         }
         thread::sleep(std::time::Duration::from_millis(25));
     };
     let bytes = stdout.join().map_err(|_| "stdout reader failed")?;
     let err = stderr.join().map_err(|_| "stderr reader failed")?;
-    Ok((status, bytes, err))
+    Ok(CheckOutput {
+        status,
+        stdout: bytes,
+        stderr: err,
+        timed_out,
+    })
 }
 
 pub(crate) fn find_docker(path: &OsStr) -> Option<std::path::PathBuf> {

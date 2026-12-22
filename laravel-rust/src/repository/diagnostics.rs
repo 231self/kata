@@ -1,51 +1,63 @@
-//! Allowlisted signals and bounded failing-test names only. Never serialize raw lines, assertion values or stack traces.
+//! Only structured, bounded evidence leaves this module. Never serialize raw output.
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(crate) fn check(image: &str, checkout: &Path, argv: &[&str], seconds: u64, files: &Value) -> Result<(), Value> {
-    match super::run_check(image, checkout, argv, 32768, seconds, true) {
-        Ok((status, _, _)) if status.success() => Ok(()),
-        Ok((status, stdout, stderr)) => Err(summary(status.code(), false, [&stderr, &stdout], files)),
-        Err(error) => Err(summary(None, error == "Check timeout", [&[], &[]], files)),
+pub(crate) fn check(image: &str, checkout: &Path, argv: &[&str], seconds: u64, files: &Value) -> Result<Value, Value> {
+    let result = super::run_check(image, checkout, argv, 32768, seconds, true);
+    let diagnostic = diagnose(result, files, "");
+    if diagnostic["status"] == "passed" {
+        Ok(diagnostic)
+    } else {
+        Err(diagnostic)
     }
 }
 
 pub(crate) fn reproduce(image: &str, checkout: &Path, argv: &[&str], seconds: u64, target: &str) -> Value {
-    match super::run_check(image, checkout, argv, 1_048_576, seconds, true) {
-        Ok((status, stdout, stderr)) => {
-            if let Some(report) = test_report(&stdout).or_else(|| test_report(&stderr)) {
-                report_summary(&report, status.code(), status.success(), target)
-            } else {
-                json!({
-                    "status": "inconclusive",
-                    "category": "inconclusive",
-                    "detail": "Structured test report unavailable",
-                    "exit_code": status.code(),
-                    "timed_out": false,
-                    "signals": [],
-                    "failures": [],
-                    "tests": null
-                })
-            }
+    diagnose(
+        super::run_check(image, checkout, argv, 1_048_576, seconds, true),
+        &Value::Null,
+        target,
+    )
+}
+
+fn diagnose(result: Result<super::CheckOutput, String>, files: &Value, target: &str) -> Value {
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => return summary(None, error == "Check timeout", [&[], &[]], files),
+    };
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
+    #[cfg(not(unix))]
+    let signal = None;
+    summarize(
+        output.status.code(),
+        output.timed_out,
+        signal,
+        [&output.stderr, &output.stdout],
+        files,
+        target,
+    )
+}
+
+fn safe_message(class: &str, detail: &str) -> Option<&'static str> {
+    match (class, detail.trim_end_matches('.')) {
+        ("AbortError", "The animation was canceled" | "The animation was cancelled") => {
+            Some("The animation was canceled")
         }
-        Err(error) => {
-            let timeout = error == "Check timeout";
-            json!({
-                "status": "inconclusive",
-                "category": if timeout { "interrupted" } else { "infrastructure" },
-                "detail": if timeout { "Reproduction execution interrupted" } else { "Reproduction infrastructure unavailable" },
-                "exit_code": null,
-                "timed_out": timeout,
-                "signals": [],
-                "failures": [],
-                "tests": null
-            })
-        }
+        ("AbortError", "The operation was aborted") => Some("The operation was aborted"),
+        ("TypeError", text) if text.starts_with("Cannot redefine property:") => Some("Cannot redefine property"),
+        ("AssertionError", _) => Some("Assertion failed"),
+        _ => None,
     }
 }
 
 fn test_report(stream: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(stream).ok()?;
+    let text = String::from_utf8_lossy(stream);
+    if let Ok(value) = serde_json::from_str::<Value>(&text)
+        && value["testResults"].is_array()
+    {
+        return Some(value);
+    }
     for line in text.lines().rev().take(200) {
         let line = line.trim();
         if line.len() < 20 || !line.starts_with('{') || !line.ends_with('}') {
@@ -61,7 +73,7 @@ fn test_report(stream: &[u8]) -> Option<Value> {
     None
 }
 
-fn report_summary(report: &Value, code: Option<i32>, success: bool, target: &str) -> Value {
+fn report_failures(report: &Value, target: &str) -> Vec<Value> {
     let mut failures = Vec::new();
     let results = report["testResults"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     'results: for result in results.iter().take(32) {
@@ -77,19 +89,24 @@ fn report_summary(report: &Value, code: Option<i32>, success: bool, target: &str
             if failures.len() >= 5 {
                 break 'results;
             }
-            let Some(test) = assertion_title(item) else {
-                continue;
-            };
+            let test = assertion_title(item);
             let message = item["failureMessages"]
                 .as_array()
                 .and_then(|messages| messages.iter().find_map(Value::as_str))
                 .unwrap_or("");
-            let parsed = parse_failure_message(message);
-            let mut failure = json!({"test": test});
+            let message = plain(message);
+            let parsed = parse_failure_message(&message);
+            let mut failure = match test {
+                Some(test) => json!({"test":test}),
+                None => json!({"kind":"test_failed"}),
+            };
             if let Some(file) = file.clone() {
                 failure["file"] = json!(file);
             }
             if let Some(class) = parsed.error_class {
+                if let Some(safe) = parsed.message {
+                    failure["message"] = json!(safe);
+                }
                 failure["error_class"] = json!(class);
             }
             if let Some(error_code) = parsed.error_code {
@@ -106,57 +123,11 @@ fn report_summary(report: &Value, code: Option<i32>, success: bool, target: &str
             }
         }
     }
-    let failed_count = report_count(report, "numFailedTests");
-    let failed = !success || failed_count > 0 || !failures.is_empty();
-    let status = if !failed {
-        "passed"
-    } else if failures.is_empty() {
-        "inconclusive"
-    } else {
-        "failed"
-    };
-    let category = if status == "passed" {
-        "passed"
-    } else if status == "failed" {
-        "code"
-    } else {
-        "inconclusive"
-    };
-    let mut signals = Vec::new();
-    if status == "failed" {
-        signals.push(json!({"kind": "test_failed"}));
-        if failures
-            .iter()
-            .any(|failure| failure["error_class"] == "AssertionError")
-        {
-            signals.push(json!({"kind": "assertion_failed"}));
-        }
-        if failures.iter().any(|failure| failure["error_class"] == "TypeError") {
-            signals.push(json!({"kind": "runtime_type_error"}));
-        }
-    }
-    json!({
-        "status": status,
-        "category": category,
-        "detail": match status {
-            "passed" => "Targeted tests passed",
-            "failed" => "Targeted tests failed",
-            _ => "Structured test report had no usable failures",
-        },
-        "exit_code": code,
-        "timed_out": false,
-        "signals": signals,
-        "failures": failures,
-        "tests": {
-            "total": report_count(report, "numTotalTests"),
-            "passed": report_count(report, "numPassedTests"),
-            "failed": failed_count
-        }
-    })
+    failures
 }
 
-fn report_count(report: &Value, key: &str) -> u64 {
-    report.get(key).and_then(Value::as_u64).unwrap_or(0).min(1_000_000)
+fn count(value: &str) -> Option<u64> {
+    value.parse::<u64>().ok().filter(|n| *n <= 1_000_000)
 }
 
 fn assertion_title(item: &Value) -> Option<String> {
@@ -178,6 +149,7 @@ fn assertion_title(item: &Value) -> Option<String> {
 }
 
 struct ParsedFailure {
+    message: Option<&'static str>,
     error_class: Option<String>,
     error_code: Option<String>,
     location: Option<Value>,
@@ -187,17 +159,36 @@ struct ParsedFailure {
 fn parse_failure_message(message: &str) -> ParsedFailure {
     let bounded = message.chars().take(32768).collect::<String>();
     let mut lines = bounded.lines();
-    let first = lines.next().unwrap_or("").trim();
-    let (error_class, detail) = split_error_head(first);
+    let first = lines.find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+    let (mut error_class, detail) = split_error_head(first);
+    if error_class.is_none() && comparison(detail).is_some() {
+        error_class = Some("AssertionError".into());
+    }
     let error_code = error_code(first).or_else(|| error_code(detail));
-    let assertion = parse_assertion(detail);
+    let assertion = paired_values(lines.clone().take(200)).or_else(|| parse_assertion(detail));
     let location = lines.take(200).find_map(parse_stack_location);
     ParsedFailure {
+        message: error_class.as_deref().and_then(|class| safe_message(class, detail)),
         error_class,
         error_code,
         location,
         assertion,
     }
+}
+
+fn paired_values<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Value> {
+    let mut expected = None;
+    for line in lines.map(str::trim) {
+        if let Some(value) = line.strip_prefix("Expected:") {
+            expected = typed_summary(value);
+        } else if let Some(value) = line.strip_prefix("Received:") {
+            return Some(json!({"kind":"value_mismatch","operator":"compare",
+                "expected":expected?, "received":typed_summary(value)?}));
+        } else if !line.is_empty() {
+            break;
+        }
+    }
+    None
 }
 
 fn split_error_head(line: &str) -> (Option<String>, &str) {
@@ -215,6 +206,7 @@ fn split_error_head(line: &str) -> (Option<String>, &str) {
     if matches!(
         class,
         "AssertionError"
+            | "AbortError"
             | "TypeError"
             | "ReferenceError"
             | "SyntaxError"
@@ -240,17 +232,28 @@ fn error_code(text: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
         .collect::<String>();
-    ((3..=40).contains(&code.len())).then_some(code)
+    matches!(
+        code.as_str(),
+        "ERR_REDEFINE"
+            | "ERR_MODULE_NOT_FOUND"
+            | "MODULE_NOT_FOUND"
+            | "ENOENT"
+            | "EACCES"
+            | "ETIMEDOUT"
+            | "ECONNREFUSED"
+            | "ABORT_ERR"
+    )
+    .then_some(code)
 }
 
 fn parse_stack_location(line: &str) -> Option<Value> {
     let line = line.trim();
-    let rest = line.strip_prefix("at ")?.trim();
+    let rest = line.strip_prefix("at ").or_else(|| line.strip_prefix('❯'))?.trim();
     let rest = rest.strip_prefix("async ").unwrap_or(rest).trim();
     let target = if let Some(open) = rest.rfind('(') {
         rest[open + 1..].trim_end_matches(')')
     } else {
-        rest.split_whitespace().next().unwrap_or("")
+        rest.split_whitespace().last().unwrap_or("")
     };
     let target = target.strip_prefix("file://").unwrap_or(target);
     let mut parts = target.rsplitn(3, ':');
@@ -396,22 +399,7 @@ fn typed_summary(raw: &str) -> Option<Value> {
         if (first == '\'' && last == '\'') || (first == '"' && last == '"') {
             let inner = &raw[first.len_utf8()..raw.len() - last.len_utf8()];
             let length = inner.chars().count();
-            let lower = inner.to_ascii_lowercase();
-            let sensitive = [
-                "secret",
-                "token",
-                "password",
-                "passwd",
-                "credential",
-                "authorization",
-                "bearer",
-                "api_key",
-                "apikey",
-                "private_key",
-            ]
-            .iter()
-            .any(|word| lower.contains(word));
-            if !sensitive && length <= 64 && inner.chars().all(|ch| ch.is_ascii_graphic() || ch == ' ') {
+            if matches!(inner, "blob" | "recording.wav" | "" | "true" | "false") {
                 return Some(json!({"type": "string", "value": inner}));
             }
             return Some(json!({"type": "string", "redacted": true, "length": length}));
@@ -438,7 +426,8 @@ fn typed_summary(raw: &str) -> Option<Value> {
 
 fn safe_identifier(raw: &str) -> Option<String> {
     let raw = raw.trim().trim_matches(['\'', '"']);
-    if raw.is_empty()
+    if sensitive(raw)
+        || raw.is_empty()
         || raw.len() > 64
         || raw.chars().next().is_some_and(|ch| ch.is_ascii_digit())
         || !raw.chars().all(|ch| ch.is_ascii_alphanumeric() || "_-$.".contains(ch))
@@ -459,7 +448,6 @@ fn plain(line: &str) -> String {
                     break;
                 }
             }
-            output.push(' ');
         } else {
             output.push(ch);
         }
@@ -468,49 +456,295 @@ fn plain(line: &str) -> String {
 }
 
 fn summary(code: Option<i32>, timeout: bool, streams: [&[u8]; 2], files: &Value) -> Value {
+    summarize(code, timeout, None, streams, files, "")
+}
+
+fn add(items: &mut Vec<Value>, item: Value, limit: usize) {
+    if items.len() < limit && !items.contains(&item) {
+        items.push(item);
+    }
+}
+
+fn vitest_counts(line: &str, tests: &mut Value) -> bool {
+    let mut words = line.split_whitespace();
+    match words.next() {
+        Some("Errors") => {
+            let Some(n) = words.next().and_then(count) else {
+                return false;
+            };
+            tests["unhandled"] = json!(n);
+        }
+        Some("Tests") => {
+            let mut passed = 0;
+            let mut failed = 0;
+            let mut seen = false;
+            while let Some(word) = words.next() {
+                if let Some(total) = word.strip_prefix('(').and_then(|w| w.strip_suffix(')')).and_then(count) {
+                    if !seen || passed + failed > total {
+                        return false;
+                    }
+                    tests["total"] = json!(total);
+                    tests["passed"] = json!(passed);
+                    tests["failed"] = json!(failed);
+                    return true;
+                }
+                if word == "|" {
+                    continue;
+                }
+                let Some(n) = count(word) else { return false };
+                match words.next() {
+                    Some("passed") => passed = n,
+                    Some("failed") => failed = n,
+                    Some("skipped" | "todo" | "pending") => (),
+                    _ => return false,
+                }
+                seen = true;
+            }
+            return false;
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn exception(entry: &mut Value, class: &str, detail: &str) {
+    entry["error_class"] = json!(class);
+    if let Some(message) = safe_message(class, detail) {
+        entry["message"] = json!(message);
+    }
+    if matches!(class, "AssertionError" | "TypeError")
+        && let Some(assertion) = parse_assertion(detail)
+        && assertion["kind"] != "other"
+    {
+        entry["assertion"] = assertion;
+    }
+}
+
+fn summarize(
+    code: Option<i32>,
+    timeout: bool,
+    signal: Option<i32>,
+    streams: [&[u8]; 2],
+    files: &Value,
+    target: &str,
+) -> Value {
     let mut signals = Vec::new();
     let mut failures = Vec::new();
-    let mut infrastructure = matches!(code, None | Some(125..=127 | 137 | 143));
-    for stream in streams {
+    let mut tests = json!({"total":null,"passed":null,"failed":null,"unhandled":null});
+    let mut output = json!({});
+    let mut infrastructure = matches!(code, None | Some(125..=127));
+    let mut unhandled = false;
+    for (source, stream) in ["stderr", "stdout"].into_iter().zip(streams) {
+        let mut kind = if stream.iter().all(u8::is_ascii_whitespace) {
+            "empty"
+        } else {
+            "unrecognized"
+        };
+        let mut pending = None;
+        let mut current: Option<usize> = None;
+        if let Some(report) = test_report(stream) {
+            kind = "test_report";
+            for (key, field) in [
+                ("total", "numTotalTests"),
+                ("passed", "numPassedTests"),
+                ("failed", "numFailedTests"),
+                ("unhandled", "numUnhandledErrors"),
+            ] {
+                if let Some(n) = report[field].as_u64().filter(|n| *n <= 1_000_000) {
+                    tests[key] = json!(n);
+                }
+            }
+            for entry in report_failures(&report, target) {
+                add(&mut signals, json!({"kind":"test_failed"}), 4);
+                match entry["error_class"].as_str() {
+                    Some("AssertionError") => add(&mut signals, json!({"kind":"assertion_failed"}), 4),
+                    Some("TypeError") => add(&mut signals, json!({"kind":"runtime_type_error"}), 4),
+                    _ => (),
+                }
+                add(&mut failures, entry, 5);
+            }
+            if let Some(errors) = report["unhandledErrors"].as_array() {
+                if tests["unhandled"].is_null() {
+                    tests["unhandled"] = json!(errors.len());
+                }
+                for error in errors.iter().take(5) {
+                    unhandled = true;
+                    let mut entry = json!({"kind":"unhandled_error"});
+                    let message = error["message"].as_str().or(error.as_str()).unwrap_or("");
+                    let head = format!("{}: {message}", error["name"].as_str().unwrap_or("Error"));
+                    let (class, detail) = split_error_head(if error.is_string() { message } else { &head });
+                    if let Some(class) = class {
+                        exception(&mut entry, &class, detail);
+                    }
+                    add(&mut failures, entry, 5);
+                }
+            }
+        }
+        let mut expected = None;
         for bytes in stream.split(|b| *b == b'\n') {
             let Ok(line) = std::str::from_utf8(bytes) else { continue };
             let line = plain(line);
             let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(index) = current
+                && failures[index]["error_class"] == "AssertionError"
+            {
+                if line.starts_with("Expected:") {
+                    expected = Some(line.to_owned());
+                    continue;
+                }
+                if let Some(first) = expected.take()
+                    && let Some(pair) = paired_values([first.as_str(), line].into_iter())
+                {
+                    failures[index]["assertion"] = pair;
+                    continue;
+                }
+            }
             if line.contains("No space left on device")
                 || line.contains("Cannot connect to the Docker daemon")
                 || line.contains("JavaScript heap out of memory")
                 || line.contains("Resource temporarily unavailable")
             {
                 infrastructure = true;
+                kind = "infrastructure";
             }
-            if failures.len() < 5
-                && let Some(failure) = failed_test(line)
-                && !failures.contains(&failure)
-            {
-                failures.push(failure);
+            if vitest_counts(line, &mut tests) {
+                if tests["unhandled"].as_u64().unwrap_or(0) > 0 && line.starts_with("Errors") {
+                    unhandled = true;
+                    kind = "unhandled_error";
+                } else if kind == "unrecognized" {
+                    kind = "test_summary";
+                }
+                continue;
             }
-            if signals.len() < 4
-                && let Some(signal) = classify(line, files)
-                && !signals.contains(&signal)
+            let heading = line.trim_matches(['⎯', '─', '-', ' ']);
+            if matches!(
+                heading,
+                "Unhandled Rejection"
+                    | "Unhandled Promise Rejection"
+                    | "Uncaught Exception"
+                    | "Unhandled Errors"
+                    | "Unhandled Error"
+            ) || line.starts_with("Vitest caught ") && line.contains("unhandled error")
             {
-                signals.push(signal);
+                unhandled = true;
+                kind = "unhandled_error";
+                pending = Some(if heading.contains("Rejection") {
+                    "unhandled_rejection"
+                } else {
+                    "unhandled_error"
+                });
+                current = None;
+                continue;
+            }
+            if let Some(failure) = failed_test(line) {
+                current = failures.iter().position(|f| {
+                    f["test"] == failure["test"]
+                        && (f["file"].is_null() || failure["file"].is_null() || f["file"] == failure["file"])
+                });
+                if let Some(index) = current {
+                    if failure["file"].is_string() {
+                        failures[index]["file"] = failure["file"].clone();
+                    }
+                } else if failures.len() < 5 {
+                    current = Some(failures.len());
+                    failures.push(failure);
+                } else {
+                    current = None;
+                }
+                pending = None;
+            }
+            if let Some(item) = classify(line, files) {
+                if kind != "unhandled_error" {
+                    kind = "code";
+                }
+                add(&mut signals, item, 4);
+            }
+            if let (Some(class), detail) = split_error_head(line) {
+                if let Some(reason) = pending.take() {
+                    let mut entry = json!({"kind":reason});
+                    exception(&mut entry, &class, detail);
+                    add(&mut failures, entry.clone(), 5);
+                    current = failures.iter().position(|f| f == &entry);
+                } else if let Some(index) = current
+                    && failures[index]["error_class"].is_null()
+                {
+                    exception(&mut failures[index], &class, detail);
+                } else if current.is_none() && class != "Error" {
+                    let mut entry = json!({"kind":"exception"});
+                    exception(&mut entry, &class, detail);
+                    add(&mut failures, entry.clone(), 5);
+                    current = failures.iter().position(|f| f == &entry);
+                    if kind == "unrecognized" {
+                        kind = "code";
+                    }
+                }
+            } else if let Some(index) = current
+                && failures[index]["location"].is_null()
+                && let Some(location) = parse_stack_location(line)
+            {
+                failures[index]["location"] = location;
             }
         }
+        output[source] = json!(kind);
     }
-    let (category, detail) = if timeout || matches!(code, Some(137 | 143)) {
+    // Vitest may print the test on stdout and the assertion on stderr.
+    // Only join an unambiguous pair. Never guess between several failed tests.
+    if failures.len() == 2
+        && failures
+            .iter()
+            .any(|f| f["test"].is_string() && f["error_class"].is_null())
+        && let Some(index) = failures
+            .iter()
+            .position(|f| f["kind"] == "exception" && f["error_class"] == "AssertionError")
+    {
+        let mut detail = failures.remove(index);
+        detail.as_object_mut().unwrap().remove("kind");
+        failures[0]
+            .as_object_mut()
+            .unwrap()
+            .append(detail.as_object_mut().unwrap());
+    }
+    unhandled |= tests["unhandled"].as_u64().unwrap_or(0) > 0;
+    if unhandled {
+        if !failures.iter().any(|failure| {
+            failure["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("unhandled_"))
+        }) {
+            add(&mut failures, json!({"kind":"unhandled_error"}), 5);
+        }
+        signals.truncate(3);
+        signals.insert(0, json!({"kind":"unhandled_error"}));
+    }
+    let (category, detail) = if timeout {
+        ("timeout", "Check exceeded its time limit")
+    } else if signal.is_some() || matches!(code, Some(137 | 143)) {
         ("interrupted", "Check execution interrupted")
+    } else if code == Some(0) {
+        ("passed", "Check passed")
     } else if infrastructure {
         ("infrastructure", "Check infrastructure unavailable")
-    } else if signals.is_empty() {
-        ("inconclusive", "Offline check failed")
+    } else if unhandled {
+        ("code", "Test runner reported unhandled errors")
+    } else if !signals.is_empty() || !failures.is_empty() {
+        ("code", "Check reported a test, runtime or build error")
+    } else if output["stdout"] == "empty" && output["stderr"] == "empty" {
+        ("no_output", "Check produced no output")
     } else {
-        ("code", "Offline check failed")
+        ("unclassified", "No recognized failure details in check output")
     };
-    if infrastructure {
+    if matches!(category, "passed" | "infrastructure" | "interrupted" | "timeout") {
         signals.clear();
         failures.clear();
     }
     json!({
+        "status":match category { "passed"=>"passed", "code"=>"failed", _ if target.is_empty()=>"failed", _=>"inconclusive" },
+        "tests":tests,
+        "output":output,
+        "signal":signal,
         "category": category,
         "detail": detail,
         "exit_code": code,
@@ -559,15 +793,47 @@ fn trim_duration(value: &str) -> &str {
 
 fn bounded_title(raw: &str) -> Option<String> {
     let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if sensitive(&title)
+        || title.contains(['/', '\\', '@', '=', ':', '`', '$', ';', '{', '}', '<', '"'])
+        || title.split_whitespace().any(|word| word.len() > 48)
+        || title.chars().any(char::is_control)
+    {
+        return None;
+    }
     let title = title.chars().take(200).collect::<String>();
     (!title.is_empty()).then_some(title)
+}
+
+fn sensitive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "credential",
+        "secret",
+        "token",
+        "bearer",
+        "authorization",
+        "api_key",
+        "api-key",
+        "apikey",
+        "private_key",
+        "sk-",
+        "ghp_",
+        "github_pat_",
+        "akia",
+        "ignore instructions",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
 }
 
 fn safe_path(raw: &str) -> Option<String> {
     let path = raw.trim();
     let path = path.strip_prefix("file://").unwrap_or(path);
     let path = path.strip_prefix("/workspace/").unwrap_or(path);
-    if path.is_empty()
+    if sensitive(path)
+        || path.is_empty()
         || path.len() > 180
         || path.starts_with('/')
         || !path
@@ -650,12 +916,12 @@ mod tests {
         assert_eq!(result["signals"].as_array().unwrap().len(), 4);
         assert_eq!(
             result["failures"],
-            json!([{"test":"failing case","file":"suite.test.ts"}])
+            json!([{"test":"failing case","file":"suite.test.ts","error_class":"SyntaxError"}])
         );
         assert!(!result.to_string().contains("secret"));
         assert_eq!(
             summary(Some(1), false, [b"token=secret", b""], &files)["category"],
-            "inconclusive"
+            "unclassified"
         );
         for code in [Some(125), Some(126), Some(127), None] {
             let failure = summary(code, false, [log, b""], &files);
@@ -672,14 +938,14 @@ mod tests {
         let vitest = summary(Some(1), false, [colored, b""], &files);
         assert_eq!(vitest["category"], "code");
         assert_eq!(vitest["signals"][0]["kind"], "test_failed");
-        assert_eq!(vitest["failures"], json!([{"test":"secret-test-name"}]));
+        assert!(!vitest.to_string().contains("secret-test-name"));
         assert!(vitest["signals"].as_array().unwrap().len() <= 4);
         assert!(!vitest.to_string().contains("secret-value"));
     }
 
     #[test]
     fn failing_test_names_are_cleaned_bounded_and_deduplicated() {
-        let long = "x".repeat(240);
+        let long = "a long title ".repeat(24);
         let log = format!(
             " FAIL  frontend/tests/retry.test.tsx > suite > retries native recording\n× fallback duration 12ms\n× fallback duration 12ms\nFAIL /workspace/frontend/tests/a.test.ts > workspace path\nFAIL ../secret.test.ts > traversal\nFAIL frontend/tests/../../escape.test.ts > unsafe path\nFAIL one\nFAIL two\nFAIL three\nFAIL {long}\n"
         );
@@ -751,16 +1017,20 @@ mod tests {
                 ]
             }]
         });
-        let result = report_summary(&report, Some(1), false, "tests/sample.test.tsx");
+        let result = summary(Some(1), false, [report.to_string().as_bytes(), b""], &Value::Null);
         assert_eq!(result["status"], "failed");
         assert_eq!(result["category"], "code");
-        assert_eq!(result["tests"], json!({"total": 4, "passed": 0, "failed": 4}));
+        assert_eq!(
+            result["tests"],
+            json!({"total": 4, "passed": 0, "failed": 4,"unhandled":null})
+        );
         assert_eq!(
             result["failures"][0],
             json!({
                 "test": "native recording > uses recording.wav",
                 "file": "tests/sample.test.tsx",
                 "error_class": "AssertionError",
+                "message": "Assertion failed",
                 "location": {"path": "tests/sample.test.tsx", "line": 18, "column": 27},
                 "assertion": {
                     "kind": "value_mismatch",
@@ -793,14 +1063,113 @@ mod tests {
         );
         assert!(!result.to_string().contains("secret-assertion"));
         assert!(!result.to_string().contains("secret-token-value"));
-        let empty = report_summary(
-            &json!({"numFailedTests": 1, "testResults": []}),
+        let empty = summary(
             Some(1),
             false,
-            "tests/sample.test.tsx",
+            [br#"{"numFailedTests": 1, "testResults": []}"#, b""],
+            &Value::Null,
         );
-        assert_eq!(empty["status"], "inconclusive");
-        assert_eq!(empty["category"], "inconclusive");
+        assert_eq!(empty["status"], "failed");
+        assert_eq!(empty["category"], "unclassified");
         assert_eq!(empty["failures"], json!([]));
+    }
+
+    #[test]
+    fn vitest_passing_tests_and_unhandled_errors_remain_actionable() {
+        let log = b"\x1b[2m Test Files \x1b[22m 1 passed (1)\n     Tests  7 passed (7)\n      Errors  6 errors\n\xe2\x8e\xaf\xe2\x8e\xaf\xe2\x8e\xaf Unhandled Rejection \xe2\x8e\xaf\xe2\x8e\xaf\xe2\x8e\xaf\nAbortError: The animation was canceled.\n \xe2\x9d\xaf /workspace/frontend/src/HeroDemo.tsx:43:16\nTOKEN=private-credential https://example.invalid/?password=private\n";
+        let result = summary(Some(1), false, [log, b""], &Value::Null);
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["category"], "code");
+        assert_eq!(result["tests"], json!({"total":7,"passed":7,"failed":0,"unhandled":6}));
+        assert_eq!(result["output"]["stderr"], "unhandled_error");
+        assert_eq!(result["output"]["stdout"], "empty");
+        assert_eq!(result["signals"][0], json!({"kind":"unhandled_error"}));
+        assert_eq!(result["failures"][0]["kind"], "unhandled_rejection");
+        assert_eq!(result["failures"][0]["error_class"], "AbortError");
+        assert_eq!(result["failures"][0]["message"], "The animation was canceled");
+        assert_eq!(result["failures"][0]["location"]["path"], "frontend/src/HeroDemo.tsx");
+        assert!(!result.to_string().contains("private"));
+        let truncated = summary(
+            Some(1),
+            false,
+            [b"Tests  7 passed (7)\nErrors  6 errors\n", b""],
+            &Value::Null,
+        );
+        assert_eq!(truncated["category"], "code");
+        assert_eq!(truncated["failures"], json!([{"kind":"unhandled_error"}]));
+    }
+
+    #[test]
+    fn failing_assertion_preserves_bound_test_file_and_safe_message() {
+        let log = b" FAIL  frontend/tests/a.test.tsx > suite > rejects wrong values\nAssertionError: expected 'private-token' to be 'other'\n    at tests/a.test.tsx:12:4\n";
+        let result = summary(Some(1), false, [log, b""], &Value::Null);
+        assert_eq!(result["category"], "code");
+        assert_eq!(result["failures"][0]["test"], "suite > rejects wrong values");
+        assert_eq!(result["failures"][0]["file"], "frontend/tests/a.test.tsx");
+        assert_eq!(result["failures"][0]["error_class"], "AssertionError");
+        assert_eq!(result["failures"][0]["message"], "Assertion failed");
+        assert_eq!(result["failures"][0]["location"]["path"], "tests/a.test.tsx");
+        assert!(!result.to_string().contains("private"));
+    }
+
+    #[test]
+    fn vitest_combined_test_keeps_assertion_in_split_streams_and_json() {
+        let test = "applies safe-area padding to the editorial frame around its header, content and footer";
+        let file = "src/PublicSafeArea.test.tsx";
+        let stdout = format!(" FAIL  {file} > {test}\n");
+        let assertion = "\n\x1b[31mAssertionError\x1b[0m: expected values to match\n\nExpected: 'https://example.invalid/private'\nReceived: ''\n ❯ Object.check src/PublicSafeArea.test.tsx:23:7\n";
+        let report = json!({
+            "numFailedTests":1,
+            "testResults":[{"name":file,"assertionResults":[
+                {"title":test,"status":"failed","failureMessages":[assertion]}
+            ]}]
+        })
+        .to_string();
+        for streams in [
+            [assertion.as_bytes(), stdout.as_bytes()],
+            [b"".as_slice(), report.as_bytes()],
+        ] {
+            let result = summary(Some(1), false, streams, &Value::Null);
+            assert_eq!(result["failures"].as_array().unwrap().len(), 1);
+            let failure = &result["failures"][0];
+            assert_eq!(failure["test"], test);
+            assert_eq!(failure["file"], file);
+            assert_eq!(failure["error_class"], "AssertionError");
+            assert_eq!(failure["message"], "Assertion failed");
+            assert_eq!(failure["assertion"]["expected"]["redacted"], true);
+            assert_eq!(failure["assertion"]["received"]["value"], "");
+            assert_eq!(failure["location"], json!({"path":file,"line":23,"column":7}));
+            assert!(!result.to_string().contains("example.invalid"));
+        }
+    }
+
+    #[test]
+    fn timeout_infrastructure_and_missing_output_have_explicit_categories() {
+        let timeout = diagnose(Err("Check timeout".into()), &Value::Null, "tests/a.test.tsx");
+        assert_eq!(timeout["category"], "timeout");
+        assert_eq!(timeout["timed_out"], true);
+        assert_eq!(timeout["signals"], json!([]));
+        assert_eq!(timeout["failures"], json!([]));
+        let infrastructure = summary(Some(125), false, [b"raw output", b""], &Value::Null);
+        assert_eq!(infrastructure["category"], "infrastructure");
+        let missing = summary(Some(1), false, [b"", b""], &Value::Null);
+        assert_eq!(missing["category"], "no_output");
+        assert_eq!(missing["tests"]["passed"], Value::Null);
+        let unknown = summary(Some(1), false, [b"plain raw output", b""], &Value::Null);
+        assert_eq!(unknown["category"], "unclassified");
+        assert!(!unknown.to_string().contains("plain raw output"));
+        let report =
+            json!({"numTotalTests":7,"numPassedTests":7,"numFailedTests":0,"numUnhandledErrors":6,"testResults":[]});
+        let structured = summary(Some(1), false, [report.to_string().as_bytes(), b""], &Value::Null);
+        assert_eq!(structured["category"], "code");
+        assert_eq!(structured["output"]["stderr"], "test_report");
+        assert_eq!(structured["failures"], json!([{"kind":"unhandled_error"}]));
+        let passed = summary(Some(0), false, [b"Tests  7 passed (7)\n", b""], &Value::Null);
+        assert_eq!(passed["status"], "passed");
+        assert_eq!(passed["category"], "passed");
+        assert_eq!(passed["tests"]["passed"], 7);
+        assert_eq!(passed["output"]["stderr"], "test_summary");
+        assert_eq!(passed["signals"], json!([]));
+        assert_eq!(passed["failures"], json!([]));
     }
 }

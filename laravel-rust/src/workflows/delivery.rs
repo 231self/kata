@@ -296,6 +296,7 @@ async fn advance(id: &str, node: &str, index: usize) -> laravel::Result<String> 
             .unwrap()
             .remove("_diagnostic")
             .unwrap_or(Value::Null);
+        let diagnostic = checks::failure_evidence(diagnostic, &error, node, &record["candidate"]);
         let failure = json!({"node":node,"error":error,"diagnostic":diagnostic});
         let repeats = if checks::same_blocker(&record["_last_failure"], &failure) {
             record["_blocker_count"].as_u64().unwrap_or(1) + 1
@@ -1838,23 +1839,23 @@ fn execute(record: &mut Value, node: &str) -> Result<Value> {
         let checks = checks::configured(&project, &contract, node)?;
         let mut evidence = vec![];
         for (index, check) in checks.iter().enumerate() {
-            if let Some(mut detail) = checks::run(&project, check, &exported, &record["_files"])? {
-                if input["super_god_mode"] == true && detail["category"] == "code" {
-                    if let Some(reproduction) =
-                        checks::targeted(record, &project, check, &exported, &detail, &revision)?
-                    {
-                        detail["reproduction"] = reproduction;
-                    }
-                }
-                let reason = match detail["category"].as_str() {
-                    Some("code" | "inconclusive") => "Offline check failed",
-                    Some("interrupted") => "Check execution interrupted",
-                    _ => "Check infrastructure unavailable",
-                };
-                record["_diagnostic"] = checks::evidence(detail, check, index, node, &revision);
-                return Err(reason);
+            let (passed, mut detail) = checks::run(&project, check, &exported, &record["_files"])?;
+            if passed {
+                evidence.push(checks::evidence(detail, check, index, node, &revision));
+                continue;
             }
-            evidence.push(json!({"name":text(&check["name"])?,"candidate":revision,"passed":true}));
+            if node == "checks" && input["super_god_mode"] == true && detail["category"] == "code" {
+                if let Some(reproduction) = checks::targeted(record, &project, check, &exported, &detail, &revision)? {
+                    detail["reproduction"] = reproduction;
+                }
+            }
+            let reason = match detail["category"].as_str() {
+                Some("code" | "unclassified" | "no_output") => "Offline check failed",
+                Some("interrupted" | "timeout") => "Check execution interrupted",
+                _ => "Check infrastructure unavailable",
+            };
+            record["_diagnostic"] = checks::evidence(detail, check, index, node, &revision);
+            return Err(reason);
         }
         if node == "checks" {
             record["checks"] = json!(evidence)

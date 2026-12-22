@@ -60,10 +60,15 @@ export function checkFailures(diagnostic: unknown): CheckFailure[] {
   if (!Array.isArray(source)) return [];
   return source.flatMap((item) => {
     const entry = record(item);
-    if (!entry || typeof entry.test !== "string" || !entry.test) return [];
-    const summary = assertionSummary(entry.assertion);
+    if (!entry) return [];
+    const test = typeof entry.test === "string" ? entry.test
+      : entry.kind === "unhandled_rejection" ? "Unhandled rejection"
+      : entry.kind === "unhandled_error" ? "Unhandled error"
+      : entry.kind === "exception" ? "Exception" : undefined;
+    if (!test) return [];
+    const summary = assertionSummary(entry.assertion) ?? (typeof entry.message === "string" ? entry.message : undefined);
     return [{
-      test: entry.test,
+      test,
       ...(typeof entry.file === "string" && entry.file ? { file: entry.file } : {}),
       ...(typeof entry.error_class === "string" && entry.error_class ? { errorClass: entry.error_class } : {}),
       ...(summary ? { summary } : {}),

@@ -138,7 +138,15 @@ A candidate check may also define an optional targeted reproduction recipe. Kata
 }
 ```
 
+Every successful or failed check stores the same structured evidence shape: `name`, `check`, `index`, `stage`, `candidate`, `passed`, `status`, `category`, `detail`, `exit_code`, `timed_out`, `signal`, test counts (`total`, `passed`, `failed`, `unhandled`), bounded `failures`, allowlisted `signals`, and `output` classifications for stderr and stdout. Unknown counts remain `null`. Failure categories distinguish `code`, `unclassified` output, `no_output`, `timeout`, `interrupted`, and `infrastructure`; raw logs are never stored. General runner failures also receive a structured diagnostic instead of `null`.
+
 See [feature delivery](docs/features.md), [deployment and recovery](laravel-rust/CUTOVER.md), and the [Laravel Rust foundation notes](laravel-rust/README.foundation.md) for registry, discovery, runner, jj handoff, and recovery details.
+
+## Kata version
+
+The dashboard footer shows Kata’s version from `laravel-rust/Cargo.toml`. Bump
+that version and update `laravel-rust/Cargo.lock` for each release. Installed
+bundles also show the source revision from their `release.json` manifest.
 
 ## Run the deterministic demo
 
