@@ -672,7 +672,7 @@ print(json.dumps(result))
 
 
 def exercise_claude_native(root):
-    env, repo, git, base = fixture(root)
+    env, repo, _git, base = fixture(root)
     editor_log = root / "editor.log"
     env["KATA_OPEN_EDITOR"] = executable(
         root / "open-editor",
@@ -689,6 +689,7 @@ with pathlib.Path({str(editor_log)!r}).open('a') as log:
     def guard_check(event, write, expected):
         result = subprocess.run(
             [str(guard), *(["--write"] if write else [])],
+            check=False,
             cwd=repo,
             input=json.dumps(event),
             text=True,
@@ -853,7 +854,8 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,result='sec
         ).read().decode()
         assert '"kind":"assistant_turn"' in stream and '"kind":"tool_started"' in stream
         assert '"kind":"tool_finished"' in stream and '"tool":"Edit"' in stream
-        assert "secret file contents" not in stream
+        assert '"kind":"check_passed"' in stream and '"exit_code":0' in stream
+        assert '"bytes":20' in stream and "secret file contents" not in stream
         assert summary(runs["native-supervise"]) == "recover"
         assert post(runs["native-basic"] + "/outcome/open", {"file": 0}, 200) == {"opened": "src/message"}
         post(runs["native-basic"] + "/outcome/open", {"file": 99}, 404)
@@ -882,6 +884,7 @@ def exercise(root):
         )
     ):
         request("/api/runs", 401)
+        request("/api/token-usage", 401)
         request("/api/health", 200)
         request("/api/health", 401, method="POST", payload={})
         request(
@@ -1707,7 +1710,8 @@ def exercise(root):
                 assert (
                     "session_finished" in body
                     and "node.completed" not in body
-                    and '"node_id":"plan"' not in body
+                    and '"node_id":"baseline"' not in body
+                    and '"kind":"check_passed"' in body
                     and "end" in body
                 ), body
                 post(decision, dict(payload, handoff="invalid"), 409)

@@ -363,6 +363,7 @@ export const api = {
   runChain: (id: string, signal: AbortSignal) =>
     request<{ root: string; runs: RunChainEntry[] }>(`/runs/${id}/chain`, { signal }),
   graphs: (signal: AbortSignal) => request<WorkflowGraph[]>("/graphs", { signal }),
+  tokenUsage: (signal: AbortSignal) => request<Usage>("/token-usage", { signal }),
   runs: (signal?: AbortSignal) => request<RunSummary[]>("/runs", { signal }),
   runHistory: (signal?: AbortSignal, limit = 200) =>
     request<RunHistoryEntry[]>(`/runs/history?limit=${limit}`, { signal }),

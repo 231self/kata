@@ -12,6 +12,7 @@ import { RunHistory } from "./RunHistory";
 import { runDisplayTitle, runHeading, runProjectName } from "./runTitle";
 import { RunInspector } from "./RunInspector";
 import { NodeModelConfig, usesRunner } from "./NodeModelConfig";
+import { TokenUsage } from "./TokenUsage";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
 const initialRun = new URLSearchParams(window.location.search).get("run");
@@ -368,6 +369,7 @@ export function App() {
             <Metric icon={RotateCcw} label="Feedback loops" value={state.feedback} hint="Corrections and follow-ups" />
             <Metric icon={Box} label="Artifacts" value={current?.artifacts.length ?? 0} hint="Traceable workflow evidence" />
             <Metric icon={LockKeyhole} label="Approvals" value={completedApprovals} hint={waiting ? `${waiting} decision pending` : displayedFeature ? "Outcomes accepted" : "Release gates approved"} />
+            <TokenUsage run={current?.run} refresh={refresh} />
           </section>
           <div className="workspace">
             <section className="graph-panel" aria-label="Workflow graph">
@@ -413,6 +415,7 @@ export function App() {
         onSelect={selectRun} onClose={() => setHistoryOpen(false)}
         onRefresh={() => setRefresh((value) => value + 1)}
         onDeleted={(deleted) => {
+          setRefresh((value) => value + 1);
           const removed = new Set(deleted);
           setHistory((items) => items.filter(({ id }) => !removed.has(id)));
           setRuns((items) => items.filter(({ id }) => !removed.has(id)));

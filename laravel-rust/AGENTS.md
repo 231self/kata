@@ -18,7 +18,7 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 
 ## Version and releases
 
-- Current Kata version: `0.3.0` (`laravel-rust/Cargo.toml`, package and binary `kata`).
+- Current Kata version: `0.4.0` (`laravel-rust/Cargo.toml`, package and binary `kata`).
 - For each release, bump the package version in `laravel-rust/Cargo.toml` and the matching `kata` entry in `laravel-rust/Cargo.lock`.
 - Kata is distributed as source and built locally; there is no GitHub release build workflow or prebuilt archive. Build the frontend before Rust with `npm run build` because `public/build/` and `resources/views/` are embedded into the `kata` binary at compile time.
 

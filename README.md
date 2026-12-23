@@ -108,6 +108,21 @@ Kata does not download or publish prebuilt binaries.
 
 For local `jj:@-` apply or commit, start with a clean, undescribed working copy without bookmarks. After handoff, verify the changed files and mapped OpenSpec tasks.
 
+### Token usage and live output
+
+The **Tokens** banner shows reported input, output, cache reads, cache writes,
+total tokens and calls for the selected run and all retained runs. Totals come
+from saved steps, including failed steps and repairs, not the recent-runs page
+or the live event buffer. Usage appears when a step finishes. Deleted runs are
+excluded, and older runs without counters cannot be reconstructed.
+
+Running features open **Live output** on the latest task. The result panel follows
+new tasks automatically and shows check progress, exit codes, reported test
+counts, tool result sizes, changed paths and review outcomes as available.
+Select a task to pin it or pause the feed with **Following live**. **Follow live**
+returns to the newest task. Raw tool output, prompts, reasoning and file contents
+are not streamed.
+
 ## Super God Mode
 
 Super God Mode adds a bounded supervisor to the repair loop. It remains read-only while inspecting the candidate and failure evidence; a separate repair worker applies changes inside the isolated candidate. Required checks, independent acceptance and maintainability reviews, and the human approval gate always rerun on every changed candidate.

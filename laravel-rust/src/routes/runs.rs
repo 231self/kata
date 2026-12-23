@@ -598,6 +598,46 @@ pub(crate) fn detail(document: &Value) -> Value {
     detail
 }
 
+// One durable entry per step. Trace events and SSE repeat the same counters.
+pub async fn token_usage() -> Response {
+    // Skip large artifacts and avoid applying approval expiry during a metrics read.
+    #[derive(serde::Deserialize)]
+    struct UsageRun {
+        status: String,
+        steps: Option<Vec<UsageStep>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct UsageStep {
+        usage: Option<Value>,
+    }
+    let Ok(rows) = db::query!("SELECT payload FROM kata_runs").select().await else {
+        return fail(503, "database unavailable");
+    };
+    let mut totals = json!({"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,
+        "cache_creation_input_tokens":0,"total_tokens":0,"calls":0});
+    for row in rows {
+        let Ok(raw) = row.try_get::<String>("payload") else {
+            return fail(503, "database unavailable");
+        };
+        let Ok(run) = serde_json::from_str::<UsageRun>(&raw) else {
+            return fail(503, "stored run is invalid");
+        };
+        if run.status == "deleted" {
+            continue;
+        }
+        for step in run.steps.into_iter().flatten() {
+            let Some(Value::Object(counts)) = step.usage else {
+                continue;
+            };
+            for (key, total) in totals.as_object_mut().unwrap() {
+                let count = counts.get(key).and_then(Value::as_u64).unwrap_or(0);
+                *total = json!(total.as_u64().unwrap().saturating_add(count));
+            }
+        }
+    }
+    Json(totals).into_response()
+}
+
 pub async fn list(Query(query): Query<LimitQuery>) -> Response {
     let limit = query.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {

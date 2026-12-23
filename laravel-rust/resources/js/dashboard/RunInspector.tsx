@@ -351,7 +351,9 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
   onRefresh: () => void;
   onSelectRun?: (id: string) => void;
 }) {
-  const [tab, setTab] = useState<Tab>("Trace");
+  const [chosenTab, setTab] = useState<Tab>();
+  const running = snapshot?.run.status === "running" || snapshot?.run.status === "queued";
+  const tab = chosenTab ?? (running && snapshot?.run.mode === "feature" ? "Live output" : "Trace");
   const [activeArtifact, setActiveArtifact] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState<string[]>([]);
   const [patchDownloadError, setPatchDownloadError] = useState(false);
@@ -443,7 +445,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
           updatedAt={snapshot.run.updated_at} onArtifact={openArtifact} />}
         {tab === "Chain" && snapshot && <RunChain runId={snapshot.run.id}
           updatedAt={snapshot.run.updated_at} onSelect={onSelectRun ?? (() => undefined)} />}
-        {tab === "Live output" && snapshot && <LiveOutput runId={snapshot.run.id} graph={graph} selectedStep={selectedStep} />}
+        {tab === "Live output" && snapshot && <LiveOutput run={snapshot.run} graph={graph} selectedStep={selectedStep} />}
         {tab === "Artifacts" && <div data-testid="artifact-panel">
           {selected && <p className="feature-note artifacts-scope">Showing artifacts from all steps in this run.</p>}
           {active && <div className="active-artifact" ref={artifactDetails} tabIndex={-1}>

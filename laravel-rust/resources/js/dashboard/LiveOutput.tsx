@@ -2,9 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, Check, CircleDot, Clock3, Pause, Play, Terminal, Wrench, X,
 } from "lucide-react";
-import { runnerLabels, type Runner, type Usage, type WorkflowGraph } from "./api";
+import { formatTokens } from "./graph-state";
+import { checkFailureLabel, toolIssues } from "./checkFailures";
+import { runnerLabels, type Run, type RunStep, type Runner, type Usage, type WorkflowGraph } from "./api";
 
 const eventLabels: Record<string, string> = {
+  check_started: "Running check",
+  check_passed: "Check passed",
+  check_failed: "Check failed",
   session_started: "Runner started",
   assistant_turn: "Model responding",
   tool_started: "Tool started",
@@ -27,20 +32,53 @@ type RunnerEvent = {
   kind: string;
   tool: string | null;
   usage?: Usage;
+  output?: {
+    check?: string; index?: number; count?: number; exit_code?: number;
+    passed?: number; failed?: number; lines?: number; bytes?: number;
+  };
   created_at: string;
 };
 
-function formatTokens(count: number): string {
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(count >= 10_000_000 ? 0 : 1)}M`;
-  if (count >= 1_000) return `${(count / 1_000).toFixed(count >= 100_000 ? 0 : 1)}K`;
-  return count.toLocaleString();
+function resultLine(event: RunnerEvent) {
+  const data = event.output;
+  const label = eventLabels[event.kind] ?? "Runner activity";
+  if (data?.check) {
+    return [`[${data.index}/${data.count}] ${data.check}`, label,
+      data.exit_code != null && `exit ${data.exit_code}`,
+      data.passed != null && `${data.passed} passed`,
+      data.failed != null && `${data.failed} failed`].filter(Boolean).join(" · ");
+  }
+  return [event.tool, label, data?.bytes && `${data.lines} lines · ${data.bytes.toLocaleString()} bytes`,
+    event.usage && `${event.usage.total_tokens.toLocaleString()} tokens`].filter(Boolean).join(" · ");
+}
+
+function taskResult(step?: RunStep) {
+  const result = step?.output;
+  if (!result) return;
+  if (result.diagnostic) {
+    const issues = toolIssues(result.diagnostic);
+    return issues.length ? issues.join("\n") : checkFailureLabel(result.diagnostic) ?? step?.status;
+  }
+  if (typeof result.passed === "boolean") {
+    const findings = Array.isArray(result.findings) ? result.findings.length : 0;
+    return `${result.passed ? "Passed" : "Changes requested"} · ${findings} findings`;
+  }
+  if (Array.isArray(result.files)) {
+    return result.files.map(file => typeof file?.path === "string" ? file.path : "").filter(Boolean).join("\n");
+  }
+  if (Array.isArray(result.checks)) {
+    return result.checks.map(check => `${check?.passed ? "Passed" : "Failed"} · ${check?.name ?? "Check"}`).join("\n");
+  }
+  if (typeof result.status === "string") return result.status;
+  return step?.status;
 }
 
 function eventTone(kind: string) {
   if (["provider_error", "session_failed", "session_timed_out"].includes(kind)) return "failed";
+  if (kind === "check_failed") return "failed";
   if (kind === "tool_failed") return "warn";
-  if (kind === "session_started") return "running";
-  if (kind === "session_finished") return "success";
+  if (kind === "session_started" || kind === "check_started") return "running";
+  if (kind === "session_finished" || kind === "check_passed") return "success";
   return "neutral";
 }
 
@@ -55,24 +93,35 @@ function EventIcon({ kind }: { kind: string }) {
   return <CircleDot size={13} />;
 }
 
-const runnerNodes = new Set(["plan", "implement", "reproduce", "acceptance", "maintainability", "repair"]);
+const runnerNodes = new Set(["baseline", "checks", "plan", "implement", "reproduce", "acceptance", "maintainability", "repair"]);
 
-export function LiveOutput({ runId, graph, selectedStep }: {
-  runId: string;
+export function LiveOutput({ run, graph, selectedStep }: {
+  run: Run;
   graph: WorkflowGraph;
   selectedStep?: { id: string; nodeId: string };
 }) {
+  const runId = run.id;
   const [rows, setRows] = useState<RunnerEvent[]>([]);
   const [connection, setConnection] = useState<"Connecting" | "Live" | "Reconnecting" | "Unavailable" | "Ended">("Connecting");
-  const [step, setStep] = useState(selectedStep && runnerNodes.has(selectedStep.nodeId) ? selectedStep.id : "");
-  const [follow, setFollow] = useState(true);
+  const [step, setStep] = useState(selectedStep && runnerNodes.has(selectedStep.nodeId) ? selectedStep.id : "latest");
+  const [paused, setPaused] = useState<{ rows: RunnerEvent[]; steps?: RunStep[] }>();
+  const follow = !paused && step === "latest";
   const list = useRef<HTMLOListElement>(null);
   const steps = new Map<string, string>();
+  for (const item of run.steps ?? []) if (runnerNodes.has(item.node_id)) steps.set(item.id, item.node_id);
   if (selectedStep && runnerNodes.has(selectedStep.nodeId)) steps.set(selectedStep.id, selectedStep.nodeId);
-  for (const row of rows) steps.set(row.step_id, row.node_id);
-  const visible = rows.filter((event) => !step || event.step_id === step);
-  const visibleTokens = visible.reduce((total, event) => total + (event.usage?.total_tokens ?? 0), 0);
+  const frames = paused?.rows ?? rows;
+  for (const row of frames) steps.set(row.step_id, row.node_id);
+  const activeId = step === "latest" ? frames.at(-1)?.step_id : step;
+  const visible = frames.filter(event => !activeId || event.step_id === activeId);
   const latest = visible.at(-1);
+  const taskId = latest?.step_id ?? activeId;
+  const task = (paused ? paused.steps : run.steps)?.find(item => item.id === taskId);
+  const node = latest?.node_id ?? task?.node_id;
+  const result = taskResult(task);
+  const output = visible.filter(event => event.step_id === taskId && event.output).slice(-3);
+  if (latest && latest !== output.at(-1)) output.push(latest);
+  const visibleTokens = visible.reduce((total, event) => total + (event.usage?.total_tokens ?? 0), 0);
 
   useEffect(() => {
     const source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/runner-output`);
@@ -94,11 +143,12 @@ export function LiveOutput({ runId, graph, selectedStep }: {
   }, [runId]);
 
   useEffect(() => {
-    if (follow && list.current) list.current.scrollTop = list.current.scrollHeight;
-  }, [rows, step, follow]);
+    if (!paused && list.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [frames, step, paused]);
 
   function jumpToLatest() {
-    setFollow(true);
+    setStep("latest");
+    setPaused(undefined);
     if (list.current) list.current.scrollTop = list.current.scrollHeight;
   }
 
@@ -121,7 +171,8 @@ export function LiveOutput({ runId, graph, selectedStep }: {
     </div>
     <div className="live-output-controls">
       <label className="live-task-filter">Task
-        <select aria-label="Task" value={step} onChange={(event) => setStep(event.target.value)}>
+        <select aria-label="Task" value={step} onChange={(event) => { setPaused(undefined); setStep(event.target.value); }}>
+          <option value="latest">Latest task{step === "latest" && node ? ` · ${graph.nodes[node]?.label ?? node}` : ""}</option>
           <option value="">All tasks</option>
           {[...steps].map(([id, node]) => <option key={id} value={id}>
             {graph.nodes[node]?.label ?? node.replaceAll("_", " ")} · {id.slice(0, 8)}
@@ -129,15 +180,19 @@ export function LiveOutput({ runId, graph, selectedStep }: {
         </select>
       </label>
       <button type="button" className={`live-follow-button${follow ? " is-active" : ""}`}
-        aria-pressed={follow} onClick={() => setFollow((value) => !value)}>
+        aria-pressed={follow} onClick={() => follow ? setPaused({ rows, steps: run.steps }) : jumpToLatest()}>
         {follow ? <Play size={12} /> : <Pause size={12} />}
-        {follow ? "Following live" : "Follow paused"}
+        {follow ? "Following live" : "Follow live"}
       </button>
-      {!follow && <button type="button" className="live-jump-button" onClick={jumpToLatest}>Jump to latest</button>}
+      {paused && <span role="status">Paused</span>}
     </div>
+    {node && <section className="live-result" aria-label="Task output" aria-live="polite">
+      <small>{follow ? "Latest task" : "Task output"} · {graph.nodes[node]?.label ?? node}</small>
+      <pre>{[...output.map(resultLine), result].filter(Boolean).join("\n")}</pre>
+    </section>}
     <div className="live-output-note">
       <Activity size={12} />
-      <p>Runner activity only. Prompts, command arguments, reasoning, and file contents are not shown.</p>
+      <p>Live results omit prompts, command arguments, reasoning and file contents.</p>
       {live && <span className="live-pulse" aria-hidden="true" />}
     </div>
     {visible.length ? <ol ref={list} className="live-output-events" aria-label="Recent runner activity">
@@ -157,8 +212,8 @@ export function LiveOutput({ runId, graph, selectedStep }: {
               </time>
             </div>
             <div className="live-event-body">
-              <span className="live-event-kind">{eventLabels[event.kind] ?? "Runner activity"}</span>
-              {event.tool && <code className="live-event-tool">{event.tool}</code>}
+              <span className="live-event-kind">{event.output ? resultLine(event) : eventLabels[event.kind] ?? "Runner activity"}</span>
+              {event.tool && !event.output && <code className="live-event-tool">{event.tool}</code>}
               {event.usage && event.usage.total_tokens > 0 && <span className="live-event-usage">
                 {formatTokens(event.usage.total_tokens)} tokens
               </span>}
@@ -171,9 +226,9 @@ export function LiveOutput({ runId, graph, selectedStep }: {
       <Activity size={22} />
       <p>{connection === "Ended" ? "No retained runner events for this view." :
         connection === "Unavailable" ? "The API did not provide a live runner stream." :
-        step ? "No runner activity for this task. Runner steps report activity here; checks and reviews appear in Trace." :
+        step && step !== "latest" ? "No retained activity for this task." :
         "Waiting for runner activity…"}</p>
-      {step && <button type="button" className="live-jump-button" onClick={() => setStep("")}>Show all tasks</button>}
+      {!follow && <button type="button" className="live-jump-button" onClick={jumpToLatest}>Jump to latest</button>}
     </div>}
   </section>;
 }
