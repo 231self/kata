@@ -62,6 +62,7 @@ function describeEvent(event: RuntimeEvent, graph: WorkflowGraph) {
     }
     case "god_mode.recovery": return { title: "God mode continued", detail: [textValue(event.data.action), textValue(event.data.run_id)?.slice(0, 8)].filter(Boolean).join(" · "), icon: RotateCcw, tone: "success" };
     case "god_mode.stopped": return { title: "God mode stopped", detail, icon: X, tone: "warn" };
+    case "super_god_mode.decision": return { title: "Supervisor decision", detail: textValue(event.data.action)?.replaceAll("_", " "), icon: RotateCcw };
     case "super_god_mode.input_requested": return { title: "Human input needed", detail: textValue(event.data.question) ?? detail, icon: LockKeyhole, tone: "warn" };
     case "super_god_mode.input_provided": return { title: "Human input provided", detail: textValue(event.data.actor), icon: Check, tone: "success" };
     case "edge.selected": {
@@ -85,44 +86,45 @@ function handoffDetail(event: RuntimeEvent) {
   return [actor, label].filter(Boolean).join(" · ") || undefined;
 }
 
-function TraceFeed({ graph, events }: { graph: WorkflowGraph; events: RuntimeEvent[] }) {
-  const [activeId, setActiveId] = useState<number | null>(null);
+function TraceFeed({ graph, events, request }: { graph: WorkflowGraph; events: RuntimeEvent[]; request?: InputRequest | null }) {
+  // Undefined follows the latest event; null means the user collapsed it.
+  const [selected, setSelected] = useState<number | null>();
   const ordered = [...events].reverse();
-  const active = ordered.find((event) => event.id === activeId) ?? ordered[0];
+  const active = selected === undefined ? ordered[0]?.id : selected;
   if (!events.length) return <Empty icon={History} title="No events yet" detail="Execution events appear here as nodes run." />;
-  const activeDescription = active ? describeEvent(active, graph) : undefined;
-  const usage = active?.data.usage as { total_tokens?: number; input_tokens?: number; output_tokens?: number } | undefined;
-  return <>
-    {active && activeDescription && <section className={`trace-detail tone-${activeDescription.tone ?? "default"}`} aria-label="Human-readable trace">
-      <div className="trace-detail-heading">
-        <div className={`trace-icon tone-${activeDescription.tone ?? "default"}`}><activeDescription.icon size={14} /></div>
-        <div>
-          <strong>{activeDescription.title}</strong>
-          <small>{nodeLabel(graph, active.node_id)} · {new Date(active.created_at).toLocaleString()}</small>
-        </div>
-        {usage?.total_tokens ? <span className="trace-usage">{formatTokens(usage.total_tokens)} tokens</span> : null}
-      </div>
-      {activeDescription.detail && <p className="trace-detail-summary">{activeDescription.detail}</p>}
-      <ReadableData data={active.data} empty="This step finished without additional details." />
-    </section>}
-    <ol className="trace-feed" aria-label="Trace events">
-      {ordered.map((event) => {
-        const { title, detail, icon: Icon, tone } = describeEvent(event, graph);
-        return (
-          <li key={event.id} className={`${tone ? `trace-${tone}` : ""}${event.id === active?.id ? " is-active" : ""}`}>
-            <button type="button" className="trace-row" aria-pressed={event.id === active?.id}
-              onClick={() => setActiveId(event.id)}>
-              <div className={`trace-icon tone-${tone ?? "default"}`}><Icon size={13} /></div>
-              <div className={`trace-text${detail && detail.length > 90 ? " has-long-detail" : ""}`}>
-                <strong>{title}</strong>{detail && <small>{detail}</small>}
-              </div>
-              <time dateTime={event.created_at} title={new Date(event.created_at).toLocaleString()}>{timeLabel(event.created_at)}</time>
-            </button>
-          </li>
-        );
-      })}
-    </ol>
-  </>;
+  return <ol className="trace-feed" aria-label="Trace events">
+    {ordered.map(event => {
+      const { title, detail, icon: Icon, tone } = describeEvent(event, graph);
+      const data = Object.fromEntries(Object.entries(event.data).filter(([key, value]) => {
+        if (request && ((key === "question" && value === request.question) ||
+          (key === "diagnosis" && value === request.diagnosis))) return false;
+        return value !== title && value != null;
+      }));
+      const findings = Array.isArray(data.findings) ? data.findings : [];
+      const summary = findings.length ? `${findings.length} review finding${findings.length === 1 ? "" : "s"}` :
+        detail === request?.question ? undefined : detail;
+      const brief = summary && summary.length <= 90 && !summary.includes("\n") ? summary : undefined;
+      const expanded = event.id === active;
+      const total = (data.usage as { total_tokens?: number } | undefined)?.total_tokens;
+      const hasDetails = Object.keys(data).length > 0;
+      return <li key={event.id} className={`trace-${tone ?? "default"}${expanded ? " is-active" : ""}`}>
+        <button type="button" className="trace-row" aria-expanded={hasDetails ? expanded : undefined}
+          disabled={!hasDetails} onClick={() => setSelected(expanded ? null : event.id)}>
+          <span className={`trace-icon tone-${tone ?? "default"}`}><Icon size={13} /></span>
+          <span className="trace-text"><strong>{title}</strong>
+            {brief && (!expanded || !Object.values(data).includes(brief)) && <small>{brief}</small>}
+          </span>
+          <span className="trace-meta">
+            <time dateTime={event.created_at} title={new Date(event.created_at).toLocaleString()}>{timeLabel(event.created_at)}</time>
+            {!!total && !expanded && <span className="trace-usage">{formatTokens(total)} tokens</span>}
+          </span>
+        </button>
+        {expanded && hasDetails && <section className="trace-detail" aria-label="Human-readable trace">
+          <ReadableData data={data} />
+        </section>}
+      </li>;
+    })}
+  </ol>;
 }
 
 function Empty({ icon: Icon, title, detail }: { icon: typeof Box; title: string; detail?: string }) {
@@ -183,8 +185,10 @@ function InputRequestForm({ request, runId, onSubmitted }: { request: InputReque
   return (
     <form className="approval-card approval-card--attention" onSubmit={submit} data-testid="input-request-panel" data-request-id={request.id}>
       <div className="approval-title"><LockKeyhole size={16} /><h3>Human input needed</h3></div>
-      <p>{request.diagnosis}</p>
-      <p><strong>{request.question}</strong></p>
+      <p className="input-question">{request.question}</p>
+      {request.diagnosis && request.diagnosis !== request.question && <details className="input-diagnosis">
+        <summary>Why this is needed</summary><p>{request.diagnosis}</p>
+      </details>}
       <label>Your name<input name="reviewer" value={actor} onChange={(event) => setActor(event.target.value)}
         placeholder="Your name" maxLength={100} required /></label>
       <label>Answer<textarea name="answer" value={answer} onChange={(event) => setAnswer(event.target.value)}
@@ -440,7 +444,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
               onRefresh();
             }} />
         ))}
-        {tab === "Trace" && <TraceFeed graph={graph} events={events} />}
+        {tab === "Trace" && <TraceFeed graph={graph} events={events} request={snapshot?.run.status === "needs_human_input" ? snapshot.run.input_request : null} />}
         {tab === "Outcome" && snapshot && <RunOutcome runId={snapshot.run.id}
           updatedAt={snapshot.run.updated_at} onArtifact={openArtifact} />}
         {tab === "Chain" && snapshot && <RunChain runId={snapshot.run.id}
