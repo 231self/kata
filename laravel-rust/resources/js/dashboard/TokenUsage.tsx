@@ -57,16 +57,18 @@ export function TokenUsage({ run, refresh }: { run?: Run; refresh: number }) {
                 </thead>
                 <tbody>
                     {rows.map(([label, usage]) => (
-                        <tr key={label}>
+                        <tr key={label} className={label === 'This run' ? 'current-usage' : undefined}>
                             <th scope="row">{label}</th>
-                            {columns.map(([key]) => (
-                                <td key={key}>{usage?.[key]?.toLocaleString() ?? '—'}</td>
+                            {columns.map(([key, heading]) => (
+                                <td key={key} data-label={heading}>
+                                    {usage?.[key]?.toLocaleString() ?? '—'}
+                                </td>
                             ))}
                         </tr>
                     ))}
                 </tbody>
             </table>
-            <small>Reported usage from finished steps · All runs includes retained history · — Not reported</small>
+            <small>Finished steps only · All runs covers retained history · — Not reported</small>
         </article>
     );
 }
