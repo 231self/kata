@@ -14,7 +14,7 @@ impl LiveActivity {
     pub(super) fn new(record: &Value, node: &str, step: &str) -> Self {
         let enabled = matches!(
             node,
-            "plan" | "implement" | "reproduce" | "acceptance" | "maintainability" | "repair"
+            "plan" | "implement" | "reproduce" | "acceptance" | "maintainability" | "repair" | "baseline" | "checks"
         );
         Self {
             run_id: record["id"].as_str().unwrap_or_default().to_owned(),
@@ -39,7 +39,42 @@ impl LiveActivity {
         }
     }
 
-    pub(super) fn emit(&self, kind: &str, tool: Option<&str>, usage: Option<&Value>) {
+    pub(super) fn check(&self, index: usize, count: usize, check: &Value, result: Option<(bool, &Value)>) {
+        let mut output = json!({"check":check["name"],"index":index+1,"count":count});
+        let kind = if let Some((passed, detail)) = result {
+            output["exit_code"] = detail["exit_code"].clone();
+            for key in ["passed", "failed", "total"] {
+                if let Some(value) = detail["tests"][key].as_u64() {
+                    output[key] = json!(value);
+                }
+            }
+            if passed { "check_passed" } else { "check_failed" }
+        } else {
+            "check_started"
+        };
+        self.emit(kind, None, Some(&output));
+    }
+
+    // Count text locally; never persist tool arguments, file contents or raw output.
+    pub(super) fn tool_result(&self, kind: &str, tool: Option<&str>, content: &Value) {
+        let mut bytes = 0;
+        let mut lines = 0;
+        let mut count = |text: &str| {
+            bytes += text.len();
+            lines += text.lines().count();
+        };
+        if let Some(text) = content.as_str() {
+            count(text);
+        } else if let Some(blocks) = content.as_array() {
+            for text in blocks.iter().filter_map(|block| block["text"].as_str()) {
+                count(text);
+            }
+        }
+        let output = (bytes > 0).then(|| json!({"bytes":bytes,"lines":lines}));
+        self.emit(kind, tool, output.as_ref());
+    }
+
+    pub(super) fn emit(&self, kind: &str, tool: Option<&str>, output: Option<&Value>) {
         if !self.enabled {
             return;
         }
@@ -53,8 +88,8 @@ impl LiveActivity {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
         }));
         row["created_at"] = json!(iso_now());
-        if let Some(usage) = usage {
-            row["usage"] = usage.clone();
+        if let Some(output) = output {
+            row["output"] = output.clone();
         }
         self.streamed.lock().unwrap().push(row.clone());
         persist(&self.run_id, row);
@@ -228,7 +263,15 @@ impl PiStream {
                     }
                 }
                 if let Some(usage) = pi_usage(&value["message"]["usage"]) {
-                    self.usage = Some(usage);
+                    let total = self.usage.get_or_insert_with(|| json!({}));
+                    for (key, count) in usage.as_object().unwrap() {
+                        total[key] = json!(
+                            total[key]
+                                .as_u64()
+                                .unwrap_or(0)
+                                .saturating_add(count.as_u64().unwrap_or(0))
+                        );
+                    }
                 }
             }
             "tool_execution_start" => {
@@ -240,7 +283,8 @@ impl PiStream {
                 } else {
                     "tool_finished"
                 };
-                self.live.emit(kind, value["toolName"].as_str(), None);
+                self.live
+                    .tool_result(kind, value["toolName"].as_str(), &value["result"]["content"]);
             }
             "auto_retry_start" => self.live.emit("provider_error", None, None),
             "message_update" if value["assistantMessageEvent"]["type"] == "error" => {
@@ -310,6 +354,38 @@ mod tests {
     }
 
     #[test]
+    fn pi_counts_each_assistant_turn_once() {
+        let live = live("pi");
+        let mut stream = PiStream::new(&live);
+        for _ in 0..2 {
+            stream.line(br#"{"type":"message_end","message":{"role":"assistant","usage":{"input":2,"output":3,"cacheRead":4,"cacheWrite":1}}}"#).unwrap();
+        }
+        let usage = stream.finish().unwrap().1.unwrap();
+        assert_eq!(usage["total_tokens"], 20);
+        assert_eq!(usage["cache_creation_input_tokens"], 2);
+    }
+
+    #[test]
+    fn check_progress_never_includes_commands_or_logs() {
+        let live = LiveActivity::new(&json!({}), "checks", "step");
+        let check = json!({"name":"Unit tests","argv":["secret"]});
+        live.check(1, 3, &check, None);
+        live.check(
+            1,
+            3,
+            &check,
+            Some((true, &json!({"exit_code":0,"tests":{"passed":4},"stdout":"secret"}))),
+        );
+        let rows = live.streamed();
+        assert_eq!(rows[0]["kind"], "check_started");
+        assert_eq!(
+            rows[1]["output"],
+            json!({"check":"Unit tests","index":2,"count":3,"exit_code":0,"passed":4})
+        );
+        assert!(!json!(rows).to_string().contains("secret"));
+    }
+
+    #[test]
     fn pi_jsonl_stream_reports_safe_activity_and_extracts_the_final_reply() {
         let live = live("pi");
         let mut stream = PiStream::new(&live);
@@ -330,6 +406,7 @@ mod tests {
         );
         assert_eq!(rows[1]["tool"], "Read");
         assert_eq!(rows[2]["tool"], "Read");
+        assert_eq!(rows[2]["output"], json!({"bytes":11,"lines":1}));
         assert_eq!(rows[3]["tool"], Value::Null);
         assert!(!rows.iter().any(|row| row.to_string().contains("secret")));
         let (output, usage) = stream.finish().unwrap();

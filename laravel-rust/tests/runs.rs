@@ -127,4 +127,25 @@ async fn run_read_routes_return_persisted_documents(app: Application) {
     app.get(&format!("/api/runs/{id}/outcome")).await.assert_status(404);
     app.get("/api/runs/unknown").await.assert_status(404);
     app.get("/api/runs?limit=0").await.assert_status(422);
+
+    // Include runs outside the recent page, but not deleted runs or duplicated event data.
+    let usage = json!({"input_tokens":2,"output_tokens":3,"cache_creation_input_tokens":4,
+        "cache_read_input_tokens":5,"total_tokens":14,"calls":2});
+    for index in 0..52 {
+        let id = format!("00000000-0000-4000-8001-{index:012}");
+        let raw = json!({"id":id,"status":if index==0 {"deleted"} else {"failed"},
+            "steps":[{"usage":usage},{"usage":usage},{}],"events":[{"data":{"usage":usage}}],
+            "_output":[{"usage":usage}]})
+        .to_string();
+        db::query!(
+            "INSERT INTO kata_runs (id, created_at, updated_at, payload) VALUES ({id}, {created}, {created}, {raw})"
+        )
+        .insert()
+        .await
+        .unwrap();
+    }
+    app.get("/api/token-usage").await.assert_ok().assert_json(json!({
+        "input_tokens":204,"output_tokens":306,"cache_creation_input_tokens":408,
+        "cache_read_input_tokens":510,"total_tokens":1428,"calls":204
+    }));
 }

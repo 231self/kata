@@ -2051,7 +2051,9 @@ fn execute(record: &mut Value, node: &str, live: &LiveActivity) -> Result<Value>
         let checks = checks::configured(&project, &contract, node)?;
         let mut evidence = vec![];
         for (index, check) in checks.iter().enumerate() {
+            live.check(index, checks.len(), check, None);
             let (passed, mut detail) = checks::run(&project, check, &exported, &record["_files"])?;
+            live.check(index, checks.len(), check, Some((passed, &detail)));
             if passed {
                 evidence.push(checks::evidence(detail, check, index, node, &revision));
                 continue;
@@ -2089,12 +2091,13 @@ fn execute(record: &mut Value, node: &str, live: &LiveActivity) -> Result<Value>
             return Err("Distinct review adapters required");
         }
         let criteria = array(&input["spec"]["acceptance"])?.len();
-        let review = review::run(record, node, request, review::Retries::Standard, |_, request| {
-            let reply = if native {
+        let review = review::run(record, node, request, review::Retries::Standard, |record, request| {
+            let mut reply = if native {
                 run_native(runner, dir, request, live)
             } else {
                 adapter(&runner[node], request.clone())
             }?;
+            note_reply_usage(record, &mut reply);
             validated_review(&reply, &revision, node, criteria)
         })?;
         record["reviews"][node] = review.clone();

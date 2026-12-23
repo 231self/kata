@@ -102,7 +102,7 @@ impl ClaudeStream {
                             } else {
                                 "tool_finished"
                             };
-                            self.live.emit(kind, name.as_deref(), None);
+                            self.live.tool_result(kind, name.as_deref(), &block["content"]);
                         }
                     }
                 }
@@ -266,6 +266,7 @@ mod tests {
             ["assistant_turn", "tool_started", "tool_finished"]
         );
         assert_eq!(rows[1]["tool"], "Read");
+        assert_eq!(rows[2]["output"], json!({"bytes":11,"lines":1}));
         assert!(!rows.iter().any(|row| row.to_string().contains("secret")));
         let envelope = stream.finish().unwrap();
         assert_eq!(envelope["result"], "Final reply");
