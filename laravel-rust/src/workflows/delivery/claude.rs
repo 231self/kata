@@ -32,10 +32,11 @@ pub(super) fn usage_from_envelope(envelope: &Value) -> Option<Value> {
     })
 }
 
-fn with_usage(mut reply: Value, usage: Option<Value>) -> Value {
+fn with_usage(mut reply: Value, usage: Option<Value>, model: &str) -> Value {
     if let Some(usage) = usage {
         reply["usage"] = usage;
     }
+    reply["model"] = json!(model);
     reply
 }
 
@@ -227,17 +228,17 @@ pub(super) fn run(config: &Value, dir: &Path, request: &Value, live: &LiveActivi
     }
     let usage = usage_from_envelope(&envelope);
     if node == "plan" {
-        return Ok(with_usage(json!({"plan":text(&envelope["result"])?}), usage));
+        return Ok(with_usage(json!({"plan":text(&envelope["result"])?}), usage, model));
     }
     if edit {
         git(dir, &["add", "-A", "--", "."], None)?;
         let patch = git(dir, &["diff", "--cached", "--binary", "--no-renames", "HEAD"], None)?;
-        if patch.is_empty() || patch.len() > 2_000_000 {
+        if patch.len() > 2_000_000 {
             return Err("No changes or patch too large");
         }
-        return Ok(with_usage(json!({"patch":patch}), usage));
+        return Ok(with_usage(json!({"patch":patch}), usage, model));
     }
-    parse_pi_json(text(&envelope["result"])?.as_bytes()).map(|reply| with_usage(reply, usage))
+    parse_pi_json(text(&envelope["result"])?.as_bytes()).map(|reply| with_usage(reply, usage, model))
 }
 
 #[cfg(test)]

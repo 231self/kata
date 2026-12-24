@@ -544,6 +544,14 @@ print(json.dumps({'draft':True,'candidate':d['candidate'],'url':'https://github.
         "WORKFLOW_STORE": "database",
         "OTEL_SDK_DISABLED": "true",
     }
+    diff_log = root / "diff.log"
+    env["KATA_OPEN_DIFF"] = executable(
+        root / "open-diff",
+        f"""import pathlib,sys
+with pathlib.Path({str(diff_log)!r}).open('a') as log:
+    log.write(sys.argv[1]+'\\n')
+""",
+    )
     if "KATA_TEST_POSTGRES_URL" in os.environ:
         url = os.environ["KATA_TEST_POSTGRES_URL"]
         if not re.fullmatch(
@@ -836,6 +844,44 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,result='sec
                 for step in run["steps"]
                 if step["node_id"] in {"plan", "implement", "acceptance", "maintainability"}
             )
+            expected_calls = {
+                "native-basic": {
+                    "model-plan": 1,
+                    "model-implement": 1,
+                    "model-acceptance": 1,
+                    "model-maintainability": 1,
+                },
+                "native-implement-retry": {
+                    "model-plan": 1,
+                    "model-implement": 2,
+                    "model-acceptance": 1,
+                    "model-maintainability": 1,
+                },
+                "native-supervise": {
+                    "model-plan": 2,
+                    "model-implement": 1,
+                    "model-acceptance": 2,
+                    "model-maintainability": 2,
+                    "model-repair": 1,
+                },
+            }[title]
+            assert {
+                model: counts["calls"] for model, counts in run["usage_by_model"].items()
+            } == expected_calls, run["usage_by_model"]
+            assert all(
+                counts["total_tokens"] == counts["calls"] * 15
+                for counts in run["usage_by_model"].values()
+            )
+        outcome = request(runs["native-basic"] + "/outcome")
+        assert [item["path"] for item in outcome["files"]] == ["src/message"]
+        assert "+after" in request(runs["native-basic"] + "/outcome?file=0")["text"]
+        assert post(runs["native-basic"] + "/outcome/open-diff", {"file": 0}, 200) == {
+            "opened": "src/message"
+        }
+        post(runs["native-basic"] + "/outcome/open-diff", {"file": 99}, 404)
+        opened_diff = Path((root / "diff.log").read_text().strip())
+        assert opened_diff.suffix == ".diff" and "+after" in opened_diff.read_text()
+        opened_diff.unlink()
         calls = call_log.read_text().splitlines()
         def actual(title):
             return [line.split()[0] for line in calls if line.endswith(" " + title)]

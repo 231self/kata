@@ -364,8 +364,8 @@ export function App() {
         </div>}
         {graph && state ? <>
           <section className="metrics" aria-label="Run metrics">
-            <Metric icon={Layers2} label="Nodes completed" value={`${state.completed} / ${Object.keys(graph.nodes).length}`}
-              hint={status === "succeeded" ? "Run complete" : "Completed across all iterations"} />
+            <Metric icon={Layers2} label="Nodes completed" value={state.visited ? `${state.completed} / ${state.visited}` : "0"}
+              hint={status === "succeeded" ? "Run complete · nodes visited" : "Completed among nodes visited so far"} />
             <Metric icon={RotateCcw} label="Feedback loops" value={state.feedback} hint="Corrections and follow-ups" />
             <Metric icon={Box} label="Artifacts" value={current?.artifacts.length ?? 0} hint="Traceable workflow evidence" />
             <Metric icon={LockKeyhole} label="Approvals" value={completedApprovals} hint={waiting ? `${waiting} decision pending` : displayedFeature ? "Outcomes accepted" : "Release gates approved"} />

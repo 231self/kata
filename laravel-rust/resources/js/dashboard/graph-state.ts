@@ -98,5 +98,6 @@ export function summarizeGraph(graph: WorkflowGraph, events: RuntimeEvent[]) {
     if (event.kind === "approval.cancelled") state.status = "stopped";
   }
 
-  return { states, visitedEdges, edgeTraversals, feedback, completed: completed.size };
+  const visited = Object.values(states).filter((state) => state.visits > 0).length;
+  return { states, visitedEdges, edgeTraversals, feedback, completed: completed.size, visited };
 }

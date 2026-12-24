@@ -152,9 +152,10 @@ pub(super) fn run(
         if request["retry_reason"].is_string() {
             revalidate(record, true)?;
         }
+        let (model, _) = pi_model(config, request, &node)?;
         let envelope = invoke(config, dir, request, live)?;
         if let Some(usage) = claude::usage_from_envelope(&envelope) {
-            record_usage(record, &usage);
+            record_usage(record, &usage, Some(model));
         }
         decode_envelope(&envelope, &sha, &node, criteria)
     })

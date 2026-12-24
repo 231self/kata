@@ -375,7 +375,7 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
     snapshot?.run.inputs?._sdlc_seed_outputs?.review_route?.blocker_ledger;
   const featureProject = snapshot?.run.inputs?._sdlc_feature?.project;
   const hasOutcome = !!featureProject && !!snapshot &&
-    ["succeeded", "failed", "rejected", "stopped"].includes(snapshot.run.status);
+    ["waiting_approval", "succeeded", "failed", "rejected", "stopped"].includes(snapshot.run.status);
   const prAvailable = !!featureProject && projects.some(({ id, draft_pr }) => id === featureProject && draft_pr);
 
   useEffect(() => {

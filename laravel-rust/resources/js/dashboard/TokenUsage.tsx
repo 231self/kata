@@ -34,8 +34,16 @@ export function TokenUsage({ run, refresh }: { run?: Run; refresh: number }) {
         };
     }, [run?.id, current?.total_tokens, refresh]);
 
-    const rows: [string, Usage | undefined][] = [['All runs', global]];
-    if (run) rows.push(['This run', current]);
+    const rows: { label: string; usage?: Usage; model?: boolean }[] = [{ label: 'All runs', usage: global }];
+    if (run) {
+        rows.push({ label: 'This run', usage: current });
+        const models = Object.entries(run.usage_by_model ?? {}).sort(
+            ([, left], [, right]) => (right.total_tokens ?? 0) - (left.total_tokens ?? 0),
+        );
+        for (const [model, usage] of models) {
+            rows.push({ label: `Model · ${model}`, usage, model: true });
+        }
+    }
 
     return (
         <article className="metric token-usage" aria-label="Token usage">
@@ -56,8 +64,8 @@ export function TokenUsage({ run, refresh }: { run?: Run; refresh: number }) {
                     </tr>
                 </thead>
                 <tbody>
-                    {rows.map(([label, usage]) => (
-                        <tr key={label}>
+                    {rows.map(({ label, usage, model }) => (
+                        <tr key={label} className={model ? 'token-model-row' : undefined}>
                             <th scope="row">{label}</th>
                             {columns.map(([key]) => (
                                 <td key={key}>{usage?.[key]?.toLocaleString() ?? '—'}</td>
@@ -66,7 +74,7 @@ export function TokenUsage({ run, refresh }: { run?: Run; refresh: number }) {
                     ))}
                 </tbody>
             </table>
-            <small>Reported usage from finished steps · All runs includes retained history · — Not reported</small>
+            <small>Reported usage from finished steps · Per-model usage shown for this run · All runs includes retained history · — Not reported</small>
         </article>
     );
 }

@@ -412,7 +412,12 @@ select {
 .outcome-open-button:disabled { opacity: .38; }
 .outcome-open-note { margin-top: 4px; color: #35624f; }
 .outcome-open-error { margin-top: 4px; color: #96382d; }
+.token-usage tr.token-model-row > :first-child { padding-left: 18px; font: 650 10.5px var(--font-mono); color: #466c5e; }
 .outcome-diff { margin-top: 6px; }
+.outcome-diff-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; color: var(--muted); font-size: 9.5px; font-weight: 720; }
+.outcome-diff-open { display: inline-flex; align-items: center; gap: 4px; padding: 2px 5px; border: 0; border-radius: 4px; background: transparent; color: #3d6f5a; font-size: 9.5px; font-weight: 750; }
+.outcome-diff-open:hover:not(:disabled), .outcome-diff-open:focus-visible { background: #e6f4eb; color: #1f5c43; }
+.outcome-diff-open:disabled { opacity: .45; }
 .outcome-diff pre { margin: 0; padding: 7px; background: #f1f5f1; border-radius: 4px; max-height: 270px; overflow: auto; font-size: 10px; }
 .run-outcome a { color: var(--green); text-decoration: underline; }
 .outcome-spec-status { display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10px; background: #edf3ed; }
