@@ -39,6 +39,7 @@ pub fn routes(route: &mut Router) {
     route.get("/runs/{run_id}/feedback", runs::feedback);
     route.get("/runs/{run_id}/outcome", runs::outcome);
     route.post("/runs/{run_id}/outcome/open", runs::open_outcome_file);
+    route.post("/runs/{run_id}/outcome/open-diff", runs::open_outcome_diff);
     route.post("/runs/{run_id}/approvals/{approval_id}", runs::decide_approval);
     route.post("/runs/{run_id}/input", runs::provide_input);
     route.post("/runs/{run_id}/stop", runs::stop);

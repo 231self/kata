@@ -150,6 +150,7 @@ export interface RunStep {
 export interface Run extends RunSummary {
   graph: WorkflowGraph;
   steps?: RunStep[];
+  usage_by_model?: Record<string, Usage>;
   input_request?: InputRequest | null;
   human_inputs?: HumanInput[];
   inputs?: {
@@ -360,6 +361,8 @@ export const api = {
     request<{ text: string; truncated: boolean }>(`/runs/${id}/outcome?file=${file}`, { signal }),
   openOutcomeFile: (id: string, file: number) =>
     post<{ opened: string }>(`/runs/${id}/outcome/open`, { file }),
+  openOutcomeDiff: (id: string, file: number) =>
+    post<{ opened: string }>(`/runs/${id}/outcome/open-diff`, { file }),
   runChain: (id: string, signal: AbortSignal) =>
     request<{ root: string; runs: RunChainEntry[] }>(`/runs/${id}/chain`, { signal }),
   graphs: (signal: AbortSignal) => request<WorkflowGraph[]>("/graphs", { signal }),

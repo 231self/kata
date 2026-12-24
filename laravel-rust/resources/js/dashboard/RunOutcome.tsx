@@ -1,5 +1,5 @@
 import { useEffect, useState, type MouseEvent } from "react";
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, FileDiff } from "lucide-react";
 import { api, type FeatureOutcome } from "./api";
 import { ReadableText } from "./ReadableText";
 
@@ -109,14 +109,14 @@ function OutcomeFile({ runId, index, entry }: {
   runId: string; index: number; entry: NonNullable<FeatureOutcome["files"]>[number];
 }) {
   const [open, setOpen] = useState(false);
-  const [opening, setOpening] = useState(false);
+  const [opening, setOpening] = useState<"editor" | "diff" | null>(null);
   const [note, setNote] = useState<string>();
   const [openError, setOpenError] = useState<string>();
   async function openInEditor(event: MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
     event.stopPropagation();
     if (opening) return;
-    setOpening(true);
+    setOpening("editor");
     setOpenError(undefined);
     setNote(undefined);
     try {
@@ -125,7 +125,23 @@ function OutcomeFile({ runId, index, entry }: {
     } catch (failure) {
       setOpenError(failure instanceof Error ? failure.message : "Could not open the file.");
     } finally {
-      setOpening(false);
+      setOpening(null);
+    }
+  }
+  async function openDiff(event: MouseEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (opening) return;
+    setOpening("diff");
+    setOpenError(undefined);
+    setNote(undefined);
+    try {
+      const result = await api.openOutcomeDiff(runId, index);
+      setNote(`Opened diff for ${result.opened} in the default diff viewer.`);
+    } catch (failure) {
+      setOpenError(failure instanceof Error ? failure.message : "Could not open the diff.");
+    } finally {
+      setOpening(null);
     }
   }
   return <li><details onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -133,20 +149,30 @@ function OutcomeFile({ runId, index, entry }: {
       <span className="outcome-file-summary">
         <span className="outcome-file-status">{fileLabels[entry.status] ?? "Changed"}</span>
         {" "}<code>{entry.previous && `${entry.previous} → `}{entry.path}</code>
-        {entry.status !== "D" && <button type="button" className="outcome-open-button" disabled={opening}
-          aria-label={`Open ${entry.path} in default editor`} title={opening ? "Opening…" : "Open in default editor"}
+        {entry.status !== "D" && <button type="button" className="outcome-open-button" disabled={opening !== null}
+          aria-label={`Open ${entry.path} in default editor`} title={opening === "editor" ? "Opening…" : "Open in default editor"}
           onClick={openInEditor}>
           <ExternalLink size={13} aria-hidden="true" />
         </button>}
+        <button type="button" className="outcome-open-button" disabled={opening !== null}
+          aria-label={`Open diff for ${entry.path} in default diff viewer`}
+          title={opening === "diff" ? "Opening…" : "Open diff in default diff viewer"} onClick={openDiff}>
+          <FileDiff size={13} aria-hidden="true" />
+        </button>
       </span>
     </summary>
     {note && <p className="feature-note outcome-open-note" role="status">{note}</p>}
     {openError && <p className="feature-note outcome-open-error" role="alert">{openError}</p>}
-    {open && <OutcomeDiff runId={runId} index={index} />}
+    {open && <OutcomeDiff runId={runId} index={index} onOpenDiff={openDiff} opening={opening === "diff"} />}
   </details></li>;
 }
 
-function OutcomeDiff({ runId, index }: { runId: string; index: number }) {
+function OutcomeDiff({ runId, index, onOpenDiff, opening }: {
+  runId: string;
+  index: number;
+  onOpenDiff: (event: MouseEvent<HTMLButtonElement>) => void;
+  opening: boolean;
+}) {
   const [state, setState] = useState<{ text: string; truncated: boolean }>();
   const [error, setError] = useState<string>();
   useEffect(() => {
@@ -159,6 +185,12 @@ function OutcomeDiff({ runId, index }: { runId: string; index: number }) {
     return () => controller.abort();
   }, [runId, index]);
   return <div className="outcome-diff">
+    <div className="outcome-diff-toolbar">
+      <span>Diff preview</span>
+      <button type="button" className="outcome-diff-open" disabled={opening} onClick={onOpenDiff}>
+        <FileDiff size={12} aria-hidden="true" /> {opening ? "Opening…" : "Open in default diff viewer"}
+      </button>
+    </div>
     {error ? <p role="alert">{error}</p> : state ? <>
       {state.truncated && <p className="feature-note">Diff preview truncated.</p>}
       <pre>{state.text || "No text diff available."}</pre>

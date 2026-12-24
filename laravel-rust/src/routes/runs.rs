@@ -864,6 +864,72 @@ pub async fn open_outcome_file(Params(run_id): Params<String>, request: Request)
     }
 }
 
+pub async fn open_outcome_diff(Params(run_id): Params<String>, request: Request) -> Response {
+    let Ok(payload) = request.parse::<Value>() else {
+        return fail(422, "invalid JSON");
+    };
+    let Some(index) = payload.get("file").and_then(Value::as_u64) else {
+        return fail(422, "file must be a valid outcome index");
+    };
+    let document = match document(&run_id).await {
+        Ok(Some(document)) => document,
+        Ok(None) => return fail(404, "Unknown run"),
+        Err(response) => return response,
+    };
+    if document.get("outcome").and_then(Value::as_object).is_none() {
+        return fail(404, "No completed feature outcome is available");
+    }
+    let Some(text) = document["_diffs"]
+        .as_array()
+        .and_then(|diffs| diffs.get(index as usize))
+        .and_then(|diff| diff["text"].as_str())
+    else {
+        return fail(404, "File diff unavailable");
+    };
+    let source = document["outcome"]["files"]
+        .as_array()
+        .and_then(|files| files.get(index as usize))
+        .and_then(|file| file["path"].as_str())
+        .unwrap_or("changed file");
+    let digest = crate::workflows::delivery::digest(&run_id);
+    let directory = std::env::temp_dir().join("kata-diffs");
+    if std::fs::create_dir_all(&directory).is_err() {
+        return fail(503, "Could not prepare the diff viewer");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = directory.join(format!("{}-{index}.diff", &digest[..24]));
+    if std::fs::write(&path, text).is_err() {
+        return fail(503, "Could not prepare the diff viewer");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    let mut command = if let Ok(viewer) = std::env::var("KATA_OPEN_DIFF") {
+        let viewer = PathBuf::from(viewer);
+        if viewer.components().count() == 1 {
+            Command::new(viewer)
+        } else {
+            Command::new(&viewer)
+        }
+    } else if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(target_os = "linux") {
+        Command::new("xdg-open")
+    } else {
+        return fail(422, "Opening diffs is not supported on this platform");
+    };
+    match command.arg(&path).status() {
+        Ok(status) if status.success() => Json(json!({"opened":source})).into_response(),
+        _ => fail(503, "Could not open the diff in the default diff viewer"),
+    }
+}
+
 pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, String)>, request: Request) -> Response {
     let Ok(payload) = request.parse::<Value>() else {
         return fail(422, "invalid JSON");

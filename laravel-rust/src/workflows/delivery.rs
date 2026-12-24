@@ -140,21 +140,7 @@ fn normalize_usage(usage: &Value) -> Option<Value> {
     })
 }
 
-fn record_usage(record: &mut Value, usage: &Value) {
-    let Some(step) = record["_active_step"]["id"].as_str().map(str::to_owned) else {
-        return;
-    };
-    let Some(usage) = normalize_usage(usage) else {
-        return;
-    };
-    let root = record.as_object_mut().unwrap();
-    let entry = root
-        .entry("_step_usage")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .unwrap()
-        .entry(step)
-        .or_insert_with(|| json!({"calls":0,"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"total_tokens":0}));
+fn add_usage(entry: &mut Value, usage: &Value) {
     for key in [
         "input_tokens",
         "cache_creation_input_tokens",
@@ -168,9 +154,56 @@ fn record_usage(record: &mut Value, usage: &Value) {
     entry["calls"] = json!(entry["calls"].as_u64().unwrap_or(0) + 1);
 }
 
+fn empty_usage() -> Value {
+    json!({"calls":0,"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"total_tokens":0})
+}
+
+fn record_usage(record: &mut Value, usage: &Value, model: Option<&str>) {
+    let Some(step) = record["_active_step"]["id"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let Some(usage) = normalize_usage(usage) else {
+        return;
+    };
+    let model = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or("unknown")
+        .to_owned();
+    let root = record.as_object_mut().unwrap();
+    let step_usage = root
+        .entry("_step_usage")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .unwrap()
+        .entry(step)
+        .or_insert_with(empty_usage);
+    add_usage(step_usage, &usage);
+    let model_usage = root
+        .entry("usage_by_model")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .unwrap()
+        .entry(model)
+        .or_insert_with(empty_usage);
+    add_usage(model_usage, &usage);
+}
+
 fn note_reply_usage(record: &mut Value, reply: &mut Value) {
+    let model = reply
+        .as_object_mut()
+        .and_then(|object| object.remove("model"))
+        .and_then(|value| value.as_str().map(str::to_owned));
     if let Some(usage) = reply.as_object_mut().and_then(|object| object.remove("usage")) {
-        record_usage(record, &usage);
+        let fallback = if model.is_none() {
+            record["_active_step"]["node"]
+                .as_str()
+                .and_then(|node| record["inputs"]["_sdlc_feature"]["node_models"][node]["model"].as_str())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        record_usage(record, &usage, model.as_deref().or(fallback.as_deref()));
     }
 }
 
@@ -1461,10 +1494,12 @@ fn pi(config: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Resul
     let mut stream = PiStream::new(live);
     stream_lines(cmd, prompt.into_bytes(), |line| stream.line(line))?;
     let (output, usage) = stream.finish()?;
+    let model_name = model.to_owned();
     let attach_usage = |mut reply: Value| {
-        if let Some(usage) = usage {
-            reply["usage"] = usage;
+        if let Some(usage) = &usage {
+            reply["usage"] = usage.clone();
         }
+        reply["model"] = json!(model_name);
         reply
     };
     if node == "plan" {
@@ -1480,7 +1515,7 @@ fn pi(config: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Resul
             git(dir, &["add", "-A", "--", "."], None)?;
         }
         let patch = git(dir, &["diff", "--cached", "--binary", "--no-renames", "HEAD"], None)?;
-        if patch.is_empty() || patch.len() > 2_000_000 {
+        if patch.len() > 2_000_000 {
             return Err("No changes or patch too large");
         }
         return Ok(attach_usage(json!({"patch":patch})));
@@ -1966,7 +2001,10 @@ fn execute(record: &mut Value, node: &str, live: &LiveActivity) -> Result<Value>
                 note_reply_usage(record, reply);
             }
             let attempt = match reply {
-                Ok(reply) => text(&reply["patch"]).map(str::to_owned),
+                Ok(reply) => match text(&reply["patch"]) {
+                    Ok(patch) if patch.is_empty() => Err("No changes or patch too large"),
+                    other => other.map(str::to_owned),
+                },
                 Err(error) => Err(error),
             };
             let patch = match attempt {
