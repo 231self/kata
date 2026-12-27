@@ -45,7 +45,10 @@ test('serves a working same-origin Inertia page offline', async ({ page }) => {
     const outcomeNode = page.getByTestId('graph-node-outcome_review');
     await expect(outcomeNode).toHaveClass(/is-approval-needed/);
     await expect(outcomeNode.locator('.node-status')).toHaveAttribute('aria-label', 'Approval needed');
-    await expect(page.getByTestId('workflow-graph')).toHaveClass(/is-approval-pending/);
+    const graphStage = page.getByTestId('workflow-graph');
+    await expect(graphStage).toHaveClass(/is-approval-pending/);
+    await expect(graphStage).toHaveCSS('background-color', 'rgb(255, 247, 230)');
+    await expect(graphStage.locator('.react-flow')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
     await page.getByText('Live output', {exact:true}).first().click();
     await expect(page.getByLabel('Recent runner activity')).toContainText('Runner finished');
     await page.getByText('Outcome', {exact:true}).first().click();

@@ -219,6 +219,8 @@ select {
   transition: background-color .45s ease;
 }
 .graph-stage.is-approval-pending { background: #fff7e6; border-block-color: #efd9ae; }
+/* React Flow paints its own light-dark background over the stage, hiding the canvas tint. */
+.graph-stage .react-flow, .graph-stage .react-flow__background { background-color: transparent; }
 .graph-stage .react-flow__node { cursor: pointer; }
 .graph-stage .react-flow__handle { border: 0; background: transparent; opacity: 0; width: 1px; height: 1px; min-width: 1px; min-height: 1px; }
 .graph-stage .react-flow__node:focus-visible .workflow-card { outline: 2px solid #266a55; outline-offset: 2px; }
