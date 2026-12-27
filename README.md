@@ -116,8 +116,9 @@ from saved steps, including failed steps and repairs, not the recent-runs page
 or the live event buffer. Usage appears when a step finishes. Deleted runs are
 excluded, and older runs without counters cannot be reconstructed.
 
-Running features open **Live output** on the latest task. The result panel follows
-new tasks automatically and shows check progress, exit codes, reported test
+Running features open **Live output** on the latest task. New events appear
+at the top of the activity list and the result panel. The panel follows new
+tasks automatically and shows check progress, exit codes, reported test
 counts, tool result sizes, changed paths and review outcomes as available.
 Select a task to pin it or pause the feed with **Following live**. **Follow live**
 returns to the newest task. Raw tool output, prompts, reasoning and file contents
