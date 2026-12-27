@@ -78,6 +78,19 @@ output echo. This applies to plan, implement, repair, review and supervisor
 roles. Reviews stay independent and read-only, and worker retries never skip
 fresh checks or reviews.
 
+Native Pi and Claude Code runners default to 20 minutes for each implementation
+call and 10 minutes for each other role. To change only the implementation
+default, set `"implementation_timeout_seconds": 1800` on `adapters.pi` or
+`adapters.claude` in the discovery JSON before starting a run.
+
+The recovery screen's **Time limit per runner call** overrides all runner roles
+on the new run. The API accepts `timeout_seconds` at launch, retry, Proceed or
+Bugfix creation. Omitting it inherits an existing override on recovery; null
+(**Host default**) clears it. Both settings accept integer seconds from 1 to
+3600. Each invocation, including a fallback session, gets its own limit.
+This does not extend the queue job deadline or change project checks,
+approval deadlines or publication timeouts.
+
 Feature planning, implementation, and repair share one continuing native runner session in the run's private isolated checkout. If the runner cannot resume that session, Kata starts a fresh session in the same checkout and supplies the saved plan, patch, check results, and failure evidence. Acceptance and maintainability reviews always use fresh read-only sessions and never receive the implementer conversation or the other reviewer's findings.
 
 For a failed acceptance or maintainability step, open its trace. Each rejected

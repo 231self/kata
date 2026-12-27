@@ -197,11 +197,10 @@ pub(super) fn run(config: &Value, dir: &Path, request: &Value, live: &LiveActivi
         "type":"command","command":guard_command,"timeout":5
     }]}]}});
     let session = request.get("agent_session").filter(|value| value.is_object());
-    let mut cmd = Command::new("timeout");
+    let mut cmd = native_runner_command(config, request)?;
     cmd.current_dir(dir)
         .env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-        .args(["-k", "5", "600"])
         .arg(executable)
         .args([
             "--print",

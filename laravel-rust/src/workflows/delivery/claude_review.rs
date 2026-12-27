@@ -58,11 +58,10 @@ fn invoke(config: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> R
     let settings = json!({"hooks":{"PreToolUse":[{"matcher":"^Read$","hooks":[{
         "type":"command","command":format!("'{}'",guard.replace('\'', "'\\''")),"timeout":5
     }]}]}});
-    let mut cmd = Command::new("timeout");
+    let mut cmd = native_runner_command(config, request)?;
     cmd.current_dir(dir)
         .env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-        .args(["-k", "5", "600"])
         .arg(cli)
         .args([
             "--print",
