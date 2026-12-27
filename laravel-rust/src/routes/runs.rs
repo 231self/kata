@@ -1486,6 +1486,7 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         "_patch",
         "_files",
         "_plan",
+        "_agent_session",
         "commit",
         "_diffs",
         "_output",

@@ -83,10 +83,20 @@ pub(crate) fn valid(graph: &Value) -> bool {
         {
             return false;
         }
-    } else if [("intake", "baseline"), ("baseline", "plan"), ("plan", "implement")]
+    } else if [("intake", "baseline"), ("baseline", "plan")]
         .iter()
         .any(|&(from, to)| nodes[from]["kind"] != "action" || target(graph, from, "pass") != Some(to))
     {
+        return false;
+    } else if nodes.get("split_plan").is_some() {
+        if nodes["plan"]["kind"] != "action"
+            || nodes["split_plan"]["kind"] != "action"
+            || target(graph, "plan", "pass") != Some("split_plan")
+            || target(graph, "split_plan", "pass") != Some("implement")
+        {
+            return false;
+        }
+    } else if target(graph, "plan", "pass") != Some("implement") {
         return false;
     }
     for (from, to) in [

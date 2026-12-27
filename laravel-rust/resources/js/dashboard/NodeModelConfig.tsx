@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, runnerLabels, type ModelChoice, type ModelOption, type NodeSpec, type Runner } from "./api";
 
 export function usesRunner(node?: NodeSpec): boolean {
-  return node?.kind === "action" && ["feature_plan", "feature_implement", "feature_review", "feature_repair"].includes(node.handler ?? "");
+  return node?.kind === "action" && ["feature_plan", "feature_split_plan", "feature_implement", "feature_review", "feature_repair"].includes(node.handler ?? "");
 }
 
 export function NodeModelConfig({ runner, available, choice, onChange, disabled = false, hint = "Applies to this step when you start the feature. An active run can’t be changed.", ariaLabel = "Node model settings" }: {

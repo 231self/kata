@@ -9,7 +9,7 @@ Kata is a browser app for taking a feature from a human-written OpenSpec require
 
 ## Deliver a feature
 
-A person authors the OpenSpec change and reviews the outcome. Kata pins the repository base, runs the baseline checks, generates a design and task list, implements in an isolated scratch checkout, runs the project's offline Docker checks, and obtains two independent reviews. Actionable check failures and review findings return to a bounded repair loop. The final verified candidate always waits for human approval before any handoff.
+A person authors the OpenSpec change and reviews the outcome. Kata pins the repository base, runs the baseline checks, and gives one continuing agent session the design, implementation, and repair work. The agent works in an isolated scratch checkout; if its session cannot be resumed, Kata starts a fresh session from the saved plan, patch, and check results. Kata runs the project's offline Docker checks and then two fresh, independent acceptance and maintainability review sessions. Each reviewer receives the spec, candidate diff, and check results, without the implementer conversation or the other reviewer's findings. Actionable check failures and review findings return to the same bounded repair loop, and both reviews rerun whenever the candidate changes. The final verified candidate always waits for human approval before any handoff.
 
 ```mermaid
 flowchart LR
@@ -126,7 +126,7 @@ are not streamed.
 
 ## Super God Mode
 
-Super God Mode adds a bounded supervisor to the repair loop. It remains read-only while inspecting the candidate and failure evidence; a separate repair worker applies changes inside the isolated candidate. Required checks, independent acceptance and maintainability reviews, and the human approval gate always rerun on every changed candidate.
+Super God Mode adds a bounded supervisor to the repair loop. It remains read-only in a fresh session while inspecting the candidate and failure evidence; the continuing implementer session applies repairs inside the isolated candidate. Required checks, independent acceptance and maintainability reviews, and the human approval gate always rerun on every changed candidate.
 
 - **Actionable recovery:** the supervisor can route failed checks or review findings to a focused repair plan, including missing behavioral tests and verification of disputed reviewer assumptions.
 - **Check diagnostics:** failures are classified into safe allowlisted signals with up to five bounded failing-test names and safe relative test paths. When a trusted reproduction recipe is configured, Super God Mode reruns the reported test file against the exact candidate in the offline sandbox and records allowlisted error classes, source locations, and redacted assertion shapes. Raw logs, unbounded assertion messages, stack content, environment values, compiler messages, and credentials never enter run state. Recognized TypeScript errors and colored test-runner failures remain actionable.
@@ -252,7 +252,7 @@ flowchart LR
 | Side effects can be replayed | Workflow runs, step outcomes, queue jobs, artifacts, approvals, and events persist in the configured database. Check execution and local handoffs use explicit locks and resumable checkpoints. |
 | Observations inform the next requirement | Demo telemetry and feedback APIs create follow-up requirements within the graph, while every run retains its complete history. |
 
-The built-in **Feature delivery** flow pins the base, runs baseline checks, plans, implements, verifies checks, runs both independent reviews, routes findings to bounded repair or a human decision when reviewers conflict, packages the candidate, and stops at **Feature outcome review** for approval. The **Bugfix** flow requires a failing regression test first and preserves it through repair. Saved custom flows retain their own limits and revision history.
+The built-in **Feature delivery** flow pins the base, runs baseline checks, plans, implements in one continuing agent session, verifies checks, runs both fresh independent reviews, routes findings to bounded repair or a human decision when reviewers conflict, packages the candidate, and stops at **Feature outcome review** for approval. Split planning is opt-in through a saved custom flow with the optional `split_plan` node; the default flow does not require slices. The **Bugfix** flow requires a failing regression test first and preserves it through repair. Saved custom flows retain their own limits and revision history.
 
 Workflow state and queue work are stored in the configured database (`WORKFLOW_STORE=database`, `QUEUE_CONNECTION=database`). The server and queue worker are separate processes over the same database. The isolated check lock ensures workers sharing `KATA_SCRATCH_ROOT` run one offline check at a time.
 

@@ -143,7 +143,7 @@ mod tests {
     #[ignore = "requires jj"]
     fn local_handoff_preserves_dirty_files_and_installs_verified_tree() {
         for kind in ["apply", "commit"] {
-            let workspace = Scratch(std::env::temp_dir().join(new_id()));
+            let workspace = Scratch(std::env::temp_dir().join(new_id()), true);
             let repo = &workspace.0;
             fs::create_dir(repo).unwrap();
             jj(repo, &["git", "init", "--no-colocate"]).unwrap();

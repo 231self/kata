@@ -78,6 +78,8 @@ output echo. This applies to plan, implement, repair, review and supervisor
 roles. Reviews stay independent and read-only, and worker retries never skip
 fresh checks or reviews.
 
+Feature planning, implementation, and repair share one continuing native runner session in the run's private isolated checkout. If the runner cannot resume that session, Kata starts a fresh session in the same checkout and supplies the saved plan, patch, check results, and failure evidence. Acceptance and maintainability reviews always use fresh read-only sessions and never receive the implementer conversation or the other reviewer's findings.
+
 For a failed acceptance or maintainability step, open its trace. Each rejected
 reply creates `review.invalid_evidence`. A process failure creates
 `review.runner_failed`. The final attempt also appears in the failed step,
@@ -104,7 +106,7 @@ the operator restores the check environment. Human input is recorded in
 `human_inputs` and limited to five requests. A `stop` still needs a
 `blocker` (`safety`, `scope`, `human_decision`, `infrastructure` or
 `no_safe_path`) and a diagnosis. Repeated invalid supervisor replies fail
-closed. The repair worker adds missing behavioral tests and tests disputed
+closed. The continuing repair session adds missing behavioral tests and tests disputed
 assumptions. Each changed candidate returns to verification in the same run,
 within the graph and repeated-failure limits. Approval stays manual.
 
@@ -248,10 +250,14 @@ All feature roles use the native driver. Planning, supervision, suggestions and
 reviews expose only the guarded Read tool. Implementation, repair and bugfix
 reproduction expose only guarded Read, Edit and Write tools. The hook rejects
 symlinks, hardlinks, paths outside the scratch checkout, and `.git`, `.jj`,
-`.kata`, `.claude`, `.ssh` or `.env*` paths. Each invocation is a fresh session
-with no shell, MCP servers or session persistence. Edit roles run in an isolated
-scratch checkout and Kata captures the resulting patch for verification.
-Malformed outputs get the same bounded correction as Pi. Claude reviews still
+`.kata`, `.claude`, `.ssh` or `.env*` paths. Planning, implementation, repair and
+bugfix reproduction share one continuing session in the run's private isolated
+scratch checkout; Kata resumes it by session ID and falls back to a fresh session
+from the saved plan, patch, check results, and failure evidence when needed.
+Supervision, suggestions, and both reviews always start fresh with no session
+persistence. No role gets a shell, MCP servers, or unguarded tools. Edit roles
+run in the isolated checkout and Kata captures the resulting patch for
+verification. Malformed outputs get the same bounded correction as Pi. Claude reviews still
 require structured output; the schema pins the exact candidate and role, and
 Kata validates `structured_output`, never the text fallback. A malformed verdict
 produces a `review.invalid_evidence` event with a fixed reason, not the CLI
