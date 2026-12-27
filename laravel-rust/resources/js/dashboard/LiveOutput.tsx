@@ -113,14 +113,14 @@ export function LiveOutput({ run, graph, selectedStep }: {
   const frames = paused?.rows ?? rows;
   for (const row of frames) steps.set(row.step_id, row.node_id);
   const activeId = step === "latest" ? frames.at(-1)?.step_id : step;
-  const visible = frames.filter(event => !activeId || event.step_id === activeId);
-  const latest = visible.at(-1);
+  const visible = frames.filter(event => !activeId || event.step_id === activeId).reverse();
+  const latest = visible[0];
   const taskId = latest?.step_id ?? activeId;
   const task = (paused ? paused.steps : run.steps)?.find(item => item.id === taskId);
   const node = latest?.node_id ?? task?.node_id;
   const result = taskResult(task);
-  const output = visible.filter(event => event.step_id === taskId && event.output).slice(-3);
-  if (latest && latest !== output.at(-1)) output.push(latest);
+  const output = visible.filter(event => event.step_id === taskId && event.output).slice(0, 3);
+  if (latest && latest !== output[0]) output.unshift(latest);
   const visibleTokens = visible.reduce((total, event) => total + (event.usage?.total_tokens ?? 0), 0);
 
   useEffect(() => {
@@ -143,13 +143,12 @@ export function LiveOutput({ run, graph, selectedStep }: {
   }, [runId]);
 
   useEffect(() => {
-    if (!paused && list.current) list.current.scrollTop = list.current.scrollHeight;
+    if (!paused && list.current) list.current.scrollTop = 0;
   }, [frames, step, paused]);
 
   function jumpToLatest() {
     setStep("latest");
     setPaused(undefined);
-    if (list.current) list.current.scrollTop = list.current.scrollHeight;
   }
 
   const live = connection === "Live";
@@ -198,9 +197,8 @@ export function LiveOutput({ run, graph, selectedStep }: {
     {visible.length ? <ol ref={list} className="live-output-events" aria-label="Recent runner activity">
       {visible.map((event, index) => {
         const tone = eventTone(event.kind);
-        const previous = index > 0 ? new Date(visible[index - 1].created_at).getTime() : 0;
-        const current = new Date(event.created_at).getTime();
-        const elapsed = previous && Number.isFinite(current - previous) ? Math.max(0, current - previous) : undefined;
+        const older = visible[index + 1];
+        const elapsed = older ? Date.parse(event.created_at) - Date.parse(older.created_at) : undefined;
         return <li key={event.cursor} className={`live-event live-event--${tone}`}>
           <div className={`live-event-marker tone-${tone}`}><EventIcon kind={event.kind} /></div>
           <div className="live-event-main">

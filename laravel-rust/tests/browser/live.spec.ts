@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-test('shows accumulated usage and follows the latest output without clicks', async ({ page }) => {
+test('shows accumulated usage and follows live output newest first', async ({ page }) => {
     const graphs = await (await page.request.get('/api/graphs')).json();
     const graph = graphs.find((item: { id: string }) => item.id === 'feature-bootstrap');
     const usage = {
@@ -68,9 +68,10 @@ test('shows accumulated usage and follows the latest output without clicks', asy
     ).toHaveText('200');
     const follow = page.getByRole('button', { name: 'Following live' });
     expect((await tasks.boundingBox())?.height).toBe((await follow.boundingBox())?.height);
+    let cursor = 0;
     const emit = (id: string, node: string, check: string) =>
         page.evaluate(
-            ({ id, node, check }) => {
+            ({ id, node, check, cursor }) => {
                 const frame = {
                     node_id: node,
                     step_id: id,
@@ -78,7 +79,7 @@ test('shows accumulated usage and follows the latest output without clicks', asy
                     runner: 'claude',
                     attempt: 1,
                     session: 1,
-                    created_at: new Date().toISOString(),
+                    created_at: new Date(1_700_000_000_000 + cursor * 2000).toISOString(),
                     output: {
                         index: 1,
                         count: 2,
@@ -88,9 +89,11 @@ test('shows accumulated usage and follows the latest output without clicks', asy
                         stdout: 'private log',
                     },
                 };
-                window.dispatchEvent(new MessageEvent('runner', { lastEventId: id, data: JSON.stringify(frame) }));
+                window.dispatchEvent(
+                    new MessageEvent('runner', { lastEventId: String(cursor), data: JSON.stringify(frame) }),
+                );
             },
-            { id, node, check },
+            { id, node, check, cursor: ++cursor },
         );
     const output = page.getByRole('region', { name: 'Task output' });
     await emit('base', 'baseline', 'Baseline lint');
@@ -99,9 +102,34 @@ test('shows accumulated usage and follows the latest output without clicks', asy
     await expect(output).toContainText('Candidate tests · Check passed · exit 0 · 42 passed');
     await expect(output).not.toContainText('Baseline lint');
     await expect(page.locator('body')).not.toContainText('private log');
+    const activity = page.getByRole('list', { name: 'Recent runner activity' });
+    const events = activity.getByRole('listitem');
+    await emit('candidate', 'checks', 'Candidate lint');
+    await expect(events.first()).toContainText('Candidate lint');
+    await expect(events.first().locator('time')).toContainText('+2.0s');
+    await expect(events.last()).toContainText('Candidate tests');
+    await expect(events.last().locator('time')).not.toContainText('+2.0s');
+    await expect(output).toHaveText(/Candidate lint[\s\S]*Candidate tests/);
+
+    for (let i = 0; i < 8; i++) await emit('candidate', 'checks', `Check ${i}`);
+    await expect(events).toHaveCount(10);
+    await activity.evaluate((list) => {
+        list.scrollTop = list.scrollHeight;
+    });
+    await expect.poll(() => activity.evaluate((list) => list.scrollTop)).toBeGreaterThan(0);
+    await emit('candidate', 'checks', 'Newest check');
+    await expect(events.first()).toContainText('Newest check');
+    await expect.poll(() => activity.evaluate((list) => list.scrollTop)).toBe(0);
+
     await follow.click();
     await emit('retry', 'checks', 'Retry lint');
-    await expect(output).toContainText('Candidate tests');
+    await expect(output).toContainText('Newest check');
+    await expect(events.first()).toContainText('Newest check');
+    await tasks.selectOption('');
+    await expect(events.first()).toContainText('Retry lint');
+    await expect(events.last()).toContainText('Baseline lint');
+    await tasks.selectOption('candidate');
+    await expect(events.first()).toContainText('Newest check');
     await tasks.selectOption('base');
     await expect(output).toContainText('Baseline lint');
     await page.getByRole('button', { name: 'Follow live' }).click();
