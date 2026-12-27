@@ -216,7 +216,9 @@ select {
 .graph-stage {
   position: relative; width: 100%; height: clamp(500px, calc(100dvh - 389px), 690px); min-height: 0;
   background: #f7faf7; border-block: 1px solid #e2eae3;
+  transition: background-color .45s ease;
 }
+.graph-stage.is-approval-pending { background: #fff7e6; border-block-color: #efd9ae; }
 .graph-stage .react-flow__node { cursor: pointer; }
 .graph-stage .react-flow__handle { border: 0; background: transparent; opacity: 0; width: 1px; height: 1px; min-width: 1px; min-height: 1px; }
 .graph-stage .react-flow__node:focus-visible .workflow-card { outline: 2px solid #266a55; outline-offset: 2px; }
@@ -225,22 +227,37 @@ select {
 }
 .workflow-card {
   position: relative; width: 100%; height: 100%; border: 1px solid #c5d5cb; border-radius: 7px; background: #fff;
-  display: flex; align-items: center; padding: 6px; gap: 6px; color: #2d4b3f; box-shadow: 0 2px 4px #24453413;
+  display: flex; align-items: center; padding: 5px 6px; gap: 6px; color: #2d4b3f; box-shadow: 0 2px 4px #24453413;
 }
 .card-icon {
   flex: none; display: grid; place-items: center; width: 23px; height: 23px; border-radius: 5px;
   background: #eaf1eb; color: #4d6e61;
 }
-.card-copy { min-width: 0; display: grid; gap: 3px; flex: 1; }
+.card-copy { min-width: 0; display: grid; flex: 1; padding-right: 15px; }
 .card-copy strong {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-  color: #27443a; font-size: 10.4px; font-weight: 850; letter-spacing: -.02em; line-height: 1.13;
+  color: #27443a; font-size: 10.4px; font-weight: 850; letter-spacing: -.02em; line-height: 1.15;
 }
-.card-copy small {
-  overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block;
-  color: #597066; font-size: 8.3px; font-weight: 690; line-height: 1.15;
+.node-status {
+  position: absolute; top: 5px; right: 5px; display: grid; place-items: center;
+  width: 13px; height: 13px; pointer-events: none;
 }
-.node-light { align-self: flex-start; margin: 1px 0 0 -3px; flex: none; width: 5px; height: 5px; border-radius: 50%; background: #a4b6ad; }
+.node-status svg { display: block; }
+.node-status--pending { color: #a3b2a9; }
+.node-status--running { color: #1d7a5f; }
+.node-status--running svg { animation: node-status-spin 1.05s linear infinite; }
+.node-status--complete { color: #2d8768; }
+.node-status svg { transform-origin: center; }
+.node-status--complete svg { animation: node-complete-pop .42s ease-out both; }
+.node-status--finding, .node-status--waiting { color: #b07a22; }
+.node-status--failed { color: #bc4c3e; }
+.node-status--failed svg { animation: node-failed-pulse 2.4s ease-in-out infinite; }
+.node-status--stopped { color: #809187; }
+.node-retry {
+  position: absolute; right: 4px; bottom: 4px; display: inline-flex; align-items: center; gap: 1px;
+  color: #70867a; font: 700 7px/1 var(--font-mono); pointer-events: none;
+}
+.node-retry svg { display: block; transform-origin: center; animation: node-retry-turn 3.2s ease-in-out infinite; }
 .workflow-card--fork .card-icon, .workflow-card--join .card-icon { background: #e8f0f6; color: #496e89; }
 .workflow-card--approval .card-icon { background: #f7eedc; color: #896022; }
 .workflow-card.is-complete {
@@ -249,30 +266,27 @@ select {
 }
 .workflow-card.is-complete .card-icon { background: #d5f0df; color: #1f7355; }
 .workflow-card.is-complete .card-copy strong { color: #194e3c; }
-.workflow-card.is-complete .card-copy small { color: #2f6f57; font-weight: 780; }
 .graph-stage .react-flow__node.selected .workflow-card.is-complete {
   border-color: #1f7355; box-shadow: 0 0 0 3px #2f876738, 0 2px 5px #24453418;
 }
-.is-complete .node-light { background: #2f8767; box-shadow: 0 0 0 2px #58b18e40; }
 .card-usage {
   display: inline-flex; align-items: center; width: fit-content; margin-top: 1px; padding: 1px 4px;
   border-radius: 4px; background: #d9efe2; color: #215d48;
   font: 720 7.8px/1.15 var(--font-mono); white-space: nowrap;
 }
 .workflow-card.is-finding, .workflow-card.is-waiting { border-color: #daa956; background: #fff9ec; }
-.is-finding .node-light, .is-waiting .node-light { background: #bc862d; }
+.workflow-card.is-approval-needed {
+  border-color: #c58b2b; background: #fff6e3;
+  box-shadow: 0 0 0 3px #d9a44140, 0 2px 4px #24453413;
+  animation: approval-needed-nudge 1.9s ease-in-out infinite;
+}
 .workflow-card.is-running { border-color: #3a8d74; background: #eff9f2; animation: running-card-surface 2.8s ease-in-out infinite; }
 .workflow-card--action.is-running { outline: 3px solid #168269; outline-offset: 2px; background: #dcf7e8; }
 .workflow-card--action.is-running::after {
   content: ""; position: absolute; inset: -3px; border: 2px solid #168269; border-radius: 9px;
   pointer-events: none; animation: running-card-pulse 2.8s ease-in-out infinite;
 }
-.workflow-card--action.is-running .card-copy small { color: #175d48; font-weight: 820; }
 .workflow-card.is-stopped { border-color: #a9b4ad; background: #f1f2ef; }
-.is-running .node-light {
-  background: #278768; box-shadow: 0 0 0 2px #72b39b4d;
-  animation: running-node-light 2.8s ease-in-out infinite;
-}
 .workflow-edge-attempt { pointer-events: none; }
 @keyframes running-card-surface {
   0%, 100% { background-color: #dcf7e8; }
@@ -282,12 +296,47 @@ select {
   0%, 100% { opacity: .18; transform: scale(.995); }
   50% { opacity: .72; transform: scale(1.012); }
 }
-@keyframes running-node-light {
-  0%, 100% { opacity: .62; box-shadow: 0 0 0 1px #72b39b40; }
-  50% { opacity: 1; box-shadow: 0 0 0 4px #72b39b66; }
+@keyframes node-status-spin { to { transform: rotate(360deg); } }
+@keyframes node-complete-pop {
+  0% { transform: scale(.72); }
+  65% { transform: scale(1.12); }
+  100% { transform: scale(1); }
+}
+@keyframes node-failed-pulse {
+  0%, 100% { transform: scale(1); }
+  45% { transform: scale(1.09); }
+}
+@keyframes node-retry-turn {
+  0%, 48% { transform: rotate(0deg); }
+  78%, 100% { transform: rotate(-360deg); }
+}
+@keyframes approval-needed-nudge {
+  0%, 100% {
+    transform: translate(0, 0);
+    background-color: #fff6e3;
+    box-shadow: 0 0 0 3px #c58b2b55, 0 2px 4px #24453413;
+  }
+  22% {
+    transform: translate(-1.5px, -2px);
+    background-color: #ffe9b8;
+    box-shadow: 0 0 0 7px #d9a44145, 0 4px 9px #c78a2a26;
+  }
+  46% {
+    transform: translate(1.5px, -2px);
+    background-color: #ffe9b8;
+    box-shadow: 0 0 0 7px #d9a44145, 0 4px 9px #c78a2a26;
+  }
+  70% {
+    transform: translate(0, 0);
+    background-color: #fff6e3;
+    box-shadow: 0 0 0 3px #c58b2b55, 0 2px 4px #24453413;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
-  .workflow-card.is-running, .workflow-card--action.is-running::after, .is-running .node-light {
+  .workflow-card.is-running, .workflow-card.is-approval-needed,
+  .workflow-card--action.is-running::after,
+  .node-status--running svg, .node-status--complete svg, .node-status--failed svg,
+  .node-retry svg {
     animation: none;
   }
   .workflow-card--action.is-running::after { opacity: .45; transform: none; }
@@ -296,7 +345,6 @@ select {
 .graph-stage .react-flow__node.selected .workflow-card.is-failed {
   outline: 3px solid #b44c3e; outline-offset: 2px; border-color: #b44c3e; box-shadow: none;
 }
-.is-failed .node-light { background: #bd574a; }
 .phase, .learning-path { position: absolute; pointer-events: none; white-space: nowrap; }
 .phase {
   font: 620 10px var(--font-mono); color: #506f62; text-transform: uppercase;

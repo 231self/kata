@@ -39,6 +39,13 @@ test('serves a working same-origin Inertia page offline', async ({ page }) => {
     await page.getByRole('checkbox', {name:/Change message/}).check();
     await page.getByRole('button', {name:'Start feature'}).click();
     await expect(page.getByTestId('run-status')).toContainText('Awaiting approval', {timeout:15000});
+    const checksNode = page.getByTestId('graph-node-checks');
+    await expect(checksNode.locator('.node-status--complete')).toBeVisible();
+    await expect(checksNode).not.toContainText('Complete');
+    const outcomeNode = page.getByTestId('graph-node-outcome_review');
+    await expect(outcomeNode).toHaveClass(/is-approval-needed/);
+    await expect(outcomeNode.locator('.node-status')).toHaveAttribute('aria-label', 'Approval needed');
+    await expect(page.getByTestId('workflow-graph')).toHaveClass(/is-approval-pending/);
     await page.getByText('Live output', {exact:true}).first().click();
     await expect(page.getByLabel('Recent runner activity')).toContainText('Runner finished');
     await page.getByText('Outcome', {exact:true}).first().click();
@@ -96,6 +103,7 @@ test('saves a flow and links a failed run to a fresh retry', async ({ page }) =>
     await page.getByLabel('Acceptance criteria').fill('Must pass review');
     await page.getByRole('button', {name:'Start feature'}).click();
     await expect(page.getByTestId('run-status')).toHaveText('Failed', {timeout:15000});
+    await expect(page.locator('[data-node-status="failed"]').first()).toBeVisible();
     const original = new URL(page.url()).searchParams.get('run')!;
     await page.getByRole('button', {name:'Retry from start'}).click();
     await expect(page).not.toHaveURL(new RegExp(original));
