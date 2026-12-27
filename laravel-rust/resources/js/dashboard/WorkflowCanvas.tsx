@@ -5,12 +5,13 @@ import {
   type Edge, type EdgeProps, type Node, type NodeProps, type XYPosition,
 } from "@xyflow/react";
 import {
-  Check, Circle, CircleCheck, FileText, Focus, GitBranch, GitMerge, ListChecks, LockKeyhole,
-  Minus, Plus, Radio, ShieldCheck, Workflow, Wrench,
+  Ban, Check, Circle, CircleAlert, CircleCheck, CircleDashed, CircleX, Clock3, FileText, Focus,
+  GitBranch, GitMerge, ListChecks, LoaderCircle, LockKeyhole, Minus, Plus, Radio, RotateCcw,
+  ShieldCheck, Workflow, Wrench,
 } from "lucide-react";
 
 import { isFeatureFlow, type NodeSpec, type WorkflowGraph } from "./api";
-import { edgeRole, formatTokens, statusLabels, type NodeState } from "./graph-state";
+import { edgeRole, formatTokens, statusLabels, type NodeState, type NodeStatus } from "./graph-state";
 import { isDemoLayout, nodeHeight, nodeWidth, positions, roundedPath, routeFor } from "./graph-layout";
 
 type CardData = {
@@ -51,6 +52,16 @@ const actionIcons: Record<string, typeof Circle> = {
   telemetry: Radio,
 };
 
+const statusIcons: Record<NodeStatus, typeof Circle> = {
+  pending: CircleDashed,
+  running: LoaderCircle,
+  complete: CircleCheck,
+  finding: CircleAlert,
+  waiting: Clock3,
+  failed: CircleX,
+  stopped: Ban,
+};
+
 const sides = [Position.Left, Position.Right, Position.Top, Position.Bottom];
 // Cards have fixed dimensions. Seed handles so edges can render even before
 // React Flow observes the DOM, including when a run snapshot replaces a preview.
@@ -63,25 +74,32 @@ const cardHandles: NonNullable<CardNode["handles"]> = sides.flatMap((position) =
 const WorkflowCard = memo(function WorkflowCard({ id, data }: NodeProps<CardNode>) {
   const { spec, label, execution } = data;
   const Icon = actionIcons[id] ?? kindIcons[spec.kind];
+  const StatusIcon = statusIcons[execution.status];
+  const approvalNeeded = id === "outcome_review" && execution.status === "waiting";
+  const statusLabel = approvalNeeded ? "Approval needed" : statusLabels[execution.status];
   const usage = execution.usage && execution.usage.total_tokens > 0 ?
     ` · ${formatTokens(execution.usage.total_tokens)} tokens` : "";
-  const hint = execution.visits > 1 ? `Visit ${execution.visits} · ${statusLabels[execution.status]}${usage}` :
-    `${statusLabels[execution.status]}${usage}`;
+  const hint = execution.visits > 1 ? `Visit ${execution.visits} · ${statusLabel}${usage}` :
+    `${statusLabel}${usage}`;
+  const usageDetail = execution.usage && `${execution.usage.input_tokens.toLocaleString()} input · ${execution.usage.output_tokens.toLocaleString()} output`;
 
   return (
-    <div className={`workflow-card workflow-card--${spec.kind} is-${execution.status}`}
-      data-testid={`graph-node-${id}`} title={`${label} · ${hint}`}>
+    <div className={`workflow-card workflow-card--${spec.kind} is-${execution.status}${approvalNeeded ? " is-approval-needed" : ""}`}
+      data-testid={`graph-node-${id}`} title={`${label} · ${hint}${usageDetail ? ` · ${usageDetail}` : ""}`}>
       {sides.flatMap((side) => [
         <Handle key={`target-${side}`} type="target" position={side} id={`target-${side}`} />,
         <Handle key={`source-${side}`} type="source" position={side} id={`source-${side}`} />,
       ])}
       <div className="card-icon"><Icon size={14} strokeWidth={1.85} /></div>
-      <div className="card-copy">
-        <strong>{label}</strong>
-        {execution.visits > 1 ? <small title={execution.usage && `${execution.usage.input_tokens.toLocaleString()} input · ${execution.usage.output_tokens.toLocaleString()} output`}><span>Visit {execution.visits} · </span>{statusLabels[execution.status]}{usage}</small> :
-          <small title={execution.usage && `${execution.usage.input_tokens.toLocaleString()} input · ${execution.usage.output_tokens.toLocaleString()} output`}>{statusLabels[execution.status]}{usage}</small>}
-      </div>
-      <span className="node-light" />
+      <div className="card-copy"><strong>{label}</strong></div>
+      <span className={`node-status node-status--${execution.status}`} title={statusLabel}
+        aria-label={statusLabel} role="img" data-node-status={execution.status}>
+        <StatusIcon size={13} strokeWidth={2.15} aria-hidden="true" />
+      </span>
+      {execution.visits > 1 && <span className="node-retry" title={`Retried · ${execution.visits} visits`}
+        aria-label={`Retried · ${execution.visits} visits`} role="img" data-node-visits={execution.visits}>
+        <RotateCcw size={9} strokeWidth={2.4} aria-hidden="true" /><span>{execution.visits}</span>
+      </span>}
     </div>
   );
 });
@@ -187,6 +205,7 @@ interface Props {
 
 export function WorkflowCanvas({ graph, states, visitedEdges, edgeTraversals, selected, inspectionTarget, onSelect }: Props) {
   const demo = isDemoLayout(graph);
+  const approvalPending = states.outcome_review?.status === "waiting";
   const layout = useMemo(() => positions(graph), [graph]);
   const focus = inspectionTarget ? layout[inspectionTarget.node] : undefined;
 
@@ -225,7 +244,7 @@ export function WorkflowCanvas({ graph, states, visitedEdges, edgeTraversals, se
   });
 
   return (
-    <div className="graph-stage" data-testid="workflow-graph">
+    <div className={`graph-stage${approvalPending ? " is-approval-pending" : ""}`} data-testid="workflow-graph">
       <ReactFlow
         nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
         fitView={!demo} fitViewOptions={fitViewOptions} minZoom={0.12} maxZoom={2.5}
