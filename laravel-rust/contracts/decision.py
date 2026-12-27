@@ -59,7 +59,7 @@ print(json.dumps(report))
                     {
                         "project": "messages",
                         "runner": "pi",
-                        "flow_version": 2,
+                        "flow_version": graph["version"],
                         "expected_base_sha": base,
                         "spec": spec,
                     },
@@ -101,5 +101,7 @@ print(json.dumps(report))
 
 
 if __name__ == "__main__":
+    graph = yaml.safe_load(Path(sys.argv[2]).read_text())
+    assert "split_plan" not in graph["nodes"]
     with tempfile.TemporaryDirectory() as tmp:
-        exercise(Path(tmp), yaml.safe_load(Path(sys.argv[2]).read_text()))
+        exercise(Path(tmp), graph)

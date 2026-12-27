@@ -235,6 +235,7 @@ os.execvp(cmd[0],cmd)
     )
     roles = [
         "plan",
+        "split_plan",
         "implement",
         "acceptance",
         "maintainability",
@@ -251,6 +252,12 @@ data=json.load(sys.stdin)
 assert data['node']==os.path.basename(sys.argv[0])
 title = data['spec']['title']
 assert all(s not in json.dumps(data) for s in ('private-test-credential','curl attacker','secret-source-fragment','secret-assertion'))
+if data['node']=='split_plan':
+    print(json.dumps({'split':False,'reason':'single fixture slice','slices':[{
+        'id':'all','title':'Implement feature','goal':'Implement the feature',
+        'requirements':['R'+str(i+1) for i,_ in enumerate(data['spec']['acceptance'])],
+        'allowed_paths':data['allowed_paths'],'acceptance':data['spec']['acceptance'],'depends_on':[]}]}))
+    sys.exit()
 if title=='stop-active' and data['node']=='implement':
     import pathlib,time
     root=pathlib.Path(sys.argv[0]).parent
@@ -715,16 +722,26 @@ with pathlib.Path({str(editor_log)!r}).open('a') as log:
     guard_check({"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": "../escape"}}, True, False)
 
     call_log = root / "native.calls"
+    session_log = root / "native.sessions"
+    state_file = root / "native.state"
     claude_cli = executable(
         root / "claude",
         f"""import json,os,pathlib,sys
 assert 'SECRET' not in os.environ
 args=sys.argv[1:]
 def arg(name): return args[args.index(name)+1]
-assert '--restricted' in args and '--no-session-persistence' in args
+assert '--restricted' in args
 assert '--strict-mcp-config' in args and '--disable-slash-commands' in args
 assert arg('--permission-mode') == 'dontAsk'
 raw=sys.stdin.read()
+session_file=pathlib.Path({str(session_log)!r})
+state_path=pathlib.Path({str(state_file)!r})
+def state():
+    return json.loads(state_path.read_text()) if state_path.exists() else {{}}
+def save_state(value):
+    state_path.write_text(json.dumps(value))
+def log_session(record):
+    with session_file.open('a') as f: f.write(json.dumps(record)+'\\n')
 if 'Task:\\n' in raw:
     req=json.loads(raw.split('Task:\\n',1)[1].rsplit('\\nFiles:\\n',1)[0])
     node=req['node']; title=req['spec']['title']
@@ -737,14 +754,50 @@ if 'Task:\\n' in raw:
     assert hook['matcher'] == ('^(Read|Edit|Write)$' if edit else '^Read$')
     command=hook['hooks'][0]['command']
     assert (' --write' in command) == edit and 'claude_guard.py' in command
+    agent=node in ('plan','implement','repair','reproduce')
+    if agent:
+        assert '--no-session-persistence' not in args
+        assert req['agent_session']['id']
+        if '--resume' in args:
+            assert '--session-id' not in args and req['agent_session']['resume'] is True
+            session_id=arg('--resume')
+            mode='resume'
+        else:
+            assert '--session-id' in args and req['agent_session']['resume'] is False
+            session_id=arg('--session-id')
+            assert session_id == req['agent_session']['id']
+            mode='new'
+    else:
+        assert '--no-session-persistence' in args
+        assert '--session-id' not in args and '--resume' not in args
+        assert 'agent_session' not in req
+        session_id=None
+        mode='isolated'
+    log_session(dict(node=node,title=title,cwd=os.getcwd(),id=session_id,mode=mode,
+        agent=agent,fallback=req.get('session_fallback') is True,
+        has_plan=bool(req.get('plan')),checks=len(req.get('checks') or []),
+        patch_has_partial='+partial' in (req.get('patch') or '')))
     log=pathlib.Path({str(call_log)!r})
     count=sum(1 for line in log.read_text().splitlines() if line == node+' '+title) if log.exists() else 0
     with log.open('a') as f: f.write(node+' '+title+'\\n')
+    current=state()
+    if title=='native-fallback' and node=='implement' and mode=='resume' and not current.get('fallback'):
+        current['fallback']=True
+        save_state(current)
+        sys.exit(1)
+    if title=='native-repair-fallback' and node=='repair' and mode=='resume' and not current.get('repair_fallback'):
+        current['repair_fallback']=True
+        save_state(current)
+        sys.exit(1)
+    if title=='native-fallback' and node=='implement' and req.get('session_fallback'):
+        assert mode=='new' and req.get('plan')=='Implement the message change.'
+    if title=='native-repair-fallback' and node=='repair' and req.get('session_fallback'):
+        assert mode=='new' and req.get('checks') and req.get('patch') and '+partial' in req['patch']
     usage=dict(input_tokens=10,output_tokens=4,cache_creation_input_tokens=0,cache_read_input_tokens=1)
     def streamed(tool, text):
         print(json.dumps(dict(type='assistant',message=dict(role='assistant',content=[dict(type='tool_use',id='tool-1',name=tool,input=dict(file_path='src/message'))]))))
         print(json.dumps(dict(type='user',message=dict(role='user',content=[dict(type='tool_result',tool_use_id='tool-1',is_error=False,content='secret file contents')]))))
-        print(json.dumps(dict(type='result',subtype='success',is_error=False,result=text,usage=usage)))
+        print(json.dumps(dict(type='result',subtype='success',is_error=False,result=text,session_id=session_id,usage=usage)))
     if node=='plan':
         streamed('Read','Implement the message change.')
         sys.exit()
@@ -752,6 +805,8 @@ if 'Task:\\n' in raw:
         if title=='native-implement-retry' and node=='implement' and count==0:
             pass
         elif title=='native-supervise' and node=='implement':
+            pathlib.Path('src/message').write_text('partial\\n')
+        elif title=='native-repair-fallback' and node=='implement':
             pathlib.Path('src/message').write_text('partial\\n')
         else:
             pathlib.Path('src/message').write_text('after\\n')
@@ -763,21 +818,28 @@ if 'Task:\\n' in raw:
         streamed('Read',json.dumps(decision))
         sys.exit()
     raise AssertionError(node)
+assert '--no-session-persistence' in args
+assert '--session-id' not in args and '--resume' not in args
 assert arg('--tools') == arg('--allowedTools') == 'Read'
 hook=json.loads(arg('--settings'))['hooks']['PreToolUse'][0]
 assert hook['matcher'] == '^Read$' and ' --write' not in hook['hooks'][0]['command']
 req=json.loads(raw.rsplit('\\nRequest:\\n',1)[1])
 role=req['node']; title=req['spec']['title']
+assert 'agent_session' not in req and 'session_fallback' not in req and 'reviews' not in req
+assert req.get('spec') and req.get('patch') and req.get('checks')
+assert all(c['candidate']==req['candidate'] and c['passed'] for c in req['checks'])
 log=pathlib.Path({str(call_log)!r})
 with log.open('a') as f: f.write(role+' '+title+'\\n')
+log_session(dict(node=role,title=title,cwd=os.getcwd(),id=None,mode='isolated',agent=False,
+    has_agent_session='agent_session' in req,has_reviews='reviews' in req))
 assert arg('--model') == {{'acceptance':'model-acceptance','maintainability':'model-maintainability'}}[role]
 schema=json.loads(arg('--json-schema'))
 assert schema['properties']['reviewer']['enum'] == [role]
-passed=not (title=='native-supervise' and role=='acceptance' and pathlib.Path('src/message').read_text().strip()!='after')
+passed=not (title in ('native-supervise','native-repair-fallback') and role=='acceptance' and pathlib.Path('src/message').read_text().strip()!='after')
 reply=dict(candidate=req['candidate'],reviewer=role,passed=passed,findings=[] if passed else ['Message incomplete'])
 print(json.dumps(dict(type='assistant',message=dict(role='assistant',content=[dict(type='tool_use',id='tool-1',name='Read',input=dict(file_path='src/message'))]))))
 print(json.dumps(dict(type='user',message=dict(role='user',content=[dict(type='tool_result',tool_use_id='tool-1',is_error=False,content='secret file contents')]))))
-print(json.dumps(dict(type='result',subtype='success',is_error=False,result='secret-raw-output',structured_output=reply,usage=dict(input_tokens=10,output_tokens=4,cache_creation_input_tokens=0,cache_read_input_tokens=1))))
+print(json.dumps(dict(type='result',subtype='success',is_error=False,result='secret-raw-output',structured_output=reply,session_id='review-should-not-be-used',usage=dict(input_tokens=10,output_tokens=4,cache_creation_input_tokens=0,cache_read_input_tokens=1))))
 """,
     )
     discovery["adapters"]["claude"] = {
@@ -809,14 +871,20 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,result='sec
     with server(env):
         assert request("/api/feature-runners/claude/models")[0]["id"] == "model-plan"
         runs = {}
-        for title in ("native-basic", "native-implement-retry", "native-supervise"):
+        for title in (
+            "native-basic",
+            "native-implement-retry",
+            "native-supervise",
+            "native-fallback",
+            "native-repair-fallback",
+        ):
             payload = {
                 "project": "messages",
                 "runner": "claude",
                 "flow_id": "feature-bootstrap",
                 "flow_version": 2,
                 "expected_base_sha": base,
-                "super_god_mode": title == "native-supervise",
+                "super_god_mode": title in ("native-supervise", "native-repair-fallback"),
                 "node_models": node_models,
                 "spec": {"title": title, "brief": "Change message", "acceptance": ["Update message"]},
             }
@@ -864,6 +932,19 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,result='sec
                     "model-maintainability": 2,
                     "model-repair": 1,
                 },
+                "native-fallback": {
+                    "model-plan": 1,
+                    "model-implement": 1,
+                    "model-acceptance": 1,
+                    "model-maintainability": 1,
+                },
+                "native-repair-fallback": {
+                    "model-plan": 2,
+                    "model-implement": 1,
+                    "model-acceptance": 2,
+                    "model-maintainability": 2,
+                    "model-repair": 1,
+                },
             }[title]
             assert {
                 model: counts["calls"] for model, counts in run["usage_by_model"].items()
@@ -895,6 +976,65 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,result='sec
             "plan", "implement", "acceptance", "maintainability", "supervisor",
             "repair", "acceptance", "maintainability",
         ]
+        assert actual("native-fallback") == [
+            "plan", "implement", "implement", "acceptance", "maintainability"
+        ]
+        assert actual("native-repair-fallback") == [
+            "plan", "implement", "acceptance", "maintainability", "supervisor",
+            "repair", "repair", "acceptance", "maintainability",
+        ]
+        sessions = [
+            json.loads(line)
+            for line in session_log.read_text().splitlines()
+        ]
+        def for_title(title):
+            return [row for row in sessions if row["title"] == title]
+        basic = for_title("native-basic")
+        assert [row["node"] for row in basic] == [
+            "plan", "implement", "acceptance", "maintainability"
+        ]
+        assert [row["mode"] for row in basic] == ["new", "resume", "isolated", "isolated"]
+        assert basic[0]["id"] == basic[1]["id"]
+        assert basic[0]["cwd"] == basic[1]["cwd"]
+        assert basic[0]["cwd"] != basic[2]["cwd"] != basic[3]["cwd"]
+        replay = for_title("native-implement-retry")
+        assert [row["mode"] for row in replay] == ["new", "resume", "resume", "isolated", "isolated"]
+        assert len({row["id"] for row in replay[:3]}) == 1
+        supervised = for_title("native-supervise")
+        assert [row["node"] for row in supervised] == [
+            "plan", "implement", "acceptance", "maintainability", "supervisor",
+            "repair", "acceptance", "maintainability",
+        ]
+        assert [row["mode"] for row in supervised] == [
+            "new", "resume", "isolated", "isolated", "isolated", "resume", "isolated", "isolated"
+        ]
+        assert supervised[0]["id"] == supervised[1]["id"] == supervised[5]["id"]
+        assert {row["cwd"] for row in supervised if row["node"] in ("plan", "implement", "repair")} == {supervised[0]["cwd"]}
+        assert supervised[4]["cwd"] not in {supervised[0]["cwd"]}
+        fallback = for_title("native-fallback")
+        assert [row["node"] for row in fallback] == [
+            "plan", "implement", "implement", "acceptance", "maintainability"
+        ]
+        assert [row["mode"] for row in fallback] == ["new", "resume", "new", "isolated", "isolated"]
+        assert fallback[0]["id"] == fallback[1]["id"]
+        assert fallback[2]["id"] != fallback[0]["id"]
+        assert fallback[2]["fallback"] is True and fallback[2]["has_plan"] is True
+        repair_fallback = for_title("native-repair-fallback")
+        assert [row["node"] for row in repair_fallback] == [
+            "plan", "implement", "acceptance", "maintainability", "supervisor",
+            "repair", "repair", "acceptance", "maintainability",
+        ]
+        assert [row["mode"] for row in repair_fallback] == [
+            "new", "resume", "isolated", "isolated", "isolated", "resume", "new", "isolated", "isolated"
+        ]
+        fresh_repair = repair_fallback[6]
+        assert fresh_repair["fallback"] is True and fresh_repair["checks"] > 0
+        assert fresh_repair["patch_has_partial"] is True
+        for title in runs:
+            for row in for_title(title):
+                if row["node"] in ("acceptance", "maintainability"):
+                    assert row["mode"] == "isolated"
+                    assert row["has_agent_session"] is False and row["has_reviews"] is False
         stream = urllib.request.urlopen(
             "http://127.0.0.1:8000" + runs["native-basic"] + "/runner-output", timeout=5
         ).read().decode()
@@ -907,6 +1047,260 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,result='sec
         post(runs["native-basic"] + "/outcome/open", {"file": 99}, 404)
         assert editor_log.read_text().strip() == str((repo / "src/message").resolve())
     print("Native Claude runner passed:", env["DB_CONNECTION"])
+
+
+def exercise_pi_sessions(root):
+    env, repo, _git, base = fixture(root)
+    config = Path(env["KATA_DISCOVERY_CONFIG"])
+    discovery = json.loads(config.read_text())
+    guard = executable(root / "pi-guard", "pass")
+    agent = root / "pi-agent"
+    agent.mkdir()
+    pi_log = root / "pi.sessions"
+    state_file = root / "pi.state"
+    pi = executable(
+        root / "pi",
+        f"""import json,os,pathlib,sys
+assert 'SECRET' not in os.environ
+args=sys.argv[1:]
+def arg(name): return args[args.index(name)+1]
+assert '--print' in args and '--mode' in args and '--offline' in args
+assert arg('--model') == 'model'
+raw=sys.stdin.read()
+req=json.loads(raw.split('Task:\\n',1)[1].rsplit('\\nFiles:\\n',1)[0])
+node=req['node']; title=req['spec']['title']
+agent=node in ('plan','implement','repair','reproduce')
+if agent:
+    assert '--no-session' not in args and '--session-id' in args
+    session_id=arg('--session-id')
+    mode='resume' if req['agent_session']['resume'] else 'new'
+else:
+    assert '--no-session' in args and '--session-id' not in args
+    assert 'agent_session' not in req and 'session_fallback' not in req and 'reviews' not in req
+    session_id=None
+    mode='isolated'
+log=pathlib.Path({str(pi_log)!r})
+with log.open('a') as handle:
+    handle.write(json.dumps(dict(node=node,title=title,cwd=os.getcwd(),id=session_id,mode=mode,
+        agent=agent,fallback=req.get('session_fallback') is True,
+        has_plan=bool(req.get('plan')),checks=len(req.get('checks') or [])))+'\\n')
+state_path=pathlib.Path({str(state_file)!r})
+current=json.loads(state_path.read_text()) if state_path.exists() else {{}}
+if title=='pi-fallback' and node=='implement' and mode=='resume' and not current.get('fallback'):
+    current['fallback']=True
+    state_path.write_text(json.dumps(current))
+    sys.exit(1)
+if title=='pi-fallback' and node=='implement' and req.get('session_fallback'):
+    assert mode=='new' and req.get('plan')=='Implement the message change.'
+def emit(text):
+    print(json.dumps(dict(type='session',version=3,id=session_id or 'review')))
+    print(json.dumps(dict(type='message_start',message=dict(role='assistant',content=[]))))
+    print(json.dumps(dict(type='message_end',message=dict(role='assistant',content=[dict(type='text',text=text)],
+        usage=dict(input=10,output=4,cacheRead=1,cacheWrite=0,totalTokens=15)))))
+if node=='plan':
+    emit('Implement the message change.')
+elif node in ('implement','repair','reproduce'):
+    pathlib.Path('src/message').write_text('after\\n')
+    emit('done')
+elif node in ('acceptance','maintainability'):
+    assert req.get('spec') and req.get('patch') and req.get('checks')
+    reply=dict(candidate=req['candidate'],reviewer=node,passed=True,findings=[])
+    emit(json.dumps(reply))
+else:
+    raise AssertionError(node)
+""",
+    )
+    discovery["adapters"]["pi"] = {
+        "driver": "pi",
+        "executable": pi,
+        "agent_directory": str(agent),
+        "guard": guard,
+        "models": {role: "model" for role in ("plan", "implement", "acceptance", "maintainability", "repair", "supervisor", "suggest", "reproduce")},
+    }
+    discovery["models"]["pi"] = [{"id": "model", "label": "model", "efforts": ["low", "medium", "high"]}]
+    config.write_text(json.dumps(discovery))
+
+    def post(path, payload, status=202):
+        return request(path, status, method="POST", payload=payload)
+
+    with server(env):
+        runs = {}
+        for title in ("pi-basic", "pi-fallback"):
+            payload = {
+                "project": "messages",
+                "runner": "pi",
+                "flow_id": "feature-bootstrap",
+                "flow_version": 2,
+                "expected_base_sha": base,
+                "spec": {"title": title, "brief": "Change message", "acceptance": ["Update message"]},
+            }
+            runs[title] = "/api/runs/" + post("/api/features", payload)["id"]
+    subprocess.run(
+        [BINARY, "queue:work", "--stop-when-empty"], env=env, check=True, timeout=180
+    )
+    with server(env):
+        for title, path in runs.items():
+            run = request(path)
+            assert run["status"] == "waiting_approval", (title, run["error"])
+            assert set(run["reviews"]) == {"acceptance", "maintainability"}
+    rows = [json.loads(line) for line in pi_log.read_text().splitlines()]
+    def for_title(title):
+        return [row for row in rows if row["title"] == title]
+    basic = for_title("pi-basic")
+    assert [row["node"] for row in basic] == [
+        "plan", "implement", "acceptance", "maintainability"
+    ]
+    assert [row["mode"] for row in basic] == ["new", "resume", "isolated", "isolated"]
+    assert basic[0]["id"] == basic[1]["id"]
+    assert basic[0]["cwd"] == basic[1]["cwd"] != basic[2]["cwd"]
+    fallback = for_title("pi-fallback")
+    assert [row["node"] for row in fallback] == [
+        "plan", "implement", "implement", "acceptance", "maintainability"
+    ]
+    assert [row["mode"] for row in fallback] == ["new", "resume", "new", "isolated", "isolated"]
+    assert fallback[2]["id"] != fallback[0]["id"]
+    assert fallback[2]["fallback"] is True and fallback[2]["has_plan"] is True
+    print("Pi sessions passed:", env["DB_CONNECTION"])
+
+
+def exercise_slices(root):
+    env, repo, _git, base = fixture(root)
+    config = Path(env["KATA_DISCOVERY_CONFIG"])
+    discovery = json.loads(config.read_text())
+    flow = discovery["flows"][0]
+    flow["version"] = 3
+    flow["nodes"]["split_plan"] = {
+        "kind": "action",
+        "label": "Split feature into slices",
+        "params": {},
+    }
+    flow["edges"] = [
+        {"source": "plan", "target": "split_plan"}
+        if edge["source"] == "plan" and edge["target"] == "implement"
+        else edge
+        for edge in flow["edges"]
+    ]
+    flow["edges"].append({"source": "split_plan", "target": "implement"})
+    discovery["flows"] = [flow]
+    adapters = discovery["adapters"]["pi"]
+    adapters["split_plan"] = executable(
+        root / "split_plan",
+        r"""import json,sys,pathlib
+data=json.load(sys.stdin)
+assert data['node']=='split_plan'
+title=data['spec']['title']; reqs=['R'+str(i+1) for i,_ in enumerate(data['spec']['acceptance'])]
+log=pathlib.Path(sys.argv[0]).parent/'split.calls'
+with log.open('a') as f: f.write(title+' '+('retry' if data.get('retry_reason') else 'first')+'\n')
+def sl(id,path,req,deps=None):
+    return {'id':id,'title':id,'goal':'Implement '+id,'requirements':[req] if isinstance(req,str) else req,'allowed_paths':[path],'acceptance':['Works'],'depends_on':deps or []}
+if title=='split-depends':
+    print(json.dumps({'split':True,'reason':'dependency order','slices':[sl('ui','src/ui',reqs[1],['core']), sl('core','src/core',reqs[0])]}))
+elif title=='split-invalid':
+    if data.get('retry_reason'):
+        print(json.dumps({'split':False,'reason':'retry','slices':[sl('core','src/core',reqs[0])]}))
+    else:
+        print(json.dumps({'split':True,'reason':'overlap','slices':[sl('core','src/core',reqs[0]), sl('core2','src/core',reqs[0])]}))
+elif title=='split-invalid-permanent':
+    print(json.dumps({'split':True,'reason':'overlap','slices':[sl('core','src/core',reqs[0]), sl('core2','src/core',reqs[0])]}))
+elif title=='split-fail':
+    print(json.dumps({'split':True,'reason':'failure','slices':[sl('core','src/core',reqs[0]), sl('broken','src/broken',reqs[1]), sl('after','src/after',reqs[2],['broken'])]}))
+elif title=='split-violation':
+    print(json.dumps({'split':False,'reason':'violation','slices':[sl('core','src/core',reqs[0])]}))
+else:
+    print(json.dumps({'split':False,'reason':'single','slices':[sl('core','src/core',reqs[0])]}))
+""",
+    )
+    adapters["implement"] = executable(
+        root / "implement",
+        r"""import json,sys,pathlib
+data=json.load(sys.stdin)
+assert data['node']=='implement'
+title=data['spec']['title']; sid=data['slice']['id']
+log=pathlib.Path(sys.argv[0]).parent/'slice.calls'
+with log.open('a') as f: f.write(title+' '+sid+'\n')
+if title=='split-fail' and sid=='broken':
+    sys.exit(1)
+def add(path, content='ok'):
+    return 'diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+%s\n' % (path,path,path,content)
+if title=='split-violation':
+    patch=add('src/other/evil.txt')
+elif sid=='core':
+    patch=add('src/core/value.txt')
+elif sid=='ui':
+    patch=add('src/ui/view.txt')
+elif sid=='broken':
+    patch=add('src/broken/file.txt')
+else:
+    patch=add('src/%s/done.txt' % sid)
+print(json.dumps({'patch':patch}))
+""",
+    )
+    config.write_text(json.dumps(discovery))
+
+    def post(path, payload, status=202):
+        return request(path, status, method="POST", payload=payload)
+
+    def work():
+        subprocess.run(
+            [BINARY, "queue:work", "--stop-when-empty"], env=env, check=True, timeout=180
+        )
+
+    specs = {
+        "split-depends": ["Show core", "Show ui"],
+        "split-invalid": ["Show core"],
+        "split-invalid-permanent": ["Show core"],
+        "split-fail": ["Create core", "Create broken", "Create after"],
+        "split-violation": ["Show core"],
+    }
+    runs = {}
+    with server(env):
+        for title, acceptance in specs.items():
+            payload = {
+                "project": "messages",
+                "runner": "pi",
+                "flow_id": "feature-bootstrap",
+                "flow_version": 3,
+                "expected_base_sha": base,
+                "spec": {"title": title, "brief": "Exercise split slices", "acceptance": acceptance},
+            }
+            runs[title] = "/api/runs/" + post("/api/features", payload)["id"]
+    work()
+    with server(env):
+        depends = request(runs["split-depends"])
+        assert depends["status"] == "waiting_approval", depends.get("error")
+        assert [item["id"] for item in depends["slice_results"]] == ["core", "ui"]
+        assert depends["slice_results"][1]["depends_on"] == ["core"]
+        assert [file["path"] for file in depends["outcome"]["files"]] == ["src/core/value.txt", "src/ui/view.txt"]
+        assert any(step["node_id"] == "split_plan" for step in depends["steps"])
+        invalid = request(runs["split-invalid"])
+        assert invalid["status"] == "waiting_approval", invalid.get("error")
+        assert "src/core/value.txt" in [file["path"] for file in invalid["outcome"]["files"]]
+        permanent = request(runs["split-invalid-permanent"])
+        assert permanent["status"] == "failed" and permanent["error"] == "Slice paths overlap"
+        assert permanent["steps"][-1]["node_id"] == "split_plan"
+        failed = request(runs["split-fail"])
+        assert failed["status"] == "failed" and failed["error"] == "Slice failed"
+        assert [item["id"] for item in failed["slice_results"]] == ["core", "broken"]
+        assert failed["slice_results"][0]["status"] == "succeeded" and failed["slice_results"][1]["status"] == "failed"
+        assert failed["steps"][-1]["output"]["diagnostic"]["category"] == "slice"
+        assert failed["steps"][-1]["output"]["diagnostic"]["slice"] == "broken"
+        assert not failed["approvals"]
+        violation = request(runs["split-violation"])
+        assert violation["status"] == "failed" and violation["error"] == "Slice failed"
+        assert violation["steps"][-1]["output"]["diagnostic"]["reason"] == "Slice path violation"
+    split_log = (root / "split.calls").read_text().splitlines()
+    slice_log = (root / "slice.calls").read_text().splitlines()
+    assert sum(line.endswith(" first") for line in split_log if line.startswith("split-invalid ")) == 1
+    assert sum(line.endswith(" retry") for line in split_log if line.startswith("split-invalid ")) == 1
+    assert sum(line.startswith("split-invalid-permanent ") for line in split_log) == 2
+    assert [line for line in slice_log if line.startswith("split-depends ")] == [
+        "split-depends core", "split-depends ui"
+    ]
+    assert [line for line in slice_log if line.startswith("split-fail ")] == [
+        "split-fail core", "split-fail broken"
+    ]
+    assert sum(line.startswith("split-violation ") for line in slice_log) == 2
+    print("Slice planner and execution passed:", env["DB_CONNECTION"])
 
 
 def summary(path):
@@ -1878,3 +2272,7 @@ if __name__ == "__main__":
             exercise_claude(Path(tmp))
         with tempfile.TemporaryDirectory() as tmp:
             exercise_claude_native(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise_pi_sessions(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise_slices(Path(tmp))

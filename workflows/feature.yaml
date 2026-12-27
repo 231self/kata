@@ -1,6 +1,6 @@
 id: feature-bootstrap
 name: Feature delivery
-version: 2
+version: 3
 entry: intake
 max_steps: 80
 

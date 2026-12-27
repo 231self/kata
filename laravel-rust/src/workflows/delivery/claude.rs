@@ -45,6 +45,7 @@ struct ClaudeStream {
     raw: Vec<u8>,
     events: bool,
     envelope: Option<Value>,
+    session_id: Option<String>,
     tools: HashMap<String, String>,
 }
 
@@ -55,6 +56,7 @@ impl ClaudeStream {
             raw: Vec::new(),
             events: false,
             envelope: None,
+            session_id: None,
             tools: HashMap::new(),
         }
     }
@@ -75,6 +77,15 @@ impl ClaudeStream {
         ) && let Some(value) = parsed
         {
             self.events = true;
+            if let Some(id) = value["session_id"].as_str().filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+            }) {
+                self.session_id = Some(id.to_owned());
+            }
             match kind.as_str() {
                 "assistant" => {
                     self.live.emit("assistant_turn", None, None);
@@ -138,7 +149,11 @@ impl ClaudeStream {
 
     fn finish(self) -> Result<Value> {
         if self.events {
-            self.envelope.ok_or("Invalid runner response")
+            let mut envelope = self.envelope.ok_or("Invalid runner response")?;
+            if let Some(id) = self.session_id {
+                envelope["session_id"] = json!(id);
+            }
+            Ok(envelope)
         } else {
             serde_json::from_slice(&self.raw).map_err(|_| "Invalid runner response")
         }
@@ -181,6 +196,7 @@ pub(super) fn run(config: &Value, dir: &Path, request: &Value, live: &LiveActivi
     let settings = json!({"hooks":{"PreToolUse":[{"matcher":matcher,"hooks":[{
         "type":"command","command":guard_command,"timeout":5
     }]}]}});
+    let session = request.get("agent_session").filter(|value| value.is_object());
     let mut cmd = Command::new("timeout");
     cmd.current_dir(dir)
         .env_clear()
@@ -196,7 +212,6 @@ pub(super) fn run(config: &Value, dir: &Path, request: &Value, live: &LiveActivi
             "--strict-mcp-config",
             "--mcp-config",
             "{\"mcpServers\":{}}",
-            "--no-session-persistence",
             "--disable-slash-commands",
             "--permission-mode",
             "dontAsk",
@@ -212,6 +227,16 @@ pub(super) fn run(config: &Value, dir: &Path, request: &Value, live: &LiveActivi
             "--settings",
             &settings.to_string(),
         ]);
+    if let Some(session) = session {
+        let id = text(&session["id"])?;
+        if session["resume"] == true {
+            cmd.args(["--resume", id]);
+        } else {
+            cmd.args(["--session-id", id]);
+        }
+    } else {
+        cmd.arg("--no-session-persistence");
+    }
     // Local Claude Code subscription authentication needs the service account's keychain identity.
     for name in ["HOME", "USER", "LOGNAME"] {
         if let Some(value) = std::env::var_os(name) {
@@ -227,18 +252,24 @@ pub(super) fn run(config: &Value, dir: &Path, request: &Value, live: &LiveActivi
         return Err("Claude execution failed");
     }
     let usage = usage_from_envelope(&envelope);
-    if node == "plan" {
-        return Ok(with_usage(json!({"plan":text(&envelope["result"])?}), usage, model));
-    }
-    if edit {
+    let mut reply = if node == "plan" {
+        with_usage(json!({"plan":text(&envelope["result"])?}), usage.clone(), model)
+    } else if edit {
         git(dir, &["add", "-A", "--", "."], None)?;
         let patch = git(dir, &["diff", "--cached", "--binary", "--no-renames", "HEAD"], None)?;
         if patch.len() > 2_000_000 {
             return Err("No changes or patch too large");
         }
-        return Ok(with_usage(json!({"patch":patch}), usage, model));
+        with_usage(json!({"patch":patch}), usage.clone(), model)
+    } else {
+        parse_pi_json(text(&envelope["result"])?.as_bytes()).map(|reply| with_usage(reply, usage.clone(), model))?
+    };
+    if session.is_some()
+        && let Some(id) = envelope["session_id"].as_str()
+    {
+        reply["session_id"] = json!(id);
     }
-    parse_pi_json(text(&envelope["result"])?.as_bytes()).map(|reply| with_usage(reply, usage, model))
+    Ok(reply)
 }
 
 #[cfg(test)]
