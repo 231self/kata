@@ -313,6 +313,7 @@ pub(super) async fn authorized(parent: &Value, child: &Value) -> bool {
             "run_in",
             "execution",
             "node_models",
+            "runner_timeout_seconds",
             "openspec_source",
             "supervision",
             "spec",

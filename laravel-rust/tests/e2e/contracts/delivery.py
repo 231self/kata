@@ -2109,9 +2109,13 @@ def exercise(root):
         assert request(workspace_run) == workspace_record
         post(workspace_decision, approval)
         assert request(workspace_run)["status"] == "succeeded"
-        recovery = {"request_id": "retry-1"}
+        for invalid in (0, 3601, "1200", True):
+            post(failed + "/retry-feature", {"request_id": "retry-bad", "timeout_seconds": invalid}, 422)
+        recovery = {"request_id": "retry-1", "timeout_seconds": 1800}
         child = "/api/runs/" + post(failed + "/retry-feature", recovery)["id"]
         assert child == "/api/runs/" + post(failed + "/retry-feature", recovery)["id"]
+        assert request(child)["inputs"]["_sdlc_feature"]["runner_timeout_seconds"] == 1800
+        assert request(failed)["inputs"]["_sdlc_feature"].get("runner_timeout_seconds") is None
         assert request(child + "/chain")["root"] == failed.split("/")[-1]
         post(child + "/discard-changes", {}, 409)
         post(child + "/stop", {})

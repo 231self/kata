@@ -35,7 +35,7 @@ export function App() {
   const [editingFlow, setEditingFlow] = useState(false);
   const [flowPreview, setFlowPreview] = useState<WorkflowGraph>();
   const [featureError, setFeatureError] = useState<string | null>(null);
-  const [graphId, setGraphId] = useState("");
+  const [selectedGraphId, setGraphId] = useState("");
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [history, setHistory] = useState<RunHistoryEntry[]>([]);
@@ -136,6 +136,7 @@ export function App() {
   }, [runId, refresh]);
 
   const current = snapshot?.run.id === runId ? snapshot : undefined;
+  const graphId = current?.run.graph.id ?? selectedGraphId;
   const supervisor = graphId === "spec-supervisor";
   const hasSupervisor = graphs.some(({ id }) => id === "feature-bootstrap");
   const launchGraph = graphs.find(({ id }) => id === (supervisor ? "feature-bootstrap" : graphId));
@@ -158,11 +159,6 @@ export function App() {
   const state = useMemo(() => graph ? summarizeGraph(graph, current?.events ?? []) : null, [graph, current?.events]);
   const waiting = current?.approvals.filter(({ status }) => status === "pending").length ?? 0;
   const completedApprovals = current?.approvals.filter(({ status }) => status === "approved").length ?? 0;
-  const viewedGraph = current?.run.graph.id;
-
-  useEffect(() => {
-    if (viewedGraph) setGraphId(viewedGraph);
-  }, [viewedGraph]);
 
   function selectRun(id: string | null) {
     setEditingFlow(false);
@@ -304,7 +300,7 @@ export function App() {
             {bugfix && status === "succeeded" && <button className="button primary" type="button" disabled={!!runAction}
               onClick={() => void resumeBugfixParent()}>{runAction === "resume-parent" ? "Resuming…" : "Resume parent with this fix"}</button>}
             {featureWorkflow ? (runId ?
-              <button className="button primary" type="button" onClick={() => selectRun(null)}>{supervisor ? "New Supervisor" : "New feature"}</button> :
+              <button className="button primary" type="button" onClick={() => { setGraphId(graphId); selectRun(null); }}>{supervisor ? "New Supervisor" : "New feature"}</button> :
               !bugfixFlow && !supervisor && <button className="button quiet-button" type="button" disabled={editingFlow}
                 onClick={() => setEditingFlow(true)}><GitBranch size={15} />{launchGraph?.id === "feature-bootstrap" ? "Create flow" : "Edit flow"}</button>) :
               <button className="button primary" type="button" onClick={() => void launch()}
@@ -434,6 +430,7 @@ export function App() {
           setHistory((items) => items.filter(({ id }) => !removed.has(id)));
           setRuns((items) => items.filter(({ id }) => !removed.has(id)));
           if (runId && removed.has(runId)) {
+            setGraphId(graphId);
             setRunId(null);
             setSnapshot(undefined);
             setSelected(null);

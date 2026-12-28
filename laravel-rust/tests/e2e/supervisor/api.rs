@@ -10,6 +10,7 @@ pub struct Payload {
     runner: &'static str,
     flow_id: &'static str,
     flow_version: u32,
+    timeout_seconds: u32,
     expected_base_sha: String,
     authorization: &'static str,
     pub openspec: Selection,
@@ -182,6 +183,7 @@ impl Api {
             runner: "pi",
             flow_id: "feature-bootstrap",
             flow_version: 2,
+            timeout_seconds: 1200,
             expected_base_sha: base.to_owned(),
             authorization: "verified-local-commits",
             openspec: Selection {

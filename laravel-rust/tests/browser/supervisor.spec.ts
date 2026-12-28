@@ -11,6 +11,7 @@ test('whole-spec authority is explicit and can be cancelled before dispatch', as
     await page.goto('/');
     await page.getByRole('combobox', { name: 'Workflow', exact: true }).selectOption('spec-supervisor');
     await page.getByLabel('Project', {exact: true}).selectOption('messages');
+    await page.getByRole('button', { name: 'From workspace' }).click();
     await page.getByLabel('Existing OpenSpec change').selectOption('message');
     await expect(page.getByText('2 of 2 selected', {exact:false})).toBeVisible();
     const checkbox = page.getByRole('checkbox', {name:/Other display/});
@@ -39,6 +40,7 @@ test('a blocked real feature links back to its supervisor without an operator ap
     await page.goto('/');
     await page.getByRole('combobox', { name: 'Workflow', exact: true }).selectOption('spec-supervisor');
     await page.getByLabel('Project', { exact: true }).selectOption('messages');
+    await expect(page.getByRole('heading', { name: 'Hand off a complete OpenSpec' })).toBeVisible();
     await page.getByRole('button', { name: 'Upload or paste Markdown' }).click();
     await page.getByLabel('Paste spec.md contents').fill(
         '## ADDED Requirements\n\n### Requirement: safety-stop\nThe message SHALL change.\n',

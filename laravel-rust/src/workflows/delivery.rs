@@ -1424,6 +1424,34 @@ fn native(runner: &Value) -> bool {
     matches!(runner["driver"].as_str(), Some("pi" | "claude"))
 }
 
+pub(crate) fn runner_timeout(value: &Value) -> Result<Option<u64>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_u64()
+        .filter(|seconds| (1..=3600).contains(seconds))
+        .map(Some)
+        .ok_or("Runner timeout must be an integer from 1 to 3600 seconds")
+}
+
+fn timed_command(seconds: u64) -> Command {
+    let mut command = Command::new("timeout");
+    command.args(["-k", "5"]).arg(seconds.to_string());
+    command
+}
+
+fn native_runner_command(config: &Value, request: &Value) -> Result<Command> {
+    let default = if request["node"] == "implement" {
+        runner_timeout(&config["implementation_timeout_seconds"])?.unwrap_or(1200)
+    } else {
+        600
+    };
+    Ok(timed_command(
+        runner_timeout(&request["runner_timeout_seconds"])?.unwrap_or(default),
+    ))
+}
+
 fn run_native(runner: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Result<Value> {
     match runner["driver"].as_str() {
         Some("pi") => pi(runner, dir, request, live),
@@ -1533,12 +1561,11 @@ fn pi(config: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Resul
     if !guard.is_absolute() || !guard.is_file() || !executable.is_absolute() {
         return Err("Invalid Pi configuration");
     }
-    let mut cmd = Command::new("timeout");
+    let mut cmd = native_runner_command(config, request)?;
     cmd.current_dir(dir)
         .env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
         .env("PI_CODING_AGENT_DIR", text(&config["agent_directory"])?)
-        .args(["-k", "5", "600"])
         .arg(executable)
         .args([
             "--print",
@@ -1672,9 +1699,8 @@ fn adapter(executable: &Value, request: Value) -> Result<Value> {
     if !path.is_absolute() {
         return Err("Invalid adapter path");
     }
-    let mut cmd = Command::new("timeout");
-    cmd.args(["-k", "5", "300"])
-        .arg(path)
+    let mut cmd = timed_command(runner_timeout(&request["runner_timeout_seconds"])?.unwrap_or(300));
+    cmd.arg(path)
         .env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
         .current_dir("/");
@@ -2020,6 +2046,9 @@ fn execute(record: &mut Value, node: &str, live: &LiveActivity) -> Result<Value>
         "previous_patch":record["_previous_patch"],"repair_instructions":input["repair_instructions"],"failure":record["_last_failure"],"contract":contract});
     if record["supervisor_id"].is_string() {
         request["supervision"] = input["supervision"].clone();
+    }
+    if let Some(seconds) = input["runner_timeout_seconds"].as_u64() {
+        request["runner_timeout_seconds"] = json!(seconds);
     }
     let native = native(runner);
     if node == "split_plan" {

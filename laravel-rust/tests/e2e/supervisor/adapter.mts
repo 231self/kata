@@ -29,6 +29,7 @@ function check(args: string[]) {
 
 type Request = {
     node: string;
+    runner_timeout_seconds: number;
     spec: { title: string };
     candidate: string;
     patch?: string;
@@ -72,6 +73,7 @@ async function implement({ spec: { title }, supervision }: Request) {
 function respond(request: Request) {
     const { candidate, node, spec } = request;
     assert.equal(node, role);
+    assert.equal(request.runner_timeout_seconds, 1200);
     switch (node) {
         case "plan":
             return { plan: "Update message" };
