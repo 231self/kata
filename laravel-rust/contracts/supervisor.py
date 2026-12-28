@@ -5,334 +5,413 @@ import subprocess
 import sys
 import tempfile
 import time
+from abc import ABC, abstractmethod
 from pathlib import Path
 
 from delivery import BINARY, fixture, request, server
+
+WORKER = [BINARY, "queue:work", "--stop-when-empty"]
+CHANGE = Path("docs/openspec/changes/message")
 
 
 def post(path, body, expected=202):
     return request("/api/" + path, expected, method="POST", payload=body)
 
 
-def get(run):
-    return request("/api/runs/" + run)
+def get(run_id):
+    return request("/api/runs/" + run_id)
 
 
-def setup(root):
-    env, repo, git, base = fixture(root)
-    # The second implementation requires the first commit; it cannot apply on base.
-    implementation = root / "implement"
+def imported(title):
+    markdown = f"## ADDED Requirements\n\n### Requirement: {title}\nThe message SHALL change.\n"
+    preview = post("feature-spec/openspec-preview", {"markdown": markdown}, 200)
+    return {
+        "change": "imported-spec",
+        "markdown": markdown,
+        "digest": preview["digest"],
+        "requirements": [1],
+    }
+
+
+def configure_second_requirement(implementation):
+    # The second patch must apply on the first commit, never on the original base.
     code = implementation.read_text()
     marker = "if title=='retry-implement'"
     assert code.count(marker) == 1
-    implementation.write_text(
-        code.replace(
-            marker,
-            """if title=='Other display':
+    second = """if title=='Other display':
     assert data['supervision']['position']==2
     assert len(data['supervision']['regression_requirements'])==1
     assert 'message SHALL change' in data['supervision']['regression_requirements'][0]
     patch=patch.replace('-before','-after').replace('+after','+second')
 """
-            + marker,
-        )
-    )
-    env["KATA_SCRATCH_ROOT"] = str(root / "scratch")
-    Path(env["KATA_SCRATCH_ROOT"]).mkdir(mode=0o700)
-
-    return env, repo, git, base
+    implementation.write_text(code.replace(marker, second + marker))
 
 
-def exercise(root):
-    env, repo, git, base = setup(root)
+class Scenario(ABC):
+    """Each scenario gets its own checkout, registry, worker environment and server."""
 
-    def drain(*options):
-        subprocess.run(
-            [BINARY, "queue:work", "--stop-when-empty", *options],
-            env=env,
-            check=True,
-            timeout=120,
-        )
+    def __init__(self, root):
+        self.root = root
+        self.env, self.repo, self.git, self.base = fixture(root)
+        self.registry = root / "projects.json"
+        scratch = root / "scratch"
+        scratch.mkdir(mode=0o700)
+        self.env["KATA_SCRATCH_ROOT"] = str(scratch)
+        configure_second_requirement(root / "implement")
 
-    with server(env):
-        snapshot = request("/api/feature-projects/messages/openspec/message")
-        selection = {
-            "change": "message",
-            "digest": snapshot["digest"],
-            "requirements": [1, 2],
-        }
-        launch = {
+    def run(self):
+        with server(self.env):
+            snapshot = request("/api/feature-projects/messages/openspec/message")
+            self.selection = {
+                "change": "message",
+                "digest": snapshot["digest"],
+                "requirements": [1, 2],
+            }
+            self.act()
+            self.assertions()
+
+    @abstractmethod
+    def act(self):
+        """Drive the scenario through the public API and real queue worker."""
+
+    @abstractmethod
+    def assertions(self):
+        """Verify persisted results and checkout effects."""
+
+    def payload(self, **overrides):
+        return {
             "project": "messages",
             "runner": "pi",
             "flow_id": "feature-bootstrap",
             "flow_version": 2,
-            "expected_base_sha": base,
-            "openspec": selection,
+            "expected_base_sha": self.base,
+            "openspec": self.selection,
             "authorization": "verified-local-commits",
+            **overrides,
         }
-        for change in [
+
+    def start(self, **overrides):
+        return post("supervisors", self.payload(**overrides))["id"]
+
+    def drain(self, *options):
+        subprocess.run([*WORKER, *options], env=self.env, check=True, timeout=120)
+
+    def assert_no_commit(self):
+        assert self.git("rev-parse", "HEAD") == self.base
+
+    def assert_blocked(self, parent):
+        assert parent["status"] == "failed" and not parent["steps"], parent.get("error")
+        self.assert_no_commit()
+
+
+class InvalidHandoffs(Scenario):
+    def act(self):
+        for override in (
             {"authorization": None},
             {"handoff": "pr"},
             {"execution": "docker"},
-            {"openspec": dict(selection, requirements=[1])},
-            {"openspec": dict(selection, requirements=[2, 1])},
-            {"openspec": dict(selection, requirements=[1, 1])},
-        ]:
-            post("supervisors", dict(launch, **change), 422)
+        ):
+            post("supervisors", self.payload(**override), 422)
+        for ids in ([1], [2, 1], [1, 1]):
+            partial = dict(self.selection, requirements=ids)
+            post("supervisors", self.payload(openspec=partial), 422)
+        stale = dict(self.selection, digest="invalid")
+        post("supervisors", self.payload(openspec=stale), 409)
+        post("supervisors", self.payload(expected_base_sha="0" * 40), 409)
+
+    def assertions(self):
+        self.assert_no_commit()
+        assert not self.git("status", "--porcelain")
+
+
+class QueuedStop(Scenario):
+    def act(self):
+        self.owner = self.start()
+        post("supervisors", self.payload(), 409)
+        post(f"runs/{self.owner}/stop", {})
+        self.drain()
+
+    def assertions(self):
+        assert get(self.owner)["status"] == "stopped"
+        self.assert_no_commit()
+
+
+class SpecDrift(Scenario):
+    def act(self):
+        self.owner = self.start()
+        spec = self.repo / CHANGE / "specs/display/spec.md"
+        spec.write_text(spec.read_text().replace("readable", "unreadable"))
+        self.drain()
+
+    def assertions(self):
+        self.assert_blocked(get(self.owner))
+
+
+class PolicyDrift(Scenario):
+    def act(self):
+        self.owner = self.start()
+        self.drain("--max-jobs=1")
+        projects = json.loads(self.registry.read_text())
+        projects["messages"]["name"] = "Changed project"
+        self.registry.write_text(json.dumps(projects))
+        self.drain()
+
+    def assertions(self):
+        parent = get(self.owner)
+        self.assert_blocked(parent)
+        assert "run_id" not in parent["plan"][1]
+        assert not get(parent["plan"][0]["run_id"])["approvals"]
+
+
+class ManualIsolation(Scenario):
+    def act(self):
+        # Sending the grant to an ordinary feature must not delegate its outcome.
+        single = dict(self.selection, requirements=[1])
+        self.manual = post("features", self.payload(openspec=single))["id"]
+        self.drain()
+        self.assert_pending()
+        self.reject_forged_actor()
+        self.owner = self.start()
+        self.drain()
+
+    def reject_forged_actor(self):
+        approval = get(self.manual)["approvals"][0]["id"]
         post(
-            "supervisors", dict(launch, openspec=dict(selection, digest="invalid")), 409
-        )
-        post("supervisors", dict(launch, expected_base_sha="0" * 40), 409)
-        stopped = post("supervisors", launch)["id"]
-        post("supervisors", launch, 409)
-        post("runs/" + stopped + "/stop", {})
-        drain()
-        assert get(stopped)["status"] == "stopped" and git("rev-parse", "HEAD") == base
-
-        stale = post("supervisors", launch)["id"]
-        spec = repo / "docs/openspec/changes/message/specs/display/spec.md"
-        original = spec.read_text()
-        spec.write_text(original.replace("readable", "unreadable"))
-        drain()
-        assert get(stale)["status"] == "failed" and not get(stale)["steps"]
-        assert git("rev-parse", "HEAD") == base
-        spec.write_text(original)
-
-        def imported(title):
-            md = f"## ADDED Requirements\n\n### Requirement: {title}\nThe message SHALL change.\n"
-            draft = post("feature-spec/openspec-preview", {"markdown": md}, 200)
-            return dict(
-                launch,
-                openspec={
-                    "change": "imported-spec",
-                    "markdown": md,
-                    "digest": draft["digest"],
-                    "requirements": [1],
-                },
-            )
-
-        # An ordinary feature never inherits the grant, even if a caller sends it there.
-        normal = post(
-            "features", dict(launch, openspec=dict(selection, requirements=[1]))
-        )["id"]
-        drain()
-        pending = get(normal)
-        assert pending["status"] == "waiting_approval" and not pending.get(
-            "supervisor_id"
-        )
-        post(
-            f"runs/{normal}/approvals/{pending['approvals'][0]['id']}",
+            f"runs/{self.manual}/approvals/{approval}",
             {"actor": "kata-supervisor:fake", "approved": True, "handoff": "commit"},
             409,
         )
 
-        failed = post("supervisors", imported("safety-stop"))["id"]
-        drain()
-        blocked = get(failed)
-        assert blocked["status"] == "failed" and not blocked["steps"], blocked.get(
-            "error"
-        )
-        assert get(blocked["plan"][0]["run_id"])["status"] == "failed"
-        assert git("rev-parse", "HEAD") == base
+    def assert_pending(self):
+        feature = get(self.manual)
+        assert feature["status"] == "waiting_approval"
+        assert not feature.get("supervisor_id")
 
-        interrupted = post("supervisors", imported("interrupted"))["id"]
-        drain()
-        retry = get(interrupted)
-        assert retry["status"] == "failed", retry["status"]
-        children = request(f"/api/runs/{interrupted}/chain")["runs"]
-        assert len(children) == 3 and retry["plan"][0]["run_id"] == children[-1]["id"]
-        assert all(get(r["id"])["status"] == "failed" for r in children[1:])
-        assert git("rev-parse", "HEAD") == base
+    def assertions(self):
+        assert get(self.owner)["status"] == "succeeded"
+        self.assert_pending()
 
-        # Park implementation on the fixture's explicit ready signal. The child
-        # must never commit after parent cancellation or a same-SHA branch swap.
-        for action in ("stop", "switch"):
-            owner = post("supervisors", imported("stop-active"))["id"]
-            with subprocess.Popen(
-                [BINARY, "queue:work", "--stop-when-empty"], env=env
-            ) as worker:
-                try:
-                    deadline = time.monotonic() + 45
-                    while (
-                        not (root / "started").exists()
-                        and worker.poll() is None
-                        and time.monotonic() < deadline
-                    ):
-                        time.sleep(0.05)
-                    assert (root / "started").exists()
-                    child = get(owner)["active_child"]
-                    assert child
-                    if action == "stop":
-                        post("runs/" + owner + "/stop", {})
-                    else:
-                        git("switch", "-qc", "other")
-                finally:
-                    (root / "release").touch()
-                assert worker.wait(timeout=75) == 0
-            (root / "started").unlink()
-            (root / "release").unlink()
-            assert get(owner)["status"] == ("stopped" if action == "stop" else "failed")
-            assert get(child)["status"] == "stopped"
-            assert not any(a["status"] == "approved" for a in get(child)["approvals"])
-            assert git("rev-parse", "HEAD") == base
-            if action == "switch":
-                git("switch", "-q", "main")
 
-        # Restart workers at both dispatch boundaries; queued children must keep
-        # the exact grant and no completed requirement may run twice.
-        owner = post("supervisors", launch)["id"]
-        drain("--max-jobs=1")
-        dispatched = get(owner)
-        assert dispatched["status"] == "running" and dispatched["step_count"] == 0
-        first = dispatched["active_child"]
-        assert get(first)["status"] == "queued"
-        drain("--max-jobs=1")
-        midway = get(owner)
-        assert midway["step_count"] == 1 and midway["status"] == "running"
-        assert midway["plan"][0]["run_id"] == first
-        assert midway["plan"][0]["commit"] == git("rev-parse", "HEAD")
-        assert get(midway["active_child"])["status"] == "queued"
-        request(f"/api/runs/{first}", 409, method="DELETE")
-        drain("--concurrency=2")
-        parent = get(owner)
-        assert parent["plan"][1]["run_id"] == midway["active_child"]
+class BlockedReview(Scenario):
+    def act(self):
+        self.owner = self.start(openspec=imported("safety-stop"))
+        self.drain()
+
+    def assertions(self):
+        parent = get(self.owner)
+        self.assert_blocked(parent)
+        assert get(parent["plan"][0]["run_id"])["status"] == "failed"
+
+
+class InterruptedChecks(Scenario):
+    def act(self):
+        self.owner = self.start(openspec=imported("interrupted"))
+        self.drain()
+
+    def assertions(self):
+        parent = get(self.owner)
+        self.assert_blocked(parent)
+        chain = request(f"/api/runs/{self.owner}/chain")["runs"]
+        assert len(chain) == 3
+        assert parent["plan"][0]["run_id"] == chain[-1]["id"]
+        assert all(get(run["id"])["status"] == "failed" for run in chain[1:])
+
+
+class ActiveIntervention(Scenario):
+    """Pause at the implementation fixture's ready signal, not a timing guess."""
+
+    def act(self):
+        self.owner = self.start(openspec=imported("stop-active"))
+        with subprocess.Popen(WORKER, env=self.env) as worker:
+            try:
+                self.await_implementation(worker)
+                self.intervene()
+            finally:
+                (self.root / "release").touch()
+            assert worker.wait(timeout=75) == 0
+
+    def await_implementation(self, worker):
+        ready = self.root / "started"
+        deadline = time.monotonic() + 45
+        while (
+            not ready.exists() and worker.poll() is None and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        assert ready.exists(), "Worker did not reach implementation"
+        self.child = get(self.owner)["active_child"]
+        assert self.child
+
+    @abstractmethod
+    def intervene(self):
+        """Change authority while the child is still running."""
+
+    def assert_child_cancelled(self):
+        child = get(self.child)
+        assert child["status"] == "stopped"
+        assert not any(a["status"] == "approved" for a in child["approvals"])
+        self.assert_no_commit()
+
+
+class ActiveStop(ActiveIntervention):
+    def intervene(self):
+        post(f"runs/{self.owner}/stop", {})
+
+    def assertions(self):
+        assert get(self.owner)["status"] == "stopped"
+        self.assert_child_cancelled()
+
+
+class SameShaBranchSwitch(ActiveIntervention):
+    def intervene(self):
+        self.git("switch", "-qc", "other")
+
+    def assertions(self):
+        assert get(self.owner)["status"] == "failed"
+        self.assert_child_cancelled()
+
+
+class OrderedCommits(Scenario):
+    def act(self):
+        self.owner = self.start()
+        self.drain("--max-jobs=1")
+        self.assert_first_dispatch()
+        self.drain("--max-jobs=1")
+        self.assert_second_dispatch()
+        request(f"/api/runs/{self.first}", 409, method="DELETE")
+        self.drain("--concurrency=2")
+
+    def assert_first_dispatch(self):
+        parent = get(self.owner)
+        assert parent["status"] == "running" and parent["step_count"] == 0
+        self.first = parent["active_child"]
+        assert get(self.first)["status"] == "queued"
+
+    def assert_second_dispatch(self):
+        parent = get(self.owner)
+        assert parent["status"] == "running" and parent["step_count"] == 1
+        assert parent["plan"][0]["run_id"] == self.first
+        assert parent["plan"][0]["commit"] == self.git("rev-parse", "HEAD")
+        self.second = parent["active_child"]
+        assert get(self.second)["status"] == "queued"
+
+    def assertions(self):
+        parent = get(self.owner)
         assert parent["mode"] == "supervisor" and parent["status"] == "succeeded", (
-            parent["plan"],
-            parent.get("error"),
+            parent.get("error")
         )
         assert parent["step_count"] == 2 and parent["active_child"] is None
-        head = base
-        for index, item in enumerate(parent["plan"], 1):
-            child = get(item["run_id"])
-            assert child["supervisor_id"] == owner and child["mode"] == "feature"
-            assert child["status"] == "succeeded" and child["handoff"] == "commit"
-            assert child["inputs"]["_sdlc_feature"]["openspec_source"][
-                "requirements"
-            ] == [index]
-            assert item["base"] == head == git("rev-parse", item["commit"] + "^")
-            head = item["commit"]
-            assert item["candidate"] == child["candidate"]
-            assert len(child["checks"]) == 2 and all(
-                c["passed"] and c["candidate"] == item["candidate"]
-                for c in child["checks"]
-            )
-            assert set(child["reviews"]) == {"acceptance", "maintainability"}
-            assert all(
-                r["passed"] and r["candidate"] == item["candidate"]
-                for r in child["reviews"].values()
-            )
-            (approval,) = child["approvals"]
-            assert (
-                approval["actor"] == "kata-supervisor:" + owner
-                and approval["status"] == "approved"
-            )
-            assert approval["candidate"] == item["candidate"]
-            post(
-                f"runs/{child['id']}/approvals/{approval['id']}",
-                {"actor": "operator", "approved": True, "handoff": "commit"},
-                409,
-            )
-        assert parent["commit"] == head == git("rev-parse", "HEAD")
-        assert (repo / "src/message").read_text() == "second\n"
-        assert (spec.parents[2] / "tasks.md").read_text().count("[x]") == 2
-        assert not git("status", "--porcelain")
-        assert get(normal)["status"] == "waiting_approval"
+        assert [item["run_id"] for item in parent["plan"]] == [self.first, self.second]
+        self.assert_commit_chain(parent)
+        assert (self.repo / "src/message").read_text() == "second\n"
+        assert (self.repo / CHANGE / "tasks.md").read_text().count("[x]") == 2
+        assert not self.git("status", "--porcelain")
 
-        # A fresh pasted spec exercises the actual review -> repair -> re-review path.
-        git("checkout", base, "--", "src/message")
-        git("commit", "-qm", "new fixture")
-        fix = post(
-            "supervisors",
-            dict(imported("supervised"), expected_base_sha=git("rev-parse", "HEAD")),
-        )["id"]
-        drain()
-        repaired = get(fix)
-        assert repaired["status"] == "succeeded", repaired.get("error")
-        feature = get(repaired["plan"][0]["run_id"])
-        assert any(s["node_id"] == "repair" for s in feature["steps"])
-        assert sum(s["node_id"] == "checks" for s in feature["steps"]) == 2
-        assert feature["approvals"][0]["actor"] == "kata-supervisor:" + fix
-        assert feature["approvals"][0]["candidate"] == feature["candidate"]
-        # Policy drift after dispatch cannot inherit a previous grant.
-        registry = root / "projects.json"
-        original_policy = registry.read_text()
-        changed = json.loads(original_policy)
-        changed["messages"]["name"] = "Changed project"
-        pinned = git("rev-parse", "HEAD")
-        drift = post("supervisors", dict(launch, expected_base_sha=pinned))["id"]
-        drain("--max-jobs=1")
-        registry.write_text(json.dumps(changed))
-        try:
-            drain()
-            blocked = get(drift)
-            assert blocked["status"] == "failed" and not blocked["steps"]
-            assert "run_id" not in blocked["plan"][1]
-            assert not get(blocked["plan"][0]["run_id"])["approvals"]
-            assert git("rev-parse", "HEAD") == pinned
-        finally:
-            registry.write_text(original_policy)
-        print(
-            "Supervisor: scope, stop, drift, manual isolation, blocked review, worker restarts, two ordered commits and repair passed"
+    def assert_commit_chain(self, parent):
+        head = self.base
+        for index, item in enumerate(parent["plan"], 1):
+            assert item["base"] == head == self.git("rev-parse", item["commit"] + "^")
+            self.assert_feature(get(item["run_id"]), index, item["candidate"])
+            head = item["commit"]
+        assert parent["commit"] == head == self.git("rev-parse", "HEAD")
+
+    def assert_feature(self, child, index, candidate):
+        assert child["supervisor_id"] == self.owner and child["mode"] == "feature"
+        assert child["status"] == "succeeded" and child["handoff"] == "commit"
+        selection = child["inputs"]["_sdlc_feature"]["openspec_source"]
+        assert selection["requirements"] == [index]
+        assert child["candidate"] == candidate
+        assert len(child["checks"]) == 2
+        assert set(child["reviews"]) == {"acceptance", "maintainability"}
+        for receipt in [*child["checks"], *child["reviews"].values()]:
+            assert receipt["passed"] and receipt["candidate"] == candidate
+        self.assert_approval(child, candidate)
+
+    def assert_approval(self, child, candidate):
+        (approval,) = child["approvals"]
+        assert approval["actor"] == "kata-supervisor:" + self.owner
+        assert approval["status"] == "approved" and approval["candidate"] == candidate
+        post(
+            f"runs/{child['id']}/approvals/{approval['id']}",
+            {"actor": "operator", "approved": True, "handoff": "commit"},
+            409,
         )
 
 
-def exercise_jj(root):
-    env, repo, _, base = setup(root)
-    (root / ".jjconfig.toml").write_text(
-        '[user]\nname = "Test"\nemail = "test@example.invalid"\n'
-    )
+class ReviewRepair(Scenario):
+    def act(self):
+        self.owner = self.start(openspec=imported("supervised"))
+        self.drain()
 
-    def jj(*args):
+    def assertions(self):
+        parent = get(self.owner)
+        assert parent["status"] == "succeeded", parent.get("error")
+        feature = get(parent["plan"][0]["run_id"])
+        nodes = [step["node_id"] for step in feature["steps"]]
+        assert "repair" in nodes and nodes.count("checks") == 2
+        assert feature["approvals"][0]["actor"] == "kata-supervisor:" + self.owner
+        assert feature["approvals"][0]["candidate"] == feature["candidate"]
+
+
+class JjHandoff(Scenario):
+    def __init__(self, root):
+        super().__init__(root)
+        (root / ".jjconfig.toml").write_text(
+            '[user]\nname = "Test"\nemail = "test@example.invalid"\n'
+        )
+        self.jj("git", "init", "--colocate")
+        projects = json.loads(self.registry.read_text())
+        projects["messages"]["base_branch"] = "jj:@-"
+        self.registry.write_text(json.dumps(projects))
+
+    def jj(self, *args):
         return subprocess.check_output(
-            ["jj", *args], cwd=repo, env=env, text=True
+            ["jj", *args], cwd=self.repo, env=self.env, text=True
         ).strip()
 
-    jj("git", "init", "--colocate")
-    registry = root / "projects.json"
-    projects = json.loads(registry.read_text())
-    projects["messages"]["base_branch"] = "jj:@-"
-    registry.write_text(json.dumps(projects))
-    with server(env):
-        spec = request("/api/feature-projects/messages/openspec/message")
-        launch = {
-            "authorization": "verified-local-commits",
-            "project": "messages",
-            "runner": "pi",
-            "flow_id": "feature-bootstrap",
-            "flow_version": 2,
-            "expected_base_sha": base,
-            "openspec": {
-                "change": "message",
-                "digest": spec["digest"],
-                "requirements": [1, 2],
-            },
-        }
-        pending = repo / "local-work"
+    def act(self):
+        pending = self.repo / "local-work"
         pending.write_text("uncommitted\n")
-        post("supervisors", launch, 409)
+        post("supervisors", self.payload(), 409)
         assert pending.read_text() == "uncommitted\n"
         pending.unlink()
-        owner = post("supervisors", launch)["id"]
-        subprocess.run(
-            [BINARY, "queue:work", "--stop-when-empty"],
-            env=env,
-            check=True,
-            timeout=120,
-        )
-        parent = get(owner)
-        assert parent["status"] == "succeeded", (parent.get("error"), parent["plan"])
+        self.owner = self.start()
+        self.drain()
+
+    def assertions(self):
+        parent = get(self.owner)
+        assert parent["status"] == "succeeded", parent.get("error")
         assert (
-            jj("log", "--no-graph", "-r", "@-", "-T", "commit_id") == parent["commit"]
+            self.jj("log", "--no-graph", "-r", "@-", "-T", "commit_id")
+            == parent["commit"]
         )
-        assert jj("log", "--no-graph", "-r", "@---", "-T", "commit_id") == base
-        assert not jj("diff", "--summary")
-        assert (repo / "src/message").read_text() == "second\n"
-        print("Supervisor: verified jj:@- handoffs passed")
+        assert (
+            self.jj("log", "--no-graph", "-r", "@---", "-T", "commit_id") == self.base
+        )
+        assert not self.jj("diff", "--summary")
+        assert (self.repo / "src/message").read_text() == "second\n"
+
+
+def main():
+    scenarios = [
+        InvalidHandoffs,
+        QueuedStop,
+        SpecDrift,
+        PolicyDrift,
+        ManualIsolation,
+        BlockedReview,
+        InterruptedChecks,
+        ActiveStop,
+        SameShaBranchSwitch,
+        OrderedCommits,
+        ReviewRepair,
+    ]
+    if "--jj" in sys.argv:
+        scenarios.append(JjHandoff)
+    for scenario in scenarios:
+        with tempfile.TemporaryDirectory(prefix="kata-supervisor-") as temp:
+            scenario(Path(temp)).run()
+        print(f"Supervisor: {scenario.__name__} passed", flush=True)
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="kata-supervisor-") as temp:
-        exercise(Path(temp))
-    if "--jj" in sys.argv:
-        with tempfile.TemporaryDirectory(prefix="kata-supervisor-jj-") as temp:
-            exercise_jj(Path(temp))
+    main()
