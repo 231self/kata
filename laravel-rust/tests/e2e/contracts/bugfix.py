@@ -160,7 +160,7 @@ def exercise_claude(root, graph):
     config = Path(env["KATA_DISCOVERY_CONFIG"])
     discovery = json.loads(config.read_text())
     discovery["flows"].append(graph)
-    guard = Path(__file__).resolve().parents[1] / "scripts" / "claude_guard.py"
+    guard = Path(__file__).resolve().parents[3] / "scripts" / "claude_guard.py"
     log = root / "bugfix.calls"
     cli = executable(
         root / "claude",

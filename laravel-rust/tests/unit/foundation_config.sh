@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 grep -q '^name = "kata"' Cargo.toml
 grep -q 'dtolnay/rust-toolchain@1.100.1' .github/workflows/ci.yml
 grep -q 'DB_CONNECTION: sqlite' .github/workflows/ci.yml
@@ -15,5 +15,5 @@ grep -q 'cp -R /opt/laravel-rust-deps/node_modules node_modules' scripts/check-o
 grep -q 'UNIX_EPOCH' src/testing.rs
 ! grep -q 'TEST_DATABASE_SEQUENCE' src/testing.rs
 grep -q 'fresh, uniquely named file-backed SQLite database' README.foundation.md
-test -f tests/workflow.rs
+test -f tests/e2e/workflow.rs
 test -f database/migrations/0001_01_01_000004_create_workflow_tables.rs

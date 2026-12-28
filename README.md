@@ -270,7 +270,9 @@ The host app uses SQLite by default for workflow state, queue jobs, run history,
 
 ## Verify
 
-From `laravel-rust`, install locked frontend dependencies and build the binary, then run the offline suite:
+All tests live under `laravel-rust/tests/`: `unit/` for components, `e2e/` for HTTP and worker scenarios, and `browser/` for Playwright. The old `contracts` path is a compatibility link for existing CI commands, not a second suite.
+
+Install locked frontend dependencies and build the binary, then run the offline suite:
 
 ```sh
 cd laravel-rust
@@ -279,12 +281,13 @@ npm run types:check
 npm run build
 cargo fetch --locked
 sh scripts/check-offline.sh
-python3 contracts/discovery_config_contract.py "$KATA_RUST_BINARY"
-python3 contracts/openspec_discovery_contract.py "$KATA_RUST_BINARY"
+export KATA_RUST_BINARY="${CARGO_TARGET_DIR:-$PWD/target}/debug/kata"
+python3 tests/e2e/contracts/discovery_config_contract.py "$KATA_RUST_BINARY"
+python3 tests/e2e/contracts/openspec_discovery_contract.py "$KATA_RUST_BINARY"
 node_modules/.bin/playwright test --forbid-only
-python3 contracts/decision.py "$KATA_RUST_BINARY" ../workflows/feature.yaml
-python3 contracts/bugfix.py "$KATA_RUST_BINARY" ../workflows/bugfix.yaml
-python3 contracts/demo.py "$KATA_RUST_BINARY" ../workflows/demo.yaml
+python3 tests/e2e/contracts/decision.py "$KATA_RUST_BINARY" ../workflows/feature.yaml
+python3 tests/e2e/contracts/bugfix.py "$KATA_RUST_BINARY" ../workflows/bugfix.yaml
+python3 tests/e2e/contracts/demo.py "$KATA_RUST_BINARY" ../workflows/demo.yaml
 ```
 
 `scripts/check-offline.sh` builds the frontend and Rust binary, runs Rust tests, the delivery lifecycle suite, and history tests against disposable SQLite databases. The lifecycle suite covers Super God Mode malformed replies, safe diagnostics, diagnostic replay, human-input pause/resume, check-image preparation, budget exhaustion, independent reviews, and approval gates.
@@ -296,7 +299,7 @@ KATA_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1/kata_test_rehearsal \
   sh scripts/check-postgres.sh
 ```
 
-For local `jj` handoff integration testing, provide a Docker-capable scratch directory and run `python3 contracts/jj_delivery.py "$KATA_RUST_BINARY"` from `laravel-rust` with the local `kata-check:laravel-dashboard` image and `jj` available.
+For local `jj` handoff integration testing, provide a Docker-capable scratch directory and run `python3 tests/e2e/contracts/jj_delivery.py "$KATA_RUST_BINARY"` from `laravel-rust` with the local `kata-check:laravel-dashboard` image and `jj` available.
 
 The CI workflow runs the same offline, discovery, OpenSpec, browser, decision, Bugfix, demo, and PostgreSQL checks on every push and pull request.
 

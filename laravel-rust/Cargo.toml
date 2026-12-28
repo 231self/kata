@@ -10,6 +10,34 @@ publish = false
 [lib]
 name = "app"
 
+[[test]]
+name = "repository"
+path = "tests/unit/repository.rs"
+
+[[test]]
+name = "workflow_parity"
+path = "tests/unit/workflow_parity.rs"
+
+[[test]]
+name = "api"
+path = "tests/e2e/api.rs"
+
+[[test]]
+name = "runs"
+path = "tests/e2e/runs.rs"
+
+[[test]]
+name = "welcome"
+path = "tests/e2e/welcome.rs"
+
+[[test]]
+name = "workflow"
+path = "tests/e2e/workflow.rs"
+
+[[test]]
+name = "supervisor"
+path = "tests/e2e/supervisor/main.rs"
+
 [dependencies]
 laravel-rust = { version = "=0.4.0", features = ["database-postgres", "database-sqlite", "redis", "sqs"] }
 mimalloc = "0.1"
@@ -22,6 +50,10 @@ tempfile = "=3.27.0"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros"] }
 tracing = "0.1"
+
+[dev-dependencies]
+laravel_core = { package = "laravel-rust-core", version = "=0.4.0" }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
 
 # Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
 [profile.dev]

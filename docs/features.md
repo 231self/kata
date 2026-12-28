@@ -37,4 +37,4 @@ The response contains the parent ID. **GET /api/runs/{id}** lists each requireme
 
 **POST /api/runs/{id}/stop** stops the plan, not prior commits. An in-flight local handoff holds the delivery lock; refresh if a stop conflicts. On a genuine blocker, inspect the child. A changed specification or new authority needs a new handoff, not an answer fabricated by the Supervisor. If a commit may have been interrupted, inspect the actual checkout first. Never replay an uncertain effect.
 
-Offline verification: `python3 contracts/supervisor.py "$KATA_RUST_BINARY"` exercises disposable repositories, scripted adapters and the real database worker. Add `--jj` on a host with jj for two sequential local jj handoffs.
+From `laravel-rust`, run `cargo test --locked --offline --test supervisor` after building the frontend. The Rust tests exercise the compiled server and real database workers against disposable repositories. Node runs only the test doubles for the external runner and Docker CLI. Add `-- --include-ignored` on a host with jj to exercise two sequential local jj handoffs too.

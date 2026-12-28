@@ -31,7 +31,7 @@ def exercise(root, kind):
     if model:
         config = Path(env["KATA_DISCOVERY_CONFIG"])
         discovery = json.loads(config.read_text())
-        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        scripts = Path(__file__).resolve().parents[3] / "scripts"
         discovery["runners"][0]["docker"] = True
         discovery["adapters"]["pi"] = {
             "driver": "pi",

@@ -15,5 +15,5 @@
             "@/*": ["./resources/js/*"]
         }
     },
-    "include": ["resources/js/**/*.ts", "resources/js/**/*.tsx", "tests/browser/**/*.ts", "playwright.config.ts", "vite.config.ts"]
+    "include": ["resources/js/**/*.ts", "resources/js/**/*.tsx", "tests/browser/**/*.ts", "tests/e2e/supervisor/*.mts", "playwright.config.ts", "vite.config.ts"]
 }

@@ -698,7 +698,7 @@ with pathlib.Path({str(editor_log)!r}).open('a') as log:
     )
     config = Path(env["KATA_DISCOVERY_CONFIG"])
     discovery = json.loads(config.read_text())
-    guard = Path(__file__).resolve().parents[1] / "scripts" / "claude_guard.py"
+    guard = Path(__file__).resolve().parents[3] / "scripts" / "claude_guard.py"
     assert guard.is_file()
 
     def guard_check(event, write, expected):

@@ -14,7 +14,9 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 - `src/events/` & `src/listeners/` — Application events and listeners.
 - `database/migrations/` — Database migrations.
 - `resources/js/pages/` — Inertia React page components.
-- `tests/` — Feature and direct component tests (`#[laravel::test]`).
+- `tests/unit/` — Rust unit tests, including private-module tests linked with `#[cfg(test)]` and `#[path]`.
+- `tests/e2e/` — Laravel HTTP, persistence and worker integration tests, contract fixtures and process-level tests.
+- `tests/browser/` — Playwright dashboard tests. Keep test implementations under these three directories.
 
 ## Version and releases
 
