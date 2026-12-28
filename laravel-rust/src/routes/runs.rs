@@ -354,6 +354,12 @@ async fn launch_feature(payload: Value, retry: Option<(&Value, &str, &str)>) -> 
     if runner_entry["available"] != true {
         return fail(409, "runner unavailable");
     }
+    if let Err(error) = delivery::runner_timeout(&discovery["adapters"][runner]["implementation_timeout_seconds"]) {
+        return fail(422, error);
+    }
+    if let Err(error) = delivery::runner_timeout(&payload["timeout_seconds"]) {
+        return fail(422, error);
+    }
     let flow_id = payload
         .get("flow_id")
         .and_then(Value::as_str)
@@ -460,6 +466,7 @@ async fn launch_feature(payload: Value, retry: Option<(&Value, &str, &str)>) -> 
         "inputs": {"_sdlc_feature": {
             "project": project_id,
             "runner": runner,
+            "runner_timeout_seconds": payload["timeout_seconds"],
             "base_sha": base_sha,
             "run_in": run_in,
             "spec": spec,
@@ -1423,13 +1430,19 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     {
         return fail(422, "Invalid recovery settings");
     }
+    let timeout = payload
+        .get("timeout_seconds")
+        .unwrap_or(&source["inputs"]["_sdlc_feature"]["runner_timeout_seconds"]);
+    if let Err(error) = delivery::runner_timeout(timeout) {
+        return fail(422, error);
+    }
     if source["_legacy"] == true {
         if kind != "retry" {
             return fail(409, "Legacy candidates require a fresh retry and verification");
         }
         let input = &source["inputs"]["_sdlc_feature"];
         let mut launch = json!({"project":input["project"],"runner":input["runner"],"expected_base_sha":input["base_sha"],
-            "flow_id":source["graph_id"],"flow_version":source["graph_version"],"execution":"files",
+            "flow_id":source["graph_id"],"flow_version":source["graph_version"],"execution":"files","timeout_seconds":timeout,
             "god_mode":false,"node_models":payload.get("node_models").cloned().unwrap_or(json!({}))});
         if input["openspec_source"].is_object() {
             launch["openspec"] = input["openspec_source"].clone();
@@ -1444,6 +1457,7 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     let now = iso_now();
     let mut child = source.clone();
     child["_request"] = json!(fingerprint);
+    child["inputs"]["_sdlc_feature"]["runner_timeout_seconds"] = timeout.clone();
     if kind == "proceed" {
         child["_previous_patch"] = source["_patch"].clone();
         if !payload["bugfix_run"].is_null() {

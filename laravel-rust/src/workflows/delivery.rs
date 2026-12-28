@@ -1181,6 +1181,47 @@ mod model_tests {
     use super::*;
 
     #[test]
+    fn native_timeout_defaults_and_overrides_are_scoped_per_invocation() {
+        let config = json!({"implementation_timeout_seconds": 1800});
+        let implementation = json!({"node":"implement"});
+        let default = native_runner_command(&json!({}), &implementation).unwrap();
+        assert_eq!(default.get_program(), "timeout");
+        assert!(default.get_args().eq(["-k", "5", "1200"]));
+        let configured = native_runner_command(&config, &implementation).unwrap();
+        assert!(configured.get_args().eq(["-k", "5", "1800"]));
+
+        for node in [
+            "plan",
+            "repair",
+            "reproduce",
+            "acceptance",
+            "maintainability",
+            "supervisor",
+            "suggest",
+        ] {
+            let command = native_runner_command(&config, &json!({"node":node})).unwrap();
+            assert!(command.get_args().eq(["-k", "5", "600"]), "{node}");
+        }
+        for node in ["plan", "implement", "acceptance", "repair"] {
+            let request = json!({"node":node,"runner_timeout_seconds":2700});
+            let command = native_runner_command(&config, &request).unwrap();
+            assert!(command.get_args().eq(["-k", "5", "2700"]), "{node}");
+        }
+    }
+
+    #[test]
+    fn timeouts_are_bounded_integer_seconds() {
+        assert_eq!(runner_timeout(&Value::Null), Ok(None));
+        assert_eq!(runner_timeout(&json!(1)), Ok(Some(1)));
+        assert_eq!(runner_timeout(&json!(3600)), Ok(Some(3600)));
+        for invalid in [json!(0), json!(-1), json!(3601), json!(1.5), json!("60"), json!(false)] {
+            assert!(runner_timeout(&invalid).is_err());
+            let config = json!({"implementation_timeout_seconds":invalid});
+            assert!(native_runner_command(&config, &json!({"node":"implement"})).is_err());
+        }
+    }
+
+    #[test]
     fn role_defaults_and_overrides_include_effort() {
         let config = json!({"models":{
             "plan":{"model":"astra","effort":"medium"},
@@ -1520,6 +1561,34 @@ fn native(runner: &Value) -> bool {
     matches!(runner["driver"].as_str(), Some("pi" | "claude"))
 }
 
+pub(crate) fn runner_timeout(value: &Value) -> Result<Option<u64>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_u64()
+        .filter(|seconds| (1..=3600).contains(seconds))
+        .map(Some)
+        .ok_or("Runner timeout must be an integer from 1 to 3600 seconds")
+}
+
+fn timed_command(seconds: u64) -> Command {
+    let mut command = Command::new("timeout");
+    command.args(["-k", "5"]).arg(seconds.to_string());
+    command
+}
+
+fn native_runner_command(config: &Value, request: &Value) -> Result<Command> {
+    let default = if request["node"] == "implement" {
+        runner_timeout(&config["implementation_timeout_seconds"])?.unwrap_or(1200)
+    } else {
+        600
+    };
+    Ok(timed_command(
+        runner_timeout(&request["runner_timeout_seconds"])?.unwrap_or(default),
+    ))
+}
+
 fn run_native(runner: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Result<Value> {
     match runner["driver"].as_str() {
         Some("pi") => pi(runner, dir, request, live),
@@ -1629,12 +1698,11 @@ fn pi(config: &Value, dir: &Path, request: &Value, live: &LiveActivity) -> Resul
     if !guard.is_absolute() || !guard.is_file() || !executable.is_absolute() {
         return Err("Invalid Pi configuration");
     }
-    let mut cmd = Command::new("timeout");
+    let mut cmd = native_runner_command(config, request)?;
     cmd.current_dir(dir)
         .env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
         .env("PI_CODING_AGENT_DIR", text(&config["agent_directory"])?)
-        .args(["-k", "5", "600"])
         .arg(executable)
         .args([
             "--print",
@@ -1768,9 +1836,8 @@ fn adapter(executable: &Value, request: Value) -> Result<Value> {
     if !path.is_absolute() {
         return Err("Invalid adapter path");
     }
-    let mut cmd = Command::new("timeout");
-    cmd.args(["-k", "5", "300"])
-        .arg(path)
+    let mut cmd = timed_command(runner_timeout(&request["runner_timeout_seconds"])?.unwrap_or(300));
+    cmd.arg(path)
         .env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
         .current_dir("/");
@@ -2114,6 +2181,9 @@ fn execute(record: &mut Value, node: &str, live: &LiveActivity) -> Result<Value>
         "bugfix":input["bugfix"],"plan":record["_plan"],"patch":record["_patch"],"candidate":record["candidate"],"execution":input["execution"],
         "checks":record["checks"],
         "previous_patch":record["_previous_patch"],"repair_instructions":input["repair_instructions"],"failure":record["_last_failure"],"contract":contract});
+    if let Some(seconds) = input["runner_timeout_seconds"].as_u64() {
+        request["runner_timeout_seconds"] = json!(seconds);
+    }
     let native = native(runner);
     if node == "split_plan" {
         let mut retry = false;
