@@ -426,11 +426,11 @@ export function RunInspector({ graph, snapshot, projects, selected, nodeState, n
         {patchDownloadError && snapshot && !discarded && <p className="submit-error" role="alert">
           Approval was recorded, but the download could not start. <a href={verifiedPatchUrl(snapshot.run.id)} download>Try downloading the patch again</a>.
         </p>}
-        {!!snapshot?.run.input_request && snapshot.run.status === "needs_human_input" && (tab === "Trace" || tab === "Approvals") && (
+        {!!snapshot?.run.input_request && !snapshot.run.supervisor_id && snapshot.run.status === "needs_human_input" && (tab === "Trace" || tab === "Approvals") && (
           <InputRequestForm key={snapshot.run.input_request.id} request={snapshot.run.input_request}
             runId={snapshot.run.id} onSubmitted={onRefresh} />
         )}
-        {!!snapshot && (tab === "Trace" || tab === "Approvals") && pending.map((approval) => (
+        {!!snapshot && !snapshot.run.supervisor_id && (tab === "Trace" || tab === "Approvals") && pending.map((approval) => (
           <ApprovalForm key={approval.id} approval={approval} runId={snapshot.run.id} artifacts={artifacts}
             prAvailable={prAvailable} patchOnly={!!snapshot.run.inputs?._sdlc_feature?.bugfix}
             onDownloadError={() => setPatchDownloadError(true)}

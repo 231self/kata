@@ -20,7 +20,7 @@ export default defineConfig({
             : {},
     },
     webServer: {
-        command: `python3 contracts/browser_server.py ${JSON.stringify(binary)}`,
+        command: `python3 tests/e2e/contracts/browser_server.py ${JSON.stringify(binary)}`,
         url: 'http://127.0.0.1:8000/',
         reuseExistingServer: false,
         timeout: 120_000,

@@ -28,8 +28,8 @@
       "laravel-rust/database/migrations"
     ],
     "contracts": [
-      "laravel-rust/contracts",
-      "laravel-rust/tests/fixtures"
+      "laravel-rust/tests/e2e/contracts",
+      "laravel-rust/tests/e2e/fixtures"
     ],
     "tests": [
       "laravel-rust/tests"
@@ -58,15 +58,15 @@
     "candidate_only": [
       {
         "name": "Laravel Rust delivery and browser lifecycle",
-        "argv": ["sh", "laravel-rust/contracts/run_delivery.sh"],
+        "argv": ["sh", "laravel-rust/tests/e2e/contracts/run_delivery.sh"],
         "timeout": 600,
         "integrity": [
           {
-            "path": "laravel-rust/contracts/run_delivery.sh",
+            "path": "laravel-rust/tests/e2e/contracts/run_delivery.sh",
             "sha256": "6892016531a8f999d9e7863ffd5e9185e19e70600be61d50f191c5b8c1b2e12b"
           },
           {
-            "path": "laravel-rust/contracts/decision.py",
+            "path": "laravel-rust/tests/e2e/contracts/decision.py",
             "sha256": "ce538f5ff333e6819e74d32810bf2b294bf4833c228de04df30f932126a6c1b0"
           },
           {
@@ -74,7 +74,7 @@
             "sha256": "31e157857d23154530c96be41258a04353e92668521b99bab5cc3cc5e32089c0"
           },
           {
-            "path": "laravel-rust/contracts/bugfix.py",
+            "path": "laravel-rust/tests/e2e/contracts/bugfix.py",
             "sha256": "c4996c9d70c4b83210f3019617696a47d1f5abdbfe37be64591e1dddc667d47f"
           },
           {
@@ -82,23 +82,23 @@
             "sha256": "ca33c6beb127d23808d3a706e5f8778f1b9a9cb7bde366207edccaf6e0df5cd8"
           },
           {
-            "path": "laravel-rust/contracts/demo.py",
+            "path": "laravel-rust/tests/e2e/contracts/demo.py",
             "sha256": "80380b72d6cbadec18b960043a582bb8cab782bf559c703f9a1ee354782cc9b3"
           },
           {
-            "path": "laravel-rust/contracts/history.py",
-            "sha256": "561d9d811233f201d3263bf57692b78c8b240a1ecd8428b9e705191398128f9b"
+            "path": "laravel-rust/tests/e2e/contracts/history.py",
+            "sha256": "5978be547c51ac346027d67e1d712daf7b12e7d30f759898619b4e55f9ef9792"
           },
           {
             "path": "workflows/demo.yaml",
             "sha256": "5b9c900b9db990acd5fa761da73375bf2c448f70ea57e8bf6fce3e5d3e59e82c"
           },
           {
-            "path": "laravel-rust/contracts/delivery.py",
+            "path": "laravel-rust/tests/e2e/contracts/delivery.py",
             "sha256": "30ba4dc77b32910e1e7a0ac3c5dededae7a8013eb81fbe715f8405b589f58ceb"
           },
           {
-            "path": "laravel-rust/contracts/browser_server.py",
+            "path": "laravel-rust/tests/e2e/contracts/browser_server.py",
             "sha256": "37a5cb3222d8c7e2db10fbe6900a137fa5b817f50d71cb8516cf3059207926d5"
           },
           {
@@ -116,16 +116,16 @@
         "argv": [
           "sh",
           "-c",
-          "cd laravel-rust && sh contracts/run_discovery_config_contract.sh"
+          "cd laravel-rust && sh tests/e2e/contracts/run_discovery_config_contract.sh"
         ],
         "timeout": 600,
         "integrity": [
           {
-            "path": "laravel-rust/contracts/run_discovery_config_contract.sh",
+            "path": "laravel-rust/tests/e2e/contracts/run_discovery_config_contract.sh",
             "sha256": "4437e213b213a8e09b1d97e8bb6e33f7f13e22b662d95ff54c6f3549675eb8aa"
           },
           {
-            "path": "laravel-rust/contracts/discovery_config_contract.py",
+            "path": "laravel-rust/tests/e2e/contracts/discovery_config_contract.py",
             "sha256": "137b40a059d9aafe661395b7b56dc57344faddf1f315d195f9d90a15c0237bf6"
           }
         ]
@@ -135,28 +135,28 @@
         "argv": [
           "sh",
           "-c",
-          "cd laravel-rust && sh contracts/run_openspec_discovery_contract.sh"
+          "cd laravel-rust && sh tests/e2e/contracts/run_openspec_discovery_contract.sh"
         ],
         "timeout": 600,
         "integrity": [
           {
-            "path": "laravel-rust/contracts/run_openspec_discovery_contract.sh",
+            "path": "laravel-rust/tests/e2e/contracts/run_openspec_discovery_contract.sh",
             "sha256": "c2da04459ef9e08fcc32f0e5b052e3e78b91d1c0aab7eeedc1d879f77dd11be6"
           },
           {
-            "path": "laravel-rust/contracts/openspec_discovery_contract.py",
-            "sha256": "b92d6d27a54c2bbe6595708727c211f1b4ca3c9d6a481be14e6bdccf2639be3b"
+            "path": "laravel-rust/tests/e2e/contracts/openspec_discovery_contract.py",
+            "sha256": "81be2637916897c8e26db09827365ab64102bc61648ff520be01afd0fc80b21b"
           },
           {
-            "path": "laravel-rust/tests/fixtures/discovery/expected-openspec.json",
+            "path": "laravel-rust/tests/e2e/fixtures/discovery/expected-openspec.json",
             "sha256": "0fa00332f6a99f65367ba620ee65608221640d3f24aae0ac40a9c68b8c691404"
           },
           {
-            "path": "laravel-rust/tests/fixtures/discovery/checkout/docs/openspec/changes/demo-change/specs/demo/spec.md",
+            "path": "laravel-rust/tests/e2e/fixtures/discovery/checkout/docs/openspec/changes/demo-change/specs/demo/spec.md",
             "sha256": "b54fce75c782cbfcdfe84c8fd814bc9757c609c5127a0e48223c567fe8e2f893"
           },
           {
-            "path": "laravel-rust/tests/fixtures/discovery/checkout/docs/openspec/changes/second-change/specs/demo/spec.md",
+            "path": "laravel-rust/tests/e2e/fixtures/discovery/checkout/docs/openspec/changes/second-change/specs/demo/spec.md",
             "sha256": "70911ff922ff239350411eb570253c784055ee2b21396322ecdfb3522013f596"
           }
         ]

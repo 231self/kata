@@ -5,11 +5,11 @@
 
 Kata is a browser app for taking a feature from a human-written OpenSpec requirement to a verified candidate in an existing Git or jj repository. The application is built with Laravel for Rust 0.4.0 and an Inertia React dashboard. Pi is the built-in default runner. Claude Code has a native runner for every feature role with guarded file access and per-role model selection. OpenCode and Codex can be added through host adapter configuration. Database-backed workflows persist runs, evidence, reviews, approvals, and queue work across restarts.
 
-[Deliver a feature](#deliver-a-feature) · [Run locally](#run-locally) · [Super God Mode](#super-god-mode) · [Run the deterministic demo](#run-the-deterministic-demo) · [Architecture](#architecture) · [Verify](#verify)
+[Deliver a feature](#deliver-a-feature) · [Run locally](#run-locally) · [Spec Supervisor](#spec-supervisor) · [Super God Mode](#super-god-mode) · [Run the deterministic demo](#run-the-deterministic-demo) · [Architecture](#architecture) · [Verify](#verify)
 
 ## Deliver a feature
 
-A person authors the OpenSpec change and reviews the outcome. Kata pins the repository base, runs the baseline checks, and gives one continuing agent session the design, implementation, and repair work. The agent works in an isolated scratch checkout; if its session cannot be resumed, Kata starts a fresh session from the saved plan, patch, and check results. Kata runs the project's offline Docker checks and then two fresh, independent acceptance and maintainability review sessions. Each reviewer receives the spec, candidate diff, and check results, without the implementer conversation or the other reviewer's findings. Actionable check failures and review findings return to the same bounded repair loop, and both reviews rerun whenever the candidate changes. The final verified candidate always waits for human approval before any handoff.
+A person authors the OpenSpec change and selects either individual feature review or a delegated whole-spec handoff. Kata pins the repository base, runs the baseline checks, and gives one continuing agent session the design, implementation, and repair work. The agent works in an isolated scratch checkout; if its session cannot be resumed, Kata starts a fresh session from the saved plan, patch, and check results. Kata runs the project's offline Docker checks and then two fresh, independent acceptance and maintainability review sessions. Each reviewer receives the spec, candidate diff, and check results, without the implementer conversation or the other reviewer's findings. Actionable check failures and review findings return to the same bounded repair loop, and both reviews rerun whenever the candidate changes. Ordinary features wait for human approval before handoff. Only a new, explicitly authorized [Spec Supervisor](#spec-supervisor) can approve its own verified children.
 
 ```mermaid
 flowchart LR
@@ -124,17 +124,25 @@ Select a task to pin it or pause the feed with **Following live**. **Follow live
 returns to the newest task. Raw tool output, prompts, reasoning and file contents
 are not streamed.
 
+## Spec Supervisor
+
+Choose **Workflow → Supervisor · entire OpenSpec**. Select a registered project and a complete repository change or previewed Markdown document. Check the base, all requirements in order and the model choices. **Start Supervisor** asks once for authority to approve and commit verified changes locally. Use a clean, dedicated local Git branch or a clean `jj:@-` workspace. There is no push, PR, merge to another branch, or deployment.
+
+The parent queues one standard feature per requirement. Checks, independent reviewers, bounded fixes and rechecks run on the actual candidate. The next feature starts on the previous verified commit and receives earlier requirements as regression constraints. The Supervisor records each decision as `kata-supervisor:<parent-id>`, never as a human. Open a requirement to see the child trace and evidence. Stopping blocks further dispatch and requests cancellation of the current child; it does not roll back completed commits.
+
+A changed spec, policy, base or destination, an unresolved disagreement, missing authority, or exhausted repair budget blocks the remaining plan. Inspect the linked child and verify the destination before a new handoff. There is no blanket approval of existing runs. See [scope and API details](docs/features.md#delegate-an-entire-openspec).
+
 ## Super God Mode
 
-Super God Mode adds a bounded supervisor to the repair loop. It remains read-only in a fresh session while inspecting the candidate and failure evidence; the continuing implementer session applies repairs inside the isolated candidate. Required checks, independent acceptance and maintainability reviews, and the human approval gate always rerun on every changed candidate.
+Super God Mode adds a bounded supervisor to the repair loop. It remains read-only in a fresh session while inspecting the candidate and failure evidence; the continuing implementer session applies repairs inside the isolated candidate. Required checks and independent acceptance and maintainability reviews rerun on every changed candidate. Super God Mode alone never grants handoff authority.
 
 - **Actionable recovery:** the supervisor can route failed checks or review findings to a focused repair plan, including missing behavioral tests and verification of disputed reviewer assumptions.
 - **Check diagnostics:** failures are classified into safe allowlisted signals with up to five bounded failing-test names and safe relative test paths. When a trusted reproduction recipe is configured, Super God Mode reruns the reported test file against the exact candidate in the offline sandbox and records allowlisted error classes, source locations, and redacted assertion shapes. Raw logs, unbounded assertion messages, stack content, environment values, compiler messages, and credentials never enter run state. Recognized TypeScript errors and colored test-runner failures remain actionable.
-- **Targeted reproduction:** a failing check with a configured `reproduce` recipe gets up to two focused reruns per run. A rerun that identifies a new concrete failure can continue the same run within the repair budget; persistent or inconclusive reruns keep the stop rule. Full checks, both independent reviews, and human approval always run unmodified on every candidate.
+- **Targeted reproduction:** a failing check with a configured `reproduce` recipe gets up to two focused reruns per run. A rerun that identifies a new concrete failure can continue the same run within the repair budget; persistent or inconclusive reruns keep the stop rule. Full checks, both independent reviews and the candidate-bound approval gate remain mandatory.
 - **Malformed replies:** empty, truncated, or invalid planner, implementer, repair, review, and supervisor replies get one bounded correction with a static reason. They never grant extra tools, commands, network access, or permissions.
 - **Diagnostic replay:** one candidate-bound `replay_check` is allowed for an inconclusive candidate check. A replay never authorizes delivery; all checks, reviews, and approval still run on the candidate.
 - **Human input:** when safe progress needs an operator choice or context, or when a configured check reports infrastructure unavailable, the run pauses as `needs_human_input` with a specific question. Submitting an actor and answer through the dashboard or `POST /api/runs/{id}/input` resumes the same run without discarding its candidate, checks, or reviews.
-- **Explicit stops:** exhausted budgets, repeated identical blockers, safety or scope conflicts, specification changes, and persistent failures stop with recorded reasons. A final handoff is never automatic.
+- **Explicit stops:** exhausted budgets, repeated identical blockers, safety or scope conflicts, specification changes, and persistent failures stop with recorded reasons. Only an explicit whole-spec Supervisor handoff authorizes automatic local commits.
 
 Super God Mode is enabled per run alongside God Mode. Project-specific limits and stop rules remain in `.kata/project.json`.
 
@@ -262,7 +270,9 @@ The host app uses SQLite by default for workflow state, queue jobs, run history,
 
 ## Verify
 
-From `laravel-rust`, install locked frontend dependencies and build the binary, then run the offline suite:
+All tests live under `laravel-rust/tests/`: `unit/` for components, `e2e/` for HTTP and worker scenarios, and `browser/` for Playwright. The old `contracts` path is a compatibility link for existing CI commands, not a second suite.
+
+Install locked frontend dependencies and build the binary, then run the offline suite:
 
 ```sh
 cd laravel-rust
@@ -271,12 +281,13 @@ npm run types:check
 npm run build
 cargo fetch --locked
 sh scripts/check-offline.sh
-python3 contracts/discovery_config_contract.py "$KATA_RUST_BINARY"
-python3 contracts/openspec_discovery_contract.py "$KATA_RUST_BINARY"
+export KATA_RUST_BINARY="${CARGO_TARGET_DIR:-$PWD/target}/debug/kata"
+python3 tests/e2e/contracts/discovery_config_contract.py "$KATA_RUST_BINARY"
+python3 tests/e2e/contracts/openspec_discovery_contract.py "$KATA_RUST_BINARY"
 node_modules/.bin/playwright test --forbid-only
-python3 contracts/decision.py "$KATA_RUST_BINARY" ../workflows/feature.yaml
-python3 contracts/bugfix.py "$KATA_RUST_BINARY" ../workflows/bugfix.yaml
-python3 contracts/demo.py "$KATA_RUST_BINARY" ../workflows/demo.yaml
+python3 tests/e2e/contracts/decision.py "$KATA_RUST_BINARY" ../workflows/feature.yaml
+python3 tests/e2e/contracts/bugfix.py "$KATA_RUST_BINARY" ../workflows/bugfix.yaml
+python3 tests/e2e/contracts/demo.py "$KATA_RUST_BINARY" ../workflows/demo.yaml
 ```
 
 `scripts/check-offline.sh` builds the frontend and Rust binary, runs Rust tests, the delivery lifecycle suite, and history tests against disposable SQLite databases. The lifecycle suite covers Super God Mode malformed replies, safe diagnostics, diagnostic replay, human-input pause/resume, check-image preparation, budget exhaustion, independent reviews, and approval gates.
@@ -288,7 +299,7 @@ KATA_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1/kata_test_rehearsal \
   sh scripts/check-postgres.sh
 ```
 
-For local `jj` handoff integration testing, provide a Docker-capable scratch directory and run `python3 contracts/jj_delivery.py "$KATA_RUST_BINARY"` from `laravel-rust` with the local `kata-check:laravel-dashboard` image and `jj` available.
+For local `jj` handoff integration testing, provide a Docker-capable scratch directory and run `python3 tests/e2e/contracts/jj_delivery.py "$KATA_RUST_BINARY"` from `laravel-rust` with the local `kata-check:laravel-dashboard` image and `jj` available.
 
 The CI workflow runs the same offline, discovery, OpenSpec, browser, decision, Bugfix, demo, and PostgreSQL checks on every push and pull request.
 

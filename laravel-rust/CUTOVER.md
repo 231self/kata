@@ -9,7 +9,7 @@ Do not connect a rehearsal worker to the live queue.
 From `laravel-rust`, with locked dependencies available, run `sh scripts/check-offline.sh`.
 This uses SQLite even if the shell has a PostgreSQL test URL. Run the Playwright
 suite with `KATA_RUST_BINARY` pointing to the absolute path of the built executable.
-The offline image also supports `sh contracts/run_delivery.sh` in a fresh checkout.
+The offline image also supports `sh tests/e2e/contracts/run_delivery.sh` in a fresh checkout.
 It independently builds the application and checks that Chromium completed the
 workflow without skipped tests. Test providers and the draft publisher are fixtures.
 
@@ -26,7 +26,7 @@ and Docker setup with a disposable project. A passing fixture suite cannot
 substitute for these checks.
 
 For a host integration test set `KATA_SCRATCH_ROOT` to a private directory
-shared with Docker. Run `python3 contracts/jj_delivery.py "$KATA_RUST_BINARY"`
+shared with Docker. Run `python3 tests/e2e/contracts/jj_delivery.py "$KATA_RUST_BINARY"`
 with `jj`, `timeout` and the local `kata-check:laravel-dashboard` image available.
 This uses fresh repositories and a test runner for both local handoffs. It
 rejects a dirty workspace, verifies the resulting files, and checks mapped
@@ -135,7 +135,7 @@ containing a `{test}` placeholder, optional `timeout`, and optional protected
 `integrity` inputs. The command must exit unsuccessfully on the parent candidate
 and zero after the fix; Kata does not assume Python or pytest.
 
-The offline delivery lifecycle suite (`contracts/delivery.py`, also run by
+The offline delivery lifecycle suite (`tests/e2e/contracts/delivery.py`, also run by
 `scripts/check-offline.sh` and the protected candidate check) covers the Super
 God Mode recovery contract. It exercises same-run repair through approval;
 empty, truncated or malformed planner, implementer, repairer, reviewer and
@@ -180,7 +180,7 @@ budgets; and fresh checks, reviews and approval before any handoff.
    The importer checks the projection digest and counts in a single transaction.
    Compare IDs, history, approvals, evidence, task progress and chains over HTTP.
    For a separate disposable verification database, run
-   `python3 contracts/history.py "$KATA_RUST_BINARY" "$BACKUP"` before import.
+   `python3 tests/e2e/contracts/history.py "$KATA_RUST_BINARY" "$BACKUP"` before import.
    This test automatically acknowledges reported gaps only on its test database.
    It defaults to temporary SQLite. For PostgreSQL set `KATA_TEST_POSTGRES_URL`
    to a fresh disposable `kata_test_*` database. Use a separate target for each run.

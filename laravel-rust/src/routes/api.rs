@@ -59,6 +59,7 @@ pub fn routes(route: &mut Router) {
     route.post("/feature-flows/validate", runs::validate_flow);
     route.post("/feature-flows", runs::save_flow);
     route.post("/features", runs::start_feature);
+    route.post("/supervisors", runs::supervisor::start);
     route.get("/feature-workspaces/config", workspace_config);
     route.get("/feature-workspaces/directories", directories);
     route.post("/feature-workspaces", runs::register_workspace);
@@ -565,21 +566,5 @@ async fn health() -> Response {
 }
 
 #[cfg(test)]
-mod registry_validation_tests {
-    use serde_json::json;
-    #[test]
-    fn project_registry_requires_nullable_or_string_github_repo() {
-        let valid = json!({"name":"n","checkout":"/tmp","base_branch":"main","github_repo":null});
-        let missing = json!({"name":"n","checkout":"/tmp","base_branch":"main"});
-        let invalid = json!({"name":"n","checkout":"/tmp","base_branch":"main","github_repo":false});
-        assert!(super::valid_project_entry(&valid));
-        assert!(!super::valid_project_entry(&missing));
-        assert!(!super::valid_project_entry(&invalid));
-        assert!(
-            valid.as_object().unwrap().contains_key("github_repo")
-                && (valid["github_repo"].is_null() || valid["github_repo"].as_str().is_some())
-        );
-        assert!(!missing.as_object().unwrap().contains_key("github_repo"));
-        assert!(!(invalid["github_repo"].is_null() || invalid["github_repo"].as_str().is_some()));
-    }
-}
+#[path = "../../tests/unit/registry_validation.rs"]
+mod registry_validation_tests;

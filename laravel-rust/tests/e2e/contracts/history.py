@@ -13,7 +13,7 @@ from delivery import BINARY, fixture, request, server
 
 
 def sample(root, base):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
     import legacy_snapshot
 
     database = root / "old.sqlite"

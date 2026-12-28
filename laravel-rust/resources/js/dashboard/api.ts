@@ -101,7 +101,7 @@ export interface RunSummary {
   id: string;
   graph_id: string;
   graph_version: number;
-  mode: Mode | "feature";
+  mode: Mode | "feature" | "supervisor";
   status: RunStatus;
   step_count: number;
   created_at: string;
@@ -148,6 +148,8 @@ export interface RunStep {
 }
 
 export interface Run extends RunSummary {
+  supervisor_id?: string;
+  plan?: { id: number; name: string; status: RunStatus; run_id?: string; commit?: string }[];
   graph: WorkflowGraph;
   steps?: RunStep[];
   usage_by_model?: Record<string, Usage>;
@@ -202,7 +204,7 @@ export interface RunHistoryEntry {
   graph_id: string;
   graph_name: string | null;
   graph_version: number;
-  mode: Mode | "feature";
+  mode: Mode | "feature" | "supervisor";
   status: RunStatus;
   step_count: number;
   created_at: string;
@@ -400,6 +402,10 @@ export const api = {
     request<{ changes: string[] }>(`/feature-projects/${encodeURIComponent(project)}/openspec`, { signal }),
   openSpecChange: (project: string, change: string, signal: AbortSignal) =>
     request<OpenSpecChange>(`/feature-projects/${encodeURIComponent(project)}/openspec/${encodeURIComponent(change)}`, { signal }),
+  startSupervisor: (project: string, openspec: OpenSpecSelection, runner: Runner, flow: WorkflowGraph,
+    nodeModels: NodeModels, expectedBaseSha: string) =>
+    post<{ id: string }>("/supervisors", { project, openspec, runner, flow_id: flow.id, flow_version: flow.version,
+      expected_base_sha: expectedBaseSha, node_models: nodeModels, authorization: "verified-local-commits" }),
   startFeature: (project: string, source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }, runner: Runner, flow: WorkflowGraph,
     nodeModels: NodeModels, runIn: string, expectedBaseSha: string, godMode = false, docker = false, superGodMode = false) =>
     post<{ id: string }>("/features", { project, ...source, runner, flow_id: flow.id, flow_version: flow.version,

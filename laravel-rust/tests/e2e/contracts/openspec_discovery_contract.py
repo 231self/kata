@@ -18,7 +18,7 @@ from pathlib import Path
 
 BINARY = Path(sys.argv[1]).resolve()
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "tests" / "fixtures" / "discovery"
+FIXTURE = ROOT / "fixtures" / "discovery"
 EXPECTED = json.loads((FIXTURE / "expected-openspec.json").read_text())
 
 

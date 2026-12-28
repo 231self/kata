@@ -24,12 +24,25 @@ mod claude;
 mod claude_review;
 mod decision;
 pub(crate) mod graph;
-mod jj;
+pub(crate) mod jj;
 mod review;
 mod runner_stream;
 mod slice;
 
+use crate::routes::runs::supervisor;
 use runner_stream::{LiveActivity, PiStream, stream_lines};
+
+#[derive(Queueable)]
+pub struct Supervise {
+    pub id: String,
+}
+
+#[workflow]
+impl Supervise {
+    async fn handle(self, run: &Run) -> laravel::Result<()> {
+        run.step("dispatch", supervisor::dispatch(&self.id)).await
+    }
+}
 
 #[derive(Queueable)]
 pub struct Deliver {
@@ -66,14 +79,30 @@ impl ResumeReview {
 #[workflow]
 impl Deliver {
     async fn handle(self, run: &Run) -> laravel::Result<()> {
-        let node = if run.step("recheck", is_recheck(&self.id)).await? {
-            "checks"
-        } else {
-            "intake"
-        }
-        .to_owned();
-        drive(run, &self.id, 0, node).await
+        deliver(run, &self.id).await
     }
+}
+
+#[derive(Queueable)]
+pub struct SupervisedFeature {
+    pub id: String,
+}
+
+#[workflow]
+impl SupervisedFeature {
+    async fn handle(self, run: &Run) -> laravel::Result<()> {
+        deliver(run, &self.id).await?;
+        run.step("coordinate", supervisor::settle(&self.id)).await
+    }
+}
+
+async fn deliver(run: &Run, id: &str) -> laravel::Result<()> {
+    let node = if run.step("recheck", is_recheck(id)).await? {
+        "checks"
+    } else {
+        "intake"
+    };
+    drive(run, id, 0, node.to_owned()).await
 }
 
 async fn drive(run: &Run, id: &str, start: usize, mut node: String) -> laravel::Result<()> {
@@ -695,6 +724,10 @@ fn recheck_child(parent: &mut Value) -> Option<Value> {
         "_blocker_limit":parent["_blocker_limit"],"_blocker_count":parent["_blocker_count"],"_plan":parent["_plan"],
         "step_count":0,"steps":[],"approvals":[],"artifacts":[],"feedback":[],
         "events":[{"id":1,"kind":"run.started","node_id":null,"step_id":null,"data":action,"created_at":now}]});
+    if parent["supervisor_id"].is_string() {
+        child["supervisor_id"] = parent["supervisor_id"].clone();
+        child["_supervisor_target"] = parent["_supervisor_target"].clone();
+    }
     child["inputs"]["_sdlc_feature"]["god_attempts"] = json!(attempts + 1);
     child["inputs"]["_sdlc_feature"]["god_last_failure"] = json!(signature);
     let events = parent["events"].as_array_mut()?;
@@ -702,7 +735,7 @@ fn recheck_child(parent: &mut Value) -> Option<Value> {
     Some(child)
 }
 
-async fn save_recovery(before: &Value, parent: &Value, child: &Value) -> laravel::Result<()> {
+pub(crate) async fn save_recovery(before: &Value, parent: &Value, child: &Value) -> laravel::Result<()> {
     let source = before["id"].as_str().unwrap();
     let old = before.to_string();
     let updated = parent.to_string();
@@ -719,13 +752,20 @@ async fn save_recovery(before: &Value, parent: &Value, child: &Value) -> laravel
         if count != 1 {
             return Err(std::io::Error::other("Recovery conflict").into());
         }
+        if before["supervisor_id"].is_string() {
+            supervisor::transfer(before, child).await?;
+        }
         db::query!(
             tx,
             "INSERT INTO kata_runs (id,created_at,updated_at,payload) VALUES ({id},{now},{now},{payload})"
         )
         .insert()
         .await?;
-        Deliver { id: id.to_owned() }.start().await?;
+        if child["supervisor_id"].is_string() {
+            SupervisedFeature { id: id.to_owned() }.start().await?;
+        } else {
+            Deliver { id: id.to_owned() }.start().await?;
+        }
         Ok(())
     })
     .await?;
@@ -1177,189 +1217,12 @@ fn cleanup_agent_workspace(record: &Value) {
 }
 
 #[cfg(test)]
-mod model_tests {
-    use super::*;
-
-    #[test]
-    fn native_timeout_defaults_and_overrides_are_scoped_per_invocation() {
-        let config = json!({"implementation_timeout_seconds": 1800});
-        let implementation = json!({"node":"implement"});
-        let default = native_runner_command(&json!({}), &implementation).unwrap();
-        assert_eq!(default.get_program(), "timeout");
-        assert!(default.get_args().eq(["-k", "5", "1200"]));
-        let configured = native_runner_command(&config, &implementation).unwrap();
-        assert!(configured.get_args().eq(["-k", "5", "1800"]));
-
-        for node in [
-            "plan",
-            "repair",
-            "reproduce",
-            "acceptance",
-            "maintainability",
-            "supervisor",
-            "suggest",
-        ] {
-            let command = native_runner_command(&config, &json!({"node":node})).unwrap();
-            assert!(command.get_args().eq(["-k", "5", "600"]), "{node}");
-        }
-        for node in ["plan", "implement", "acceptance", "repair"] {
-            let request = json!({"node":node,"runner_timeout_seconds":2700});
-            let command = native_runner_command(&config, &request).unwrap();
-            assert!(command.get_args().eq(["-k", "5", "2700"]), "{node}");
-        }
-    }
-
-    #[test]
-    fn timeouts_are_bounded_integer_seconds() {
-        assert_eq!(runner_timeout(&Value::Null), Ok(None));
-        assert_eq!(runner_timeout(&json!(1)), Ok(Some(1)));
-        assert_eq!(runner_timeout(&json!(3600)), Ok(Some(3600)));
-        for invalid in [json!(0), json!(-1), json!(3601), json!(1.5), json!("60"), json!(false)] {
-            assert!(runner_timeout(&invalid).is_err());
-            let config = json!({"implementation_timeout_seconds":invalid});
-            assert!(native_runner_command(&config, &json!({"node":"implement"})).is_err());
-        }
-    }
-
-    #[test]
-    fn role_defaults_and_overrides_include_effort() {
-        let config = json!({"models":{
-            "plan":{"model":"astra","effort":"medium"},
-            "implement":{"model":"sol","effort":"high"},
-            "repair":"astra"
-        }});
-        assert_eq!(
-            pi_model(&config, &json!({"model":null}), "implement").unwrap(),
-            ("sol", Some("high"))
-        );
-        assert_eq!(
-            pi_model(&config, &json!({"model":null}), "repair").unwrap(),
-            ("astra", None)
-        );
-        assert_eq!(
-            pi_model(&config, &json!({"model":null}), "supervisor").unwrap(),
-            ("astra", Some("medium"))
-        );
-        assert_eq!(
-            pi_model(&config, &json!({"model":null}), "reproduce").unwrap(),
-            ("sol", Some("high"))
-        );
-        assert_eq!(
-            pi_model(&config, &json!({"model":{"model":"other","effort":"low"}}), "implement").unwrap(),
-            ("other", Some("low"))
-        );
-    }
-}
+#[path = "../../tests/unit/delivery_models.rs"]
+mod model_tests;
 
 #[cfg(test)]
-mod checkout_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "runs all registered checks in separate offline Docker containers"]
-    fn verify_registered_revision() {
-        let registry = source("SDLC_FEATURE_PROJECTS").ok().unwrap();
-        let project = &registry["kata-self"];
-        let repo = Path::new(project["checkout"].as_str().unwrap());
-        let revision = std::env::var("KATA_VERIFY_REVISION").unwrap();
-        assert_eq!(revision.len(), 40);
-        assert!(revision.bytes().all(|b| b.is_ascii_hexdigit()));
-        let scratch = Scratch::create(repo, &revision).unwrap();
-        let contract = contract(&scratch.0, &revision, project).unwrap();
-        let export = scratch.0.join(".git/export");
-        fs::create_dir(&export).unwrap();
-        git(&scratch.0, &["checkout-index", "--all", "--prefix=.git/export/"], None).unwrap();
-        let mut failures = Vec::new();
-        for check in array(&project["checks"])
-            .unwrap()
-            .iter()
-            .chain(array(&contract["checks"]["candidate_only"]).unwrap())
-        {
-            let argv = array(&check["argv"])
-                .unwrap()
-                .iter()
-                .map(|v| text(v).unwrap())
-                .collect::<Vec<_>>();
-            let result = crate::repository::timed_check(
-                text(&project["check_image"]).unwrap(),
-                &export,
-                &argv,
-                131072,
-                check["timeout"].as_u64().unwrap_or(600),
-            );
-            println!(
-                "{revision} {}: {}",
-                check["name"],
-                if result.is_ok() { "pass" } else { "fail" }
-            );
-            if let Err(error) = result {
-                failures.push((
-                    check["name"].clone(),
-                    error
-                        .chars()
-                        .rev()
-                        .take(1500)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<String>(),
-                ));
-            }
-        }
-        assert!(failures.is_empty(), "{failures:?}");
-    }
-
-    #[test]
-    #[ignore = "requires the configured kata-self jj workspace and local Docker image"]
-    fn registered_jj_base_can_be_exported_and_checked() {
-        let registry = source("SDLC_FEATURE_PROJECTS").ok().unwrap();
-        let project = &registry["kata-self"];
-        let repo = Path::new(project["checkout"].as_str().unwrap());
-        assert_eq!(project["base_branch"], "jj:@-");
-        let base = base_revision(repo, "jj:@-").unwrap();
-        let policy = contract(repo, &base, project).unwrap();
-        let scratch = Scratch::create(repo, &base).unwrap();
-        assert_eq!(git(&scratch.0, &["rev-parse", "HEAD"], None).unwrap().trim(), base);
-        assert_eq!(contract(&scratch.0, &base, project).unwrap(), policy);
-        let export = scratch.0.join(".git/export");
-        fs::create_dir(&export).unwrap();
-        git(&scratch.0, &["checkout-index", "--all", "--prefix=.git/export/"], None).unwrap();
-        assert!(export.join(".kata/project.json").is_file());
-        crate::repository::timed_check(
-            project["check_image"].as_str().unwrap(), &export,
-            &["sh", "-exc", "test -f .kata/project.json && test ! -e .jj && test ! -e .git && ! touch /source/probe && touch ./probe"],
-            8192, 30,
-        ).unwrap();
-        let mut commands = CommandContainer::start(&scratch.0, project["check_image"].as_str().unwrap()).unwrap();
-        let name = commands.0.clone();
-        let status = Command::new("docker")
-            .args([
-                "exec",
-                &name,
-                "sh",
-                "-exc",
-                "test -f .kata/project.json && test ! -e .git && test ! -e .jj && echo test > probe",
-            ])
-            .status()
-            .unwrap();
-        commands.remove().unwrap();
-        assert!(status.success());
-        assert!(
-            !Command::new("docker")
-                .args(["inspect", &name])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        git(&scratch.0, &["--work-tree=.git/kata-command", "add", "-A"], None).unwrap();
-        assert_eq!(
-            git(&scratch.0, &["diff", "--cached", "--name-only"], None).unwrap(),
-            "probe\n"
-        );
-        assert_eq!(base_revision(repo, "jj:@-").unwrap(), base);
-    }
-}
+#[path = "../../tests/e2e/registered_checkout.rs"]
+mod checkout_tests;
 
 fn bounded(mut command: Command, input: Vec<u8>) -> Result<Vec<u8>> {
     use std::io::Seek;
@@ -1863,7 +1726,7 @@ pub(crate) fn revalidate(record: &Value, need_candidate: bool) -> Result<()> {
     Ok(())
 }
 
-fn context(record: &Value) -> Result<(Value, Value)> {
+pub(crate) fn context(record: &Value) -> Result<(Value, Value)> {
     let projects = source("SDLC_FEATURE_PROJECTS").map_err(|_| "Registry unavailable")?;
     let config = source("KATA_DISCOVERY_CONFIG").map_err(|_| "Discovery unavailable")?;
     let input = &record["inputs"]["_sdlc_feature"];
@@ -2181,6 +2044,9 @@ fn execute(record: &mut Value, node: &str, live: &LiveActivity) -> Result<Value>
         "bugfix":input["bugfix"],"plan":record["_plan"],"patch":record["_patch"],"candidate":record["candidate"],"execution":input["execution"],
         "checks":record["checks"],
         "previous_patch":record["_previous_patch"],"repair_instructions":input["repair_instructions"],"failure":record["_last_failure"],"contract":contract});
+    if record["supervisor_id"].is_string() {
+        request["supervision"] = input["supervision"].clone();
+    }
     if let Some(seconds) = input["runner_timeout_seconds"].as_u64() {
         request["runner_timeout_seconds"] = json!(seconds);
     }
@@ -2656,12 +2522,18 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
                     ],
                     None,
                 )?;
+                if record["supervisor_id"].is_string() {
+                    supervisor::check_git_target(record, repo, base)?;
+                }
                 record["_effect_started"] = json!(true);
                 git(
                     repo,
                     &["merge", "--ff-only", "--no-overwrite-ignore", head.trim()],
                     None,
                 )?;
+                if record["supervisor_id"].is_string() {
+                    supervisor::check_git_target(record, repo, head.trim())?;
+                }
                 record["commit"] = json!(head.trim());
             } else {
                 git(repo, &["apply", "--check", "--index", "-"], Some(&changes))?;

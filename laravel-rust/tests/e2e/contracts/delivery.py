@@ -698,7 +698,7 @@ with pathlib.Path({str(editor_log)!r}).open('a') as log:
     )
     config = Path(env["KATA_DISCOVERY_CONFIG"])
     discovery = json.loads(config.read_text())
-    guard = Path(__file__).resolve().parents[1] / "scripts" / "claude_guard.py"
+    guard = Path(__file__).resolve().parents[3] / "scripts" / "claude_guard.py"
     assert guard.is_file()
 
     def guard_check(event, write, expected):
@@ -1629,6 +1629,8 @@ def exercise(root):
                     run_id,
                 ),
             )
+    # The stop deadline measures one implementation, not the preceding queue backlog.
+    work()
     with server(env):
         active_path = (
             "/api/runs/"
@@ -1641,10 +1643,13 @@ def exercise(root):
             worker = pool.submit(work)
             try:
                 for _ in range(6000):
-                    if (root / "started").exists() or worker.done():
+                    if (root / "started").exists():
                         break
+                    if worker.done():
+                        worker.result()
+                        raise AssertionError("Worker exited before implementation started")
                     time.sleep(0.02)
-                assert (root / "started").exists()
+                assert (root / "started").exists(), "Implementation did not signal readiness"
                 if env["DB_CONNECTION"] == "sqlite":
                     with sqlite3.connect(root / "test.sqlite") as db:
                         checkpoint = json.loads(

@@ -442,7 +442,7 @@ pub async fn read(Params((id, change)): Params<(String, String)>) -> Response {
         .into_response()
 }
 
-pub(crate) fn selected(project: &Path, selection: &Value, limit: usize) -> Result<Value, Response> {
+fn selection_source(project: &Path, selection: &Value) -> Result<Value, Response> {
     let invalid = || fail(422, "Invalid OpenSpec selection");
     let change = selection["change"].as_str().ok_or_else(invalid)?;
     let data = if let Some(markdown) = selection["markdown"].as_str() {
@@ -460,6 +460,26 @@ pub(crate) fn selected(project: &Path, selection: &Value, limit: usize) -> Resul
     if selection["digest"] != data["digest"] {
         return Err(fail(409, "OpenSpec changed. Refresh selection."));
     }
+    Ok(data)
+}
+
+pub(crate) fn entire(project: &Path, selection: &Value) -> Result<Value, Response> {
+    let data = selection_source(project, selection)?;
+    let ids = data["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].clone())
+        .collect::<Vec<_>>();
+    if ids.is_empty() || selection["requirements"] != json!(ids) {
+        return Err(fail(422, "Supervisor requires every requirement in preview order"));
+    }
+    Ok(data)
+}
+
+pub(crate) fn selected(project: &Path, selection: &Value, limit: usize) -> Result<Value, Response> {
+    let invalid = || fail(422, "Invalid OpenSpec selection");
+    let data = selection_source(project, selection)?;
     let ids = selection["requirements"].as_array().ok_or_else(invalid)?;
     if ids.is_empty() || ids.len() > limit {
         return Err(invalid());
@@ -480,7 +500,7 @@ pub(crate) fn selected(project: &Path, selection: &Value, limit: usize) -> Resul
         names.push(item["name"].as_str().ok_or_else(invalid)?);
         acceptance.push(&item["markdown"]);
     }
-    Ok(json!({"title":names.join(", "), "brief":change, "acceptance":acceptance, "source":data["source"]}))
+    Ok(json!({"title":names.join(", "), "brief":selection["change"], "acceptance":acceptance, "source":data["source"]}))
 }
 
 pub async fn preview(request: Request) -> Response {

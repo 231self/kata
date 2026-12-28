@@ -10,6 +10,8 @@ use super::api::{fail, source, valid_project_entry};
 use crate::workflows::delivery;
 use crate::workflows::demo;
 
+pub(crate) mod supervisor;
+
 #[laravel::query]
 pub struct LimitQuery {
     limit: Option<i64>,
@@ -243,7 +245,7 @@ pub async fn start_feature(request: Request) -> Response {
     let Ok(payload) = request.parse::<Value>() else {
         return fail(422, "invalid JSON");
     };
-    launch_feature(payload, None).await
+    launch_feature(payload, None, false).await
 }
 
 fn legacy_policy_matches(project: &Value, input: &Value) -> bool {
@@ -294,7 +296,7 @@ fn legacy_policy_matches(project: &Value, input: &Value) -> bool {
     serde_json::to_vec(&policy).is_ok_and(|bytes| input["project_fingerprint"] == delivery::digest(bytes))
 }
 
-async fn launch_feature(payload: Value, retry: Option<(&Value, &str, &str)>) -> Response {
+async fn launch_feature(payload: Value, retry: Option<(&Value, &str, &str)>, supervised: bool) -> Response {
     let Some(project_id) = payload.get("project").and_then(Value::as_str) else {
         return fail(422, "project is required");
     };
@@ -410,11 +412,30 @@ async fn launch_feature(payload: Value, retry: Option<(&Value, &str, &str)>) -> 
             }
         }
     }
+    let scope = if supervised {
+        if branch == "jj:@" || project["_workspace"] == true || project["checks"].as_array().is_none_or(Vec::is_empty) {
+            return fail(
+                422,
+                "Select a registered project with baseline checks and a commit-capable base",
+            );
+        }
+        let snapshot = match super::openspec::entire(&checkout, &payload["openspec"]) {
+            Ok(data) => data,
+            Err(response) => return response,
+        };
+        Some(snapshot)
+    } else {
+        None
+    };
+    let mut selection = payload["openspec"].clone();
+    if supervised {
+        selection["requirements"] = json!([selection["requirements"][0]]);
+    }
     let spec = match (payload.get("spec"), payload.get("openspec")) {
         (Some(s), None) if s.is_object() && s.get("source").is_none() => s.clone(),
-        (None, Some(s)) => match super::openspec::selected(
+        (None, Some(_)) => match super::openspec::selected(
             &checkout,
-            s,
+            &selection,
             contract["slicing"]["requirements_per_run"].as_u64().unwrap_or_default() as usize,
         ) {
             Ok(s) => s,
@@ -497,6 +518,9 @@ async fn launch_feature(payload: Value, retry: Option<(&Value, &str, &str)>) -> 
         document["lineage"] = json!({"kind":"retry","source_run":parent["id"]});
         document["events"][0]["data"] = json!({"continuation":"retry","source_run":parent["id"]});
     }
+    if let Some(snapshot) = scope {
+        return supervisor::launch(document, snapshot).await;
+    }
     if let Err(response) = enqueue(&document).await {
         return response;
     }
@@ -531,6 +555,8 @@ async fn enqueue(document: &Value) -> Result<(), Response> {
             }
             .start()
             .await?;
+        } else if document["mode"] == "supervisor" {
+            delivery::Supervise { id: id.to_owned() }.start().await?;
         } else {
             delivery::Deliver { id: id.to_owned() }.start().await?;
         }
@@ -941,6 +967,10 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
     let Ok(payload) = request.parse::<Value>() else {
         return fail(422, "invalid JSON");
     };
+    decide(run_id, approval_id, payload, None).await
+}
+
+async fn decide(run_id: String, approval_id: String, payload: Value, owner: Option<&Value>) -> Response {
     let Some(approved) = payload.get("approved").and_then(Value::as_bool) else {
         return fail(422, "approved must be a boolean");
     };
@@ -963,6 +993,9 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
     let now = iso_now();
     let original = record.clone();
     let mut expected = original.clone();
+    if owner.is_none() && (actor.starts_with("kata-supervisor:") || original["supervisor_id"].is_string()) {
+        return fail(409, "Supervisor decisions belong to the active Supervisor only");
+    }
     let is_demo = original["mode"] == "demo";
     let decision = !is_demo && original["status"] == "needs_decision";
     if original["_legacy"] == true {
@@ -1068,6 +1101,11 @@ pub async fn decide_approval(Params((run_id, approval_id)): Params<(String, Stri
             Ok(lock) => lock,
             Err(e) => return e,
         };
+        if let Some(parent) = owner
+            && (handoff != Some("commit") || !supervisor::authorized(parent, &original).await)
+        {
+            return fail(409, "Supervisor no longer owns this candidate");
+        }
         let Ok(worker_lock) = lock.try_clone() else {
             return fail(503, "Cannot secure handoff");
         };
@@ -1157,6 +1195,9 @@ pub async fn provide_input(Params(run_id): Params<String>, request: Request) -> 
     }) else {
         return fail(404, "Unknown run");
     };
+    if record["supervisor_id"].is_string() {
+        return fail(409, "A new spec handoff is required for changed scope");
+    }
     let pending = record.get("input_request").filter(|v| v.is_object()).cloned();
     if record["_legacy"] == true
         || record["status"] != "needs_human_input"
@@ -1254,11 +1295,23 @@ fn finish_event(record: &mut Value) {
 }
 
 pub async fn stop(Params(run_id): Params<String>) -> Response {
+    stop_run(run_id).await
+}
+
+async fn stop_run(run_id: String) -> Response {
     let Some(mut record) = (match document(&run_id).await {
         Ok(value) => value,
         Err(response) => return response,
     }) else {
         return fail(404, "Unknown run");
+    };
+    let _lock = if record["mode"] == "supervisor" {
+        match handoff_lock() {
+            Ok(lock) => Some(lock),
+            Err(e) => return e,
+        }
+    } else {
+        None
     };
     let before = record.clone();
     let status = record["status"].as_str().unwrap_or_default();
@@ -1279,6 +1332,14 @@ pub async fn stop(Params(run_id): Params<String>) -> Response {
         }
         return (StatusCode::ACCEPTED, Json(json!({"status":"stopping"}))).into_response();
     }
+    if record["mode"] == "supervisor" {
+        if let Some(items) = record["plan"].as_array_mut() {
+            for item in items.iter_mut().filter(|row| row["status"] != "succeeded") {
+                item["status"] = json!("stopped");
+            }
+        }
+        record["active_child"] = Value::Null;
+    }
     record["status"] = json!("stopped");
     record["updated_at"] = json!(now);
     record["input_request"] = Value::Null;
@@ -1295,6 +1356,11 @@ pub async fn stop(Params(run_id): Params<String>) -> Response {
     if let Err(response) = delivery::replace(&before, &record).await {
         return response;
     }
+    if record["mode"] == "supervisor"
+        && let Some(id) = before["active_child"].as_str()
+    {
+        let _ = Box::pin(stop_run(id.to_owned())).await;
+    }
     (StatusCode::ACCEPTED, Json(json!({"status": "stopped"}))).into_response()
 }
 
@@ -1308,6 +1374,9 @@ pub async fn delete(Params(run_id): Params<String>) -> Response {
     let status = record["status"].as_str().unwrap_or_default();
     if !matches!(status, "succeeded" | "failed" | "stopped" | "rejected" | "completed") {
         return fail(409, "Only a finished run can be deleted from history");
+    }
+    if supervisor::in_use(&record).await {
+        return fail(409, "This run is evidence for an active Supervisor");
     }
     let before = record.clone();
     record["status"] = json!("deleted");
@@ -1390,6 +1459,12 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
     }) else {
         return fail(404, "Unknown run");
     };
+    if source["supervisor_id"].is_string() {
+        return fail(
+            409,
+            "Start a new spec handoff, not an independent continuation of a supervised requirement",
+        );
+    }
     if source["_uncertain_handoff"] == true {
         return fail(409, "Inspect the destination and start a new run");
     }
@@ -1449,7 +1524,7 @@ async fn continuation(run_id: &str, payload: &Value, kind: &str) -> Response {
         } else {
             launch["spec"] = input["spec"].clone();
         }
-        return launch_feature(launch, Some((&source, &id, &fingerprint))).await;
+        return launch_feature(launch, Some((&source, &id, &fingerprint)), false).await;
     }
     if let Err(e) = delivery::revalidate(&source, kind == "proceed") {
         return fail(409, e);
@@ -1623,6 +1698,9 @@ async fn retry_interrupted(run_id: &str, step: &Value) -> Response {
         Ok(None) => return fail(404, "Unknown run"),
         Err(e) => return e,
     };
+    if record["supervisor_id"].is_string() {
+        return fail(409, "A supervised step cannot be replayed independently");
+    }
     let active = &record["_interrupted_runner"];
     let node = active["node"].as_str().unwrap_or_default().to_owned();
     let start = record["steps"].as_array().map_or(0, Vec::len);
@@ -1742,7 +1820,9 @@ pub async fn bulk_delete(request: Request) -> Response {
             continue;
         };
         let status = record["status"].as_str().unwrap_or_default();
-        if matches!(status, "succeeded" | "failed" | "stopped" | "rejected" | "completed") {
+        if matches!(status, "succeeded" | "failed" | "stopped" | "rejected" | "completed")
+            && !supervisor::in_use(&record).await
+        {
             let before = record.clone();
             record["status"] = json!("deleted");
             record["updated_at"] = json!(iso_now());

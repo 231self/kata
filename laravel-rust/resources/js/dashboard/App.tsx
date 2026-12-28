@@ -35,7 +35,7 @@ export function App() {
   const [editingFlow, setEditingFlow] = useState(false);
   const [flowPreview, setFlowPreview] = useState<WorkflowGraph>();
   const [featureError, setFeatureError] = useState<string | null>(null);
-  const [graphId, setGraphId] = useState("");
+  const [selectedGraphId, setGraphId] = useState("");
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [history, setHistory] = useState<RunHistoryEntry[]>([]);
@@ -136,7 +136,10 @@ export function App() {
   }, [runId, refresh]);
 
   const current = snapshot?.run.id === runId ? snapshot : undefined;
-  const launchGraph = graphs.find(({ id }) => id === graphId);
+  const graphId = current?.run.graph.id ?? selectedGraphId;
+  const supervisor = graphId === "spec-supervisor";
+  const hasSupervisor = graphs.some(({ id }) => id === "feature-bootstrap");
+  const launchGraph = graphs.find(({ id }) => id === (supervisor ? "feature-bootstrap" : graphId));
   const graph = current?.run.graph ?? flowPreview ?? launchGraph;
   const featureWorkflow = isFeatureFlow(launchGraph);
   const bugfixFlow = launchGraph?.id === "feature-bugfix";
@@ -148,7 +151,7 @@ export function App() {
   const plannerAvailable = planners.includes("magenticbrain") &&
     Object.values(launchGraph?.nodes ?? {}).some(({ handler }) => handler === "plan");
   const runModel = current?.run.inputs?._sdlc_planner?.model;
-  const godMode = !!current?.run.inputs?._sdlc_feature?.god_mode;
+  const godMode = !current?.run.supervisor_id && current?.run.mode !== "supervisor" && !!current?.run.inputs?._sdlc_feature?.god_mode;
   const godModeLabel = current?.run.inputs?._sdlc_feature?.super_god_mode ? "Super God Mode" : "God mode";
   const godAttempts = current?.run.inputs?._sdlc_feature?.god_attempts ?? 0;
   const godRecovery = [...(current?.events ?? [])].reverse().find(({ kind }) => kind === "god_mode.recovery")?.data;
@@ -156,11 +159,6 @@ export function App() {
   const state = useMemo(() => graph ? summarizeGraph(graph, current?.events ?? []) : null, [graph, current?.events]);
   const waiting = current?.approvals.filter(({ status }) => status === "pending").length ?? 0;
   const completedApprovals = current?.approvals.filter(({ status }) => status === "approved").length ?? 0;
-  const viewedGraph = current?.run.graph.id;
-
-  useEffect(() => {
-    if (viewedGraph) setGraphId(viewedGraph);
-  }, [viewedGraph]);
 
   function selectRun(id: string | null) {
     setEditingFlow(false);
@@ -222,7 +220,7 @@ export function App() {
   }
 
   const status = current?.run.status;
-  const failedFeature = current?.run.mode === "feature" && status === "failed" ? current : undefined;
+  const failedFeature = current?.run.mode === "feature" && !current.run.supervisor_id && status === "failed" ? current : undefined;
   const failedInput = failedFeature?.run.inputs?._sdlc_feature;
   const canStop = !!status && ["queued", "running", "needs_decision", "needs_human_input", "waiting_approval"].includes(status);
   const discarded = current?.events.some(({ kind }) => kind === "run.changes_discarded");
@@ -274,11 +272,12 @@ export function App() {
             </div>
           </div>
           <div className="run-controls">
-            {graphs.length > 1 && <label><span>Workflow</span><select value={graphId} onChange={(event) => {
+            {(graphs.length > 1 || hasSupervisor) && <label><span>Workflow</span><select value={graphId} onChange={(event) => {
               setGraphId(event.target.value);
               selectRun(null);
             }}>
               {graphs.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
+              {hasSupervisor && <option value="spec-supervisor">Supervisor · entire OpenSpec</option>}
             </select></label>}
             {runs.length > 0 && <button className="button history-button" type="button"
               aria-haspopup="dialog" onClick={() => setHistoryOpen(true)}>
@@ -301,8 +300,8 @@ export function App() {
             {bugfix && status === "succeeded" && <button className="button primary" type="button" disabled={!!runAction}
               onClick={() => void resumeBugfixParent()}>{runAction === "resume-parent" ? "Resuming…" : "Resume parent with this fix"}</button>}
             {featureWorkflow ? (runId ?
-              <button className="button primary" type="button" onClick={() => selectRun(null)}>New feature</button> :
-              !bugfixFlow && <button className="button quiet-button" type="button" disabled={editingFlow}
+              <button className="button primary" type="button" onClick={() => { setGraphId(graphId); selectRun(null); }}>{supervisor ? "New Supervisor" : "New feature"}</button> :
+              !bugfixFlow && !supervisor && <button className="button quiet-button" type="button" disabled={editingFlow}
                 onClick={() => setEditingFlow(true)}><GitBranch size={15} />{launchGraph?.id === "feature-bootstrap" ? "Create flow" : "Edit flow"}</button>) :
               <button className="button primary" type="button" onClick={() => void launch()}
                 disabled={starting || !graphId}><Play size={15} fill="currentColor" />{starting ? "Starting…" : mode === "demo" ? "Run demo" : "Run Codex"}</button>}
@@ -313,6 +312,17 @@ export function App() {
             {networkError && <button type="button" onClick={() => setReload((value) => value + 1)}>Retry connection</button>}
           </div>
         )}
+        {current?.run.supervisor_id && <button type="button" className="button quiet-button"
+          onClick={() => selectRun(current.run.supervisor_id!)}>View Supervisor · automatic local handoff</button>}
+        {current?.run.mode === "supervisor" && current.run.plan && <section className="feature-intake" aria-label="Supervisor progress">
+          <h2>Supervisor · {current.run.step_count} of {current.run.plan.length} committed</h2>
+          <p className="feature-note">Open a requirement to inspect its checks, reviews, repairs and decision. Stopping does not undo commits.</p>
+          <ol className="supervisor-plan">{current.run.plan.map((item) => <li key={item.id}>
+            {item.run_id ? <button className="button quiet-button" type="button" onClick={() => selectRun(item.run_id!)}>
+              {item.name}<ArrowUpRight size={14} /></button> : <span>{item.name}</span>}
+            <span>{item.commit ? <code>{item.commit.slice(0, 12)}</code> : runLabels[item.status]}</span>
+          </li>)}</ol>
+        </section>}
         {failedFeature && <FeatureRecovery key={failedFeature.run.id} snapshot={failedFeature} runners={runners}
           onRetry={(id) => { selectRun(id); setRefresh((value) => value + 1); }} onInspect={(node) => {
             setSelected(node);
@@ -332,7 +342,7 @@ export function App() {
             setRecoveryDraft({ project: failedInput.project, spec: failedInput.spec,
               runIn: failedInput.run_in ?? (failedInput.workspace_dir ? "configured" : "managed") });
           } : undefined} />}
-        {status === "stopped" && <section className="stop-run-panel" aria-label="Stopped run changes">
+        {status === "stopped" && current?.run.mode !== "supervisor" && <section className="stop-run-panel" aria-label="Stopped run changes">
           {discarded ? <p role="status">This run’s local changes were deleted. Run history was kept.</p> : keptRun === runId ?
             <><p role="status">This run’s local changes were kept.</p>
               <button className="button" type="button" onClick={() => setKeptRun(null)}>Review cleanup options</button></> :
@@ -355,7 +365,7 @@ export function App() {
           }} />}
         {bugfixFlow && !runId && <p className="feature-note">To launch Bugfix, open a failed feature run with a saved candidate and choose <strong>Start a focused Bugfix</strong> in recovery.</p>}
         {featureWorkflow && !bugfixFlow && launchGraph && !runId && <div hidden={editingFlow}>
-          <FeatureIntake projects={featureProjects} runners={runners} runner={featureRunner} onRunner={setFeatureRunner}
+          <FeatureIntake key={graphId} supervisor={supervisor} projects={featureProjects} runners={runners} runner={featureRunner} onRunner={setFeatureRunner}
             nodeModels={nodeModels} onNodeModels={(models) => setModelDrafts((current) => ({ ...current, [modelKey]: models }))}
             roots={workspaceRoots} initialDraft={recoveryDraft}
             flow={launchGraph} error={featureError} onProject={(project) => {
@@ -368,7 +378,7 @@ export function App() {
               hint={status === "succeeded" ? "Run complete · nodes visited" : "Completed among nodes visited so far"} />
             <Metric icon={RotateCcw} label="Feedback loops" value={state.feedback} hint="Corrections and follow-ups" />
             <Metric icon={Box} label="Artifacts" value={current?.artifacts.length ?? 0} hint="Traceable workflow evidence" />
-            <Metric icon={LockKeyhole} label="Approvals" value={completedApprovals} hint={waiting ? `${waiting} decision pending` : displayedFeature ? "Outcomes accepted" : "Release gates approved"} />
+            <Metric icon={LockKeyhole} label="Approvals" value={current?.run.mode === "supervisor" ? current.run.step_count : completedApprovals} hint={waiting ? `${waiting} decision pending` : current?.run.mode === "supervisor" ? "Verified local commits" : displayedFeature ? "Outcomes accepted" : "Release gates approved"} />
             <TokenUsage run={current?.run} refresh={refresh} />
           </section>
           <div className="workspace">
@@ -420,6 +430,7 @@ export function App() {
           setHistory((items) => items.filter(({ id }) => !removed.has(id)));
           setRuns((items) => items.filter(({ id }) => !removed.has(id)));
           if (runId && removed.has(runId)) {
+            setGraphId(graphId);
             setRunId(null);
             setSnapshot(undefined);
             setSelected(null);

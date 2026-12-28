@@ -14,11 +14,13 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 - `src/events/` & `src/listeners/` — Application events and listeners.
 - `database/migrations/` — Database migrations.
 - `resources/js/pages/` — Inertia React page components.
-- `tests/` — Feature and direct component tests (`#[laravel::test]`).
+- `tests/unit/` — Rust unit tests, including private-module tests linked with `#[cfg(test)]` and `#[path]`.
+- `tests/e2e/` — Laravel HTTP, persistence and worker integration tests, contract fixtures and process-level tests.
+- `tests/browser/` — Playwright dashboard tests. Keep test implementations under these three directories.
 
 ## Version and releases
 
-- Current Kata version: `0.6.3` (`laravel-rust/Cargo.toml`, package and binary `kata`).
+- Current Kata version: `0.7.0` (`laravel-rust/Cargo.toml`, package and binary `kata`).
 - For each release, bump the package version in `laravel-rust/Cargo.toml` and the matching `kata` entry in `laravel-rust/Cargo.lock`.
 - Kata is distributed as source and built locally; there is no GitHub release build workflow or prebuilt archive. Build the frontend before Rust with `npm run build` because `public/build/` and `resources/views/` are embedded into the `kata` binary at compile time.
 
