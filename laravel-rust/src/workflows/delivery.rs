@@ -24,12 +24,25 @@ mod claude;
 mod claude_review;
 mod decision;
 pub(crate) mod graph;
-mod jj;
+pub(crate) mod jj;
 mod review;
 mod runner_stream;
 mod slice;
 
+use crate::routes::runs::supervisor;
 use runner_stream::{LiveActivity, PiStream, stream_lines};
+
+#[derive(Queueable)]
+pub struct Supervise {
+    pub id: String,
+}
+
+#[workflow]
+impl Supervise {
+    async fn handle(self, run: &Run) -> laravel::Result<()> {
+        run.step("dispatch", supervisor::dispatch(&self.id)).await
+    }
+}
 
 #[derive(Queueable)]
 pub struct Deliver {
@@ -66,14 +79,30 @@ impl ResumeReview {
 #[workflow]
 impl Deliver {
     async fn handle(self, run: &Run) -> laravel::Result<()> {
-        let node = if run.step("recheck", is_recheck(&self.id)).await? {
-            "checks"
-        } else {
-            "intake"
-        }
-        .to_owned();
-        drive(run, &self.id, 0, node).await
+        deliver(run, &self.id).await
     }
+}
+
+#[derive(Queueable)]
+pub struct SupervisedFeature {
+    pub id: String,
+}
+
+#[workflow]
+impl SupervisedFeature {
+    async fn handle(self, run: &Run) -> laravel::Result<()> {
+        deliver(run, &self.id).await?;
+        run.step("coordinate", supervisor::settle(&self.id)).await
+    }
+}
+
+async fn deliver(run: &Run, id: &str) -> laravel::Result<()> {
+    let node = if run.step("recheck", is_recheck(id)).await? {
+        "checks"
+    } else {
+        "intake"
+    };
+    drive(run, id, 0, node.to_owned()).await
 }
 
 async fn drive(run: &Run, id: &str, start: usize, mut node: String) -> laravel::Result<()> {
@@ -695,6 +724,10 @@ fn recheck_child(parent: &mut Value) -> Option<Value> {
         "_blocker_limit":parent["_blocker_limit"],"_blocker_count":parent["_blocker_count"],"_plan":parent["_plan"],
         "step_count":0,"steps":[],"approvals":[],"artifacts":[],"feedback":[],
         "events":[{"id":1,"kind":"run.started","node_id":null,"step_id":null,"data":action,"created_at":now}]});
+    if parent["supervisor_id"].is_string() {
+        child["supervisor_id"] = parent["supervisor_id"].clone();
+        child["_supervisor_target"] = parent["_supervisor_target"].clone();
+    }
     child["inputs"]["_sdlc_feature"]["god_attempts"] = json!(attempts + 1);
     child["inputs"]["_sdlc_feature"]["god_last_failure"] = json!(signature);
     let events = parent["events"].as_array_mut()?;
@@ -702,7 +735,7 @@ fn recheck_child(parent: &mut Value) -> Option<Value> {
     Some(child)
 }
 
-async fn save_recovery(before: &Value, parent: &Value, child: &Value) -> laravel::Result<()> {
+pub(crate) async fn save_recovery(before: &Value, parent: &Value, child: &Value) -> laravel::Result<()> {
     let source = before["id"].as_str().unwrap();
     let old = before.to_string();
     let updated = parent.to_string();
@@ -719,13 +752,20 @@ async fn save_recovery(before: &Value, parent: &Value, child: &Value) -> laravel
         if count != 1 {
             return Err(std::io::Error::other("Recovery conflict").into());
         }
+        if before["supervisor_id"].is_string() {
+            supervisor::transfer(before, child).await?;
+        }
         db::query!(
             tx,
             "INSERT INTO kata_runs (id,created_at,updated_at,payload) VALUES ({id},{now},{now},{payload})"
         )
         .insert()
         .await?;
-        Deliver { id: id.to_owned() }.start().await?;
+        if child["supervisor_id"].is_string() {
+            SupervisedFeature { id: id.to_owned() }.start().await?;
+        } else {
+            Deliver { id: id.to_owned() }.start().await?;
+        }
         Ok(())
     })
     .await?;
@@ -1796,7 +1836,7 @@ pub(crate) fn revalidate(record: &Value, need_candidate: bool) -> Result<()> {
     Ok(())
 }
 
-fn context(record: &Value) -> Result<(Value, Value)> {
+pub(crate) fn context(record: &Value) -> Result<(Value, Value)> {
     let projects = source("SDLC_FEATURE_PROJECTS").map_err(|_| "Registry unavailable")?;
     let config = source("KATA_DISCOVERY_CONFIG").map_err(|_| "Discovery unavailable")?;
     let input = &record["inputs"]["_sdlc_feature"];
@@ -2114,6 +2154,9 @@ fn execute(record: &mut Value, node: &str, live: &LiveActivity) -> Result<Value>
         "bugfix":input["bugfix"],"plan":record["_plan"],"patch":record["_patch"],"candidate":record["candidate"],"execution":input["execution"],
         "checks":record["checks"],
         "previous_patch":record["_previous_patch"],"repair_instructions":input["repair_instructions"],"failure":record["_last_failure"],"contract":contract});
+    if record["supervisor_id"].is_string() {
+        request["supervision"] = input["supervision"].clone();
+    }
     let native = native(runner);
     if node == "split_plan" {
         let mut retry = false;
@@ -2586,12 +2629,18 @@ pub(crate) fn handoff(record: &mut Value, kind: &str) -> Result<()> {
                     ],
                     None,
                 )?;
+                if record["supervisor_id"].is_string() {
+                    supervisor::check_git_target(record, repo, base)?;
+                }
                 record["_effect_started"] = json!(true);
                 git(
                     repo,
                     &["merge", "--ff-only", "--no-overwrite-ignore", head.trim()],
                     None,
                 )?;
+                if record["supervisor_id"].is_string() {
+                    supervisor::check_git_target(record, repo, head.trim())?;
+                }
                 record["commit"] = json!(head.trim());
             } else {
                 git(repo, &["apply", "--check", "--index", "-"], Some(&changes))?;

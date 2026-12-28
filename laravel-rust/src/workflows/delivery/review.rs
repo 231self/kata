@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const INSTRUCTION: &str = r#"Independently inspect the actual files and patch for the assigned focus. Check every acceptance criterion and recorded decision.
+pub(super) const INSTRUCTION: &str = r#"Independently inspect the actual files and patch for the assigned focus. Check every acceptance criterion and recorded decision. If supervision.regression_requirements are supplied, also inspect the combined result for regressions against those earlier requirements. Do not waive a regression merely because a previous commit passed.
 Return one complete JSON object without prose. Copy candidate and reviewer exactly from the task's candidate and node fields respectively. Use a boolean for passed.
 On pass return "passed":true, "findings":[] and omit position.
 On failure return "passed":false and findings containing 1 to 50 nonblank blocker strings, each at most 4096 UTF-8 bytes.

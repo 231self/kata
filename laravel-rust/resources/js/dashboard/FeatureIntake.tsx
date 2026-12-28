@@ -7,7 +7,8 @@ import { NodeModelConfig } from "./NodeModelConfig";
 import { readOpenSpecDraft } from "./openSpecDraft";
 import { ProjectOnboarding } from "./ProjectOnboarding";
 
-export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner, onNodeModels, roots, flow, error, initialDraft, onProject, onRun }: {
+export function FeatureIntake({ supervisor, projects, runners, runner, nodeModels, onRunner, onNodeModels, roots, flow, error, initialDraft, onProject, onRun }: {
+  supervisor: boolean;
   projects: FeatureProject[];
   runners: RunnerOption[];
   runner: Runner;
@@ -34,7 +35,7 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
   const [docker, setDocker] = useState(false);
   useEffect(() => { setGodMode(flow.god_mode ?? false); }, [flow.id, flow.version]);
   const [addingWorkspace, setAddingWorkspace] = useState(false);
-  const [importing, setImporting] = useState(() => !initialDraft && !!readOpenSpecDraft().markdown);
+  const [importing, setImporting] = useState(() => supervisor || (!initialDraft && !!readOpenSpecDraft().markdown));
   const selected = projectId ? projects.find(({ id }) => id === projectId) : projects[0];
   const selectedId = selected?.id;
   const [runSelections, setRunSelections] = useState<Record<string, string>>(() =>
@@ -112,13 +113,15 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
     }
   }
 
-  async function launch(source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }) {
+  async function launch(source: { spec: FeatureSpec } | { openspec: OpenSpecSelection }, supervise = false) {
     if (!selected || busy || !runnable || !runOptions || !runOption || workspaceBlocker || !contractReady || contractBlocker) return;
     setBusy("launch");
     setFailure(null);
     try {
-      const started = await api.startFeature(selected.id, source, runner, flow, nodeModels,
-        runOption.id, runOptions.base_sha, godMode, canExecute && docker, superGodMode);
+      const started = supervise && "openspec" in source
+        ? await api.startSupervisor(selected.id, source.openspec, runner, flow, nodeModels, runOptions.base_sha)
+        : await api.startFeature(selected.id, source, runner, flow, nodeModels,
+          runOption.id, runOptions.base_sha, godMode, canExecute && docker, superGodMode);
       setDocker(false);
       onRun(started.id);
     } catch (error) {
@@ -131,12 +134,12 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
   return (
     <section className="feature-intake" aria-labelledby="feature-spec-title">
       <div className="feature-heading">
-        <h2 id="feature-spec-title">OpenSpec change</h2>
+        <h2 id="feature-spec-title">{supervisor ? "Hand off a complete OpenSpec" : "OpenSpec change"}</h2>
         <div className="openspec-selection-actions">
-          <button className="button quiet-button" type="button" disabled={!!busy} onClick={() => {
+          {!supervisor && <button className="button quiet-button" type="button" disabled={!!busy} onClick={() => {
             setFailure(null);
             setImporting(!importing);
-          }}>{importing ? "Write requirements instead" : "Import OpenSpec change"}</button>
+          }}>{importing ? "Write requirements instead" : "Import OpenSpec change"}</button>}
           <button className="button quiet-button" type="button" disabled={!!busy} aria-expanded={addingWorkspace}
             onClick={() => setAddingWorkspace(!addingWorkspace)}>
             <FolderPlus size={16} />{addingWorkspace ? "Close workspace form" : "Add workspace"}
@@ -198,7 +201,7 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
             onClick={() => { setLoaded(undefined); setFailure(null); setRefresh((value) => value + 1); }}>Refresh run options</button>}
         </div>}
         {runner === "pi" && <label>Pi permissions
-          <select disabled={!!busy || !canExecute} value={canExecute && docker ? "docker" : "files"}
+          <select disabled={supervisor || !!busy || !canExecute} value={canExecute && docker ? "docker" : "files"}
             onChange={(event) => setDocker(event.target.value === "docker")}>
             <option value="files">Files only</option>
             <option value="docker">Allow all commands in Docker</option>
@@ -210,18 +213,21 @@ export function FeatureIntake({ projects, runners, runner, nodeModels, onRunner,
         : docker ? "Implementation and repairs can run any shell command in a disposable container with network access. Project files can be sent over the network. Automatic continuations keep this permission. Reviews stay read-only and checks stay offline."
         : "Pi can read and edit project files. Shell commands are disabled."}</p>}
       {runners.length > 0 && !runnable && <p className="feature-note">Install or select an available runner on the API host.</p>}
+      {supervisor ? <p className="feature-note"><strong>Supervisor runs one feature at a time.</strong> It uses bounded repairs and two independent reviews, then approves and commits verified outcomes locally. Earlier commits remain if a later requirement fails. No push or deployment.</p> : <>
       <label className="god-mode-option"><input type="checkbox" checked={godMode} disabled={!!busy}
         onChange={(event) => setGodMode(event.target.checked)} />
-        <span><strong>God mode</strong> — automatically diagnose, retry and repair failures within budget. Final approval and handoff still require your decision.</span></label>
+        <span><strong>God mode</strong> — automatically diagnose, retry and repair failures within budget. Ordinary feature runs still require your final approval.</span></label>
       <label className="god-mode-option"><input type="checkbox" checked={superGodMode} disabled={!!busy}
         onChange={(event) => setSuperGodMode(event.target.checked)} />
-        <span><strong>Super God Mode</strong> — includes God mode and adds a separate supervisor when repairs get stuck. It can change the repair plan within your approved scope.</span></label>
+        <span><strong>Super God Mode</strong> — includes God mode and adds a separate supervisor when repairs get stuck. It can change the repair plan within your approved scope.</span></label></>}
       <FeatureRoleModels flow={flow} runner={runner} available={runnable} nodeModels={nodeModels} onChange={onNodeModels} />
       {importing ? <OpenSpecImport project={selected?.id} busy={!!busy} contractReady={contractReady}
         launchBlocker={!selected ? (roots.length ? "Use Add workspace to select the Git checkout to change. Your requirement selection will be kept." :
           "No delivery workspace is configured. Open Add workspace to see how to enable the folder browser.") :
-          !runnable ? "Select an available runner to start delivery." : workspaceBlocker ?? contractBlocker}
-        onLaunch={(openspec) => void launch({ openspec })} /> : <div className="spec-workspace">
+          !runnable ? "Select an available runner to start delivery." :
+            supervisor && runOptions?.base_ref === "jj:@" ? "Supervisor requires a commit-capable jj:@- workspace." : workspaceBlocker ?? contractBlocker}
+        supervisor={supervisor}
+        onLaunch={(openspec, supervise) => void launch({ openspec }, supervise)} /> : <div className="spec-workspace">
         <form className="spec-chat" onSubmit={draft}>
           <h3>Draft with chat</h3>
           {messages.length > 0 && <ol className="spec-messages" aria-live="polite">

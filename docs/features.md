@@ -8,3 +8,33 @@
 6. Check the exact revision, all configured checks and both reviews. Approve the intended handoff separately. If a handoff was interrupted, inspect the destination before starting a fresh run.
 
 For local `jj:@-` apply or commit, start with a clean, undescribed working copy without bookmarks. After handoff, verify the changed files and mapped OpenSpec tasks.
+
+## Delegate an entire OpenSpec
+
+For a new run, choose **Supervisor · entire OpenSpec** in Workflow, not the repair-only Super God Mode checkbox. Review the parsed order before confirming: this is a sequence, not parallel jobs. Each requirement must be independently deliverable on the preceding commit. Use a clean registered project on its configured local branch or `jj:@-`, with checks and a committed contract. Browser-added checkouts and network-enabled Docker execution are not eligible. Use only a trusted host with authenticated operator access.
+
+The authenticated **POST /api/supervisors** endpoint accepts the normal feature runner, optional node models and current standard flow version, plus a complete selection and explicit grant. Example for a two-requirement preview:
+
+```json
+{
+  "project": "messages",
+  "runner": "pi",
+  "flow_id": "feature-bootstrap",
+  "flow_version": 2,
+  "expected_base_sha": "<current project base>",
+  "openspec": {
+    "change": "message",
+    "digest": "<preview digest>",
+    "requirements": [1, 2]
+  },
+  "authorization": "verified-local-commits"
+}
+```
+
+For pasted Markdown, use `change: "imported-spec"` and include the exact previewed `markdown` in `openspec`. All IDs must match the preview in order. The grant covers local commits for this plan only. No changes to the installed service, check limits, review policy, existing decisions or other runs are implied. Do not launch a second controller for the same checkout.
+
+The response contains the parent ID. **GET /api/runs/{id}** lists each requirement, child ID, status and delivered commit under `plan`. Follow child links for logs, evidence, repair decisions and exact approval actors. The source-selection digest, active owner, base, checkout, project policy, checks, both reviewer verdicts, candidate and approval expiry are checked again before handoff. The next job is dispatched only after the child has a verified local commit. Standard explicitly mapped `[requirement:N]` task updates still apply. Unmapped tasks and external rollout work are not marked complete.
+
+**POST /api/runs/{id}/stop** stops the plan, not prior commits. An in-flight local handoff holds the delivery lock; refresh if a stop conflicts. On a genuine blocker, inspect the child. A changed specification or new authority needs a new handoff, not an answer fabricated by the Supervisor. If a commit may have been interrupted, inspect the actual checkout first. Never replay an uncertain effect.
+
+Offline verification: `python3 contracts/supervisor.py "$KATA_RUST_BINARY"` exercises disposable repositories, scripted adapters and the real database worker. Add `--jj` on a host with jj for two sequential local jj handoffs.

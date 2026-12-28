@@ -9,7 +9,8 @@ interface ImportActions {
   busy: boolean;
   contractReady: boolean;
   launchBlocker: string | null;
-  onLaunch: (selection: OpenSpecSelection) => void;
+  supervisor: boolean;
+  onLaunch: (selection: OpenSpecSelection, supervise?: boolean) => void;
 }
 
 export function OpenSpecImport({ project, ...actions }: ImportActions & { project?: string }) {
@@ -28,7 +29,7 @@ export function OpenSpecImport({ project, ...actions }: ImportActions & { projec
   </div>;
 }
 
-function MarkdownImport({ busy, contractReady, launchBlocker, onLaunch }: ImportActions) {
+function MarkdownImport({ busy, contractReady, launchBlocker, onLaunch, supervisor }: ImportActions) {
   const [draft, setDraft] = useState(readOpenSpecDraft);
   const [restore] = useState(() => draft.digest ? draft : null);
   const [data, setData] = useState<OpenSpecChange | null>(null);
@@ -131,9 +132,9 @@ function MarkdownImport({ busy, contractReady, launchBlocker, onLaunch }: Import
       </fieldset>
     </form>
     {error && <p className="feature-note" role="alert">{error}</p>}
-    {data && <RequirementPicker key={data.digest} data={data} busy={busy} contractReady={contractReady} launchBlocker={launchBlocker}
+    {data && <RequirementPicker key={data.digest} data={data} supervisor={supervisor} busy={busy} contractReady={contractReady} launchBlocker={launchBlocker}
       initialPicked={draft.picked} onSelectionChange={(picked) => save({ ...draft, picked })}
-      onPick={(requirements) => onLaunch({ change: "imported-spec", digest: data.digest, requirements, markdown })} />}
+      onPick={(requirements, supervise) => onLaunch({ change: "imported-spec", digest: data.digest, requirements, markdown }, supervise)} />}
   </>;
 }
 
@@ -194,38 +195,41 @@ function WorkspaceRequirements({ project, change, onLaunch, ...actions }: Import
   if (error) return <p className="feature-note" role="alert">{error}</p>;
   if (!data) return <p className="feature-note" role="status">Loading requirements…</p>;
   return <RequirementPicker data={data} {...actions}
-    onPick={(requirements) => onLaunch({ change, digest: data.digest, requirements })} />;
+    onPick={(requirements, supervise) => onLaunch({ change, digest: data.digest, requirements }, supervise)} />;
 }
 
-function RequirementPicker({ data, busy, contractReady, launchBlocker, initialPicked = [], onSelectionChange, onPick }: Omit<ImportActions, "onLaunch"> & {
+function RequirementPicker({ data, busy, contractReady, launchBlocker, supervisor: supervise, initialPicked = [], onSelectionChange, onPick }: Omit<ImportActions, "onLaunch"> & {
   data: OpenSpecChange;
   initialPicked?: number[];
   onSelectionChange?: (ids: number[]) => void;
-  onPick: (ids: number[]) => void;
+  onPick: (ids: number[], supervise: boolean) => void;
 }) {
   const [picked, setPicked] = useState(() => initialPicked.length === 1 && data.requirements.some((item) => item.id === initialPicked[0]) ? initialPicked : []);
-  const canLaunch = picked.length === 1 && !busy && contractReady && !launchBlocker;
+  const ids = supervise ? data.requirements.map((item) => item.id) : picked;
+  const canLaunch = !!ids.length && !busy && contractReady && !launchBlocker;
   function select(ids: number[]) {
     setPicked(ids);
     onSelectionChange?.(ids);
   }
   return <form onSubmit={(event) => {
     event.preventDefault();
-    if (canLaunch) onPick(picked);
+    if (canLaunch && (!supervise || window.confirm(
+      `Hand off all ${ids.length} requirements to Supervisor? Each verified feature will be approved and committed locally without another prompt. Earlier commits remain if a later step fails. No push or deployment.`,
+    ))) onPick(ids, supervise);
   }}>
     <fieldset disabled={busy} className="openspec-requirements">
       <legend>Requirements to deliver</legend>
       <div className="feature-intake-actions">
-        <span className="feature-note" role="status">{picked.length} of {data.requirements.length} selected · One requirement per run</span>
+        <span className="feature-note" role="status">{ids.length} of {data.requirements.length} selected · {supervise ? "One verified commit per requirement" : "One requirement per run"}</span>
         <div className="openspec-selection-actions">
-          <button type="button" className="button quiet-button" disabled={!picked.length} onClick={() => select([])}>Clear selection</button>
+          {!supervise && <button type="button" className="button quiet-button" disabled={!picked.length} onClick={() => select([])}>Clear selection</button>}
         </div>
       </div>
       <ul>
         {data.requirements.map(({ id, name, path, operation, markdown }) => {
-          const checked = picked.includes(id);
+          const checked = ids.includes(id);
           return <li key={id}>
-            <label><input type="checkbox" checked={checked} disabled={!checked && picked.length === 1}
+            <label><input type="checkbox" checked={checked} disabled={supervise || (!checked && picked.length === 1)}
               onChange={() => select(checked ? [] : [id])} />
               <span className="requirement-title">{readableTitle(name)}</span>
               <small>{operation} · {path}</small>
@@ -237,7 +241,7 @@ function RequirementPicker({ data, busy, contractReady, launchBlocker, initialPi
       <div className="feature-intake-actions">
         <button className="button primary" type="submit" disabled={!canLaunch}
           aria-describedby={launchBlocker ? "openspec-launch-blocker" : undefined}>
-          <Play size={15} fill="currentColor" />{busy ? "Starting…" : "Start feature"}
+          <Play size={15} fill="currentColor" />{busy ? "Starting…" : supervise ? "Start Supervisor" : "Start feature"}
         </button>
         {launchBlocker && <span id="openspec-launch-blocker" className="feature-note" role="status">{launchBlocker}</span>}
       </div>

@@ -29,3 +29,4 @@ cargo --config "$CARGO_CONFIG" build --locked --offline
 cargo --config "$CARGO_CONFIG" test --locked --offline
 python3 contracts/delivery.py "${CARGO_TARGET_DIR:-target}/debug/kata"
 python3 contracts/history.py "${CARGO_TARGET_DIR:-target}/debug/kata"
+python3 contracts/supervisor.py "${CARGO_TARGET_DIR:-target}/debug/kata"

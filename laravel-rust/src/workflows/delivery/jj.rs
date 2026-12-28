@@ -14,7 +14,7 @@ fn jj(repo: &Path, args: &[&str]) -> Result<String> {
     String::from_utf8(output.stdout).map_err(|_| "Invalid jj output")
 }
 
-fn clean(repo: &Path, base: &str) -> Result<String> {
+pub(crate) fn clean(repo: &Path, base: &str) -> Result<String> {
     let current = jj(
         repo,
         &[

@@ -662,6 +662,10 @@ select {
 
 .feature-intake { background: var(--white); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
 .feature-intake h2 { font-size: 16px; margin: 0; }
+.supervisor-plan { margin: 12px 0 0; padding: 0; max-height: 280px; overflow: auto; }
+.supervisor-plan li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); font-size: 13px; }
+.supervisor-plan li > :first-child { overflow-wrap: anywhere; white-space: normal; text-align: left; }
+.supervisor-plan li > :last-child { color: var(--muted); font-size: 12px; }
 .feature-intake h3 { font-size: 13px; margin: 0; }
 .feature-note { color: var(--muted); font-size: .75rem; line-height: 1.55; overflow-wrap: anywhere; }
 .feature-note[role="alert"] { color: #96382d; }
